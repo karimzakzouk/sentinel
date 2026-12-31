@@ -26,6 +26,23 @@ type SnapshotCollector interface {
 	CollectSnapshot(ctx context.Context, entityID core.EntityID) verify.Snapshot
 }
 
+// LogFetcher retrieves recent redacted logs for an entity prior to mitigation.
+type LogFetcher interface {
+	FetchLogs(ctx context.Context, entityID core.EntityID) string
+}
+
+type LogFetcherFunc func(ctx context.Context, entityID core.EntityID) string
+
+func (f LogFetcherFunc) FetchLogs(ctx context.Context, entityID core.EntityID) string {
+	return f(ctx, entityID)
+}
+
+type buggyContext struct {
+	entity core.Entity
+	image  string
+	logs   string
+}
+
 // SnapshotCollectorFunc adapts a function to SnapshotCollector.
 type SnapshotCollectorFunc func(ctx context.Context, entityID core.EntityID) verify.Snapshot
 
@@ -43,14 +60,17 @@ type Engine struct {
 	verifier     *verify.Verifier
 	notifier     notify.Notifier
 
-	snapshots SnapshotCollector
-	verCfg    config.VerificationConfig
+	snapshots   SnapshotCollector
+	logFetcher  LogFetcher
+	fixPipeline *FixPipeline
+	verCfg      config.VerificationConfig
 
 	mu             sync.Mutex
 	activeByRoot   map[core.EntityID]string    // root entity -> active incident ID
 	resolvedAt     map[core.EntityID]time.Time // root entity -> last resolved timestamp
 	outcomes       map[string]actor.ExecutionOutcome
 	requests       map[string]core.ActionRequest
+	buggyCtx       map[string]buggyContext
 	cooldown       time.Duration
 	stopCh         chan struct{}
 	stopOnce       sync.Once
@@ -80,6 +100,7 @@ func New(st store.Store, led *ledger.Ledger, g *graph.Graph, det *detect.Detecto
 		resolvedAt:   make(map[core.EntityID]time.Time),
 		outcomes:     make(map[string]actor.ExecutionOutcome),
 		requests:     make(map[string]core.ActionRequest),
+		buggyCtx:     make(map[string]buggyContext),
 		cooldown:     15 * time.Second,
 		stopCh:       make(chan struct{}),
 	}
@@ -87,6 +108,16 @@ func New(st store.Store, led *ledger.Ledger, g *graph.Graph, det *detect.Detecto
 
 func (e *Engine) WithSnapshotCollector(c SnapshotCollector) *Engine {
 	e.snapshots = c
+	return e
+}
+
+func (e *Engine) WithLogFetcher(f LogFetcher) *Engine {
+	e.logFetcher = f
+	return e
+}
+
+func (e *Engine) WithFixPipeline(fp *FixPipeline) *Engine {
+	e.fixPipeline = fp
 	return e
 }
 
@@ -180,6 +211,17 @@ func (e *Engine) HandleSignal(ctx context.Context, s core.Signal, logsText strin
 		return nil, err
 	}
 	_, _ = e.ledger.Record(ctx, inc.ID, "detector", "incident_opened", det)
+
+	if logsText == "" && e.logFetcher != nil {
+		logsText = e.logFetcher.FetchLogs(ctx, rootID)
+	}
+	var buggyImg string
+	if imgs, ok := ent.Attributes["images"].([]string); ok && len(imgs) > 0 {
+		buggyImg = imgs[0]
+	}
+	e.mu.Lock()
+	e.buggyCtx[inc.ID] = buggyContext{entity: ent, image: buggyImg, logs: logsText}
+	e.mu.Unlock()
 
 	invRes, err := e.investigator.Investigate(ctx, inc.ID, *det, logsText, newPodsOnly)
 	if err != nil {
@@ -344,6 +386,26 @@ func (e *Engine) finishVerification(parentCtx context.Context, incidentID string
 		State:      inc.State,
 		Summary:    rep.Reason,
 	})
+
+	if rep.Passed && e.fixPipeline != nil {
+		e.mu.Lock()
+		bc := e.buggyCtx[incidentID]
+		e.mu.Unlock()
+		e.wg.Add(1)
+		go func(incCopy core.Incident, bCtx buggyContext) {
+			defer e.wg.Done()
+			fpCtx, fpCancel := context.WithTimeout(context.WithoutCancel(parentCtx), 5*time.Minute)
+			defer fpCancel()
+			go func() {
+				select {
+				case <-e.stopCh:
+					fpCancel()
+				case <-fpCtx.Done():
+				}
+			}()
+			e.fixPipeline.Run(fpCtx, incCopy, bCtx.entity, bCtx.image, bCtx.logs)
+		}(inc, bc)
+	}
 }
 
 func (e *Engine) clearActive(rootID core.EntityID, incidentID string) {

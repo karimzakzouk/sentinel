@@ -1,0 +1,388 @@
+package engine
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"log"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/karimzakzouk/sentinel/internal/config"
+	"github.com/karimzakzouk/sentinel/internal/fixagent"
+	"github.com/karimzakzouk/sentinel/internal/forge"
+	"github.com/karimzakzouk/sentinel/internal/judge"
+	"github.com/karimzakzouk/sentinel/internal/ledger"
+	"github.com/karimzakzouk/sentinel/internal/llm"
+	"github.com/karimzakzouk/sentinel/internal/notify"
+	"github.com/karimzakzouk/sentinel/internal/resolver"
+	"github.com/karimzakzouk/sentinel/internal/store"
+	"github.com/karimzakzouk/sentinel/pkg/core"
+)
+
+// FixPipeline orchestrates Source Resolution -> Fix Agent -> Independent Anti-Gaming Judge -> Real Forge PR.
+// Kept generic with zero k8s.io imports.
+type FixPipeline struct {
+	resolver *resolver.Resolver
+	agent    *fixagent.Agent
+	judge    *judge.Judge
+	forge    forge.Client
+	forgeCfg config.ForgeConfig
+	store    store.Store
+	ledger   *ledger.Ledger
+	notifier notify.Notifier
+	budget   *llm.BudgetTracker
+	maxTries int
+}
+
+func NewFixPipeline(
+	res *resolver.Resolver,
+	ag *fixagent.Agent,
+	jdg *judge.Judge,
+	fg forge.Client,
+	fgCfg config.ForgeConfig,
+	st store.Store,
+	led *ledger.Ledger,
+	not notify.Notifier,
+	budget *llm.BudgetTracker,
+) *FixPipeline {
+	if not == nil {
+		not = notify.NoopNotifier{}
+	}
+	return &FixPipeline{
+		resolver: res,
+		agent:    ag,
+		judge:    jdg,
+		forge:    fg,
+		forgeCfg: fgCfg,
+		store:    st,
+		ledger:   led,
+		notifier: not,
+		budget:   budget,
+		maxTries: 3,
+	}
+}
+
+// Run resolves the buggy commit, invokes the real LLM Fix Agent, verifies with the Independent Judge,
+// and opens a real PR on the fixture/target repository if approved.
+func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity core.Entity, buggyImage, errorLogs string) {
+	if fp == nil || fp.resolver == nil || fp.agent == nil || fp.judge == nil {
+		return
+	}
+	src, err := fp.resolver.Resolve(buggyEntity, buggyImage, nil)
+	if err != nil || src.RepoURL == "" {
+		return
+	}
+	log.Printf("fix-pipeline[%s]: resolved repo=%s commit=%s via %s", inc.ID, src.RepoURL, src.Commit, src.Method)
+
+	baseDir, err := os.MkdirTemp("", "sentinel-base-*")
+	if err != nil {
+		log.Printf("fix-pipeline[%s]: mkdir base: %v", inc.ID, err)
+		return
+	}
+	defer func() { _ = os.RemoveAll(baseDir) }()
+
+	if err := gitCloneAndCheckout(ctx, src.RepoURL, src.Commit, baseDir); err != nil {
+		log.Printf("fix-pipeline[%s]: clone failed: %v", inc.ID, err)
+		if fp.ledger != nil {
+			_, _ = fp.ledger.Record(ctx, inc.ID, "fix_pipeline", "clone_failed", map[string]string{"error": err.Error()})
+		}
+		return
+	}
+
+	errSig := extractErrorSignature(errorLogs)
+	rootCause := inc.Title
+	if inc.Investigation != nil && inc.Investigation.RootCauseDefect != "" {
+		rootCause = inc.Investigation.RootCauseDefect
+	}
+
+	var approvedProp fixagent.FixProposal
+	var finalJudgment judge.Judgment
+	feedback := ""
+
+	for attempt := 1; attempt <= fp.maxTries; attempt++ {
+		agentDir, err := os.MkdirTemp("", "sentinel-agent-*")
+		if err != nil {
+			return
+		}
+		if err := copyTree(baseDir, agentDir); err != nil {
+			_ = os.RemoveAll(agentDir)
+			return
+		}
+
+		logsWithFeedback := errorLogs
+		if feedback != "" {
+			logsWithFeedback = errorLogs + "\n\nPrevious Judge rejection feedback (fix this in your next attempt):\n" + feedback
+		}
+
+		prop, pErr := fp.agent.ProposeFix(ctx, fixagent.FixRequest{
+			IncidentID:      inc.ID,
+			WorkspaceDir:    agentDir,
+			RootCauseDefect: rootCause,
+			ErrorLogs:       logsWithFeedback,
+			ErrorSignature:  errSig,
+		})
+		_ = os.RemoveAll(agentDir)
+
+		if pErr != nil {
+			log.Printf("fix-pipeline[%s]: attempt %d agent error: %v", inc.ID, attempt, pErr)
+			feedback = "agent error: " + pErr.Error()
+			continue
+		}
+
+		jdg, jErr := fp.judge.Evaluate(ctx, judge.EvalRequest{
+			IncidentID:     inc.ID,
+			BaseRepoDir:    baseDir,
+			Proposal:       prop,
+			ErrorSignature: errSig,
+			TestCommand:    []string{"go", "test", "-v", "./..."},
+			Timeout:        2 * time.Minute,
+		})
+		if jErr != nil {
+			log.Printf("fix-pipeline[%s]: attempt %d judge error: %v", inc.ID, attempt, jErr)
+			feedback = "judge error: " + jErr.Error()
+			continue
+		}
+		finalJudgment = jdg
+		tokens, usd := 0, 0.0
+		if fp.budget != nil {
+			tokens, usd = fp.budget.Totals()
+		}
+		log.Printf("fix-pipeline[%s]: attempt %d judge approved=%v tier=%s reasons=%v tokens=%d est_usd=%.4f",
+			inc.ID, attempt, jdg.Approved, jdg.Tier, jdg.Reasons, tokens, usd)
+		if fp.ledger != nil {
+			_, _ = fp.ledger.Record(ctx, inc.ID, "fix_pipeline", "attempt_result", map[string]any{
+				"attempt":  attempt,
+				"approved": jdg.Approved,
+				"tier":     jdg.Tier,
+				"reasons":  jdg.Reasons,
+				"tokens":   tokens,
+				"est_usd":  usd,
+			})
+		}
+
+		if jdg.Approved {
+			approvedProp = prop
+			break
+		}
+		feedback = strings.Join(jdg.Reasons, "; ")
+	}
+
+	if !finalJudgment.Approved {
+		log.Printf("fix-pipeline[%s]: all %d attempts rejected by Judge; no PR opened", inc.ID, fp.maxTries)
+		return
+	}
+
+	if fp.forge == nil {
+		return
+	}
+	owner, repo, err := parseGitHubOwnerRepo(src.RepoURL)
+	if err != nil {
+		log.Printf("fix-pipeline[%s]: parse repo url %q: %v", inc.ID, src.RepoURL, err)
+		return
+	}
+	branch := "sentinel/fix-" + inc.ID
+	baseBranch := src.BaseBranch
+	if baseBranch == "" {
+		baseBranch = fp.forgeCfg.BaseBranch
+	}
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+
+	tok := ""
+	if fp.forgeCfg.TokenEnv != "" {
+		tok = os.Getenv(fp.forgeCfg.TokenEnv)
+	}
+	if err := commitAndPushFix(ctx, baseDir, branch, approvedProp, tok); err != nil {
+		log.Printf("fix-pipeline[%s]: git push failed: %v", inc.ID, err)
+		if fp.ledger != nil {
+			_, _ = fp.ledger.Record(ctx, inc.ID, "fix_pipeline", "push_failed", map[string]string{"error": err.Error()})
+		}
+		return
+	}
+
+	triggerDesc := ""
+	if inc.Investigation != nil && inc.Investigation.TriggerChange != nil {
+		triggerDesc = inc.Investigation.TriggerChange.Summary
+	}
+	prBody := forge.FormatPRBody(
+		finalJudgment.Tier,
+		approvedProp.Summary,
+		rootCause,
+		triggerDesc,
+		strings.Join(finalJudgment.Reasons, "; "),
+	)
+	pr, err := fp.forge.CreatePullRequest(ctx, forge.PullRequestInput{
+		Owner:            owner,
+		Repo:             repo,
+		Title:            fmt.Sprintf("fix(%s): %s", inc.ID, truncateStr(approvedProp.Summary, 60)),
+		Body:             prBody,
+		HeadBranch:       branch,
+		BaseBranch:       baseBranch,
+		Draft:            finalJudgment.Tier == core.TierCDraftUnverified,
+		VerificationTier: finalJudgment.Tier,
+	})
+	if err != nil {
+		log.Printf("fix-pipeline[%s]: CreatePullRequest failed: %v", inc.ID, err)
+		if fp.ledger != nil {
+			_, _ = fp.ledger.Record(ctx, inc.ID, "fix_pipeline", "pr_failed", map[string]string{"error": err.Error()})
+		}
+		return
+	}
+
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if latest, gErr := fp.store.GetIncident(saveCtx, inc.ID); gErr == nil {
+		latest.PRURL = pr.URL
+		latest.VerificationTier = finalJudgment.Tier
+		latest.UpdatedAt = time.Now().UTC()
+		_ = fp.store.SaveIncident(saveCtx, latest)
+	}
+	if fp.ledger != nil {
+		_, _ = fp.ledger.Record(saveCtx, inc.ID, "forge", "pr_opened", map[string]any{
+			"pr_url":            pr.URL,
+			"pr_number":         pr.Number,
+			"branch":            branch,
+			"verification_tier": finalJudgment.Tier,
+		})
+	}
+	_ = fp.notifier.Notify(saveCtx, notify.Event{
+		Title:      "Fix PR opened: " + pr.URL,
+		Severity:   inc.Severity,
+		IncidentID: inc.ID,
+		EntityID:   inc.EntityID,
+		State:      core.IncidentResolved,
+		Summary:    fmt.Sprintf("Tier=%s PR=%s", finalJudgment.Tier, pr.URL),
+	})
+	log.Printf("fix-pipeline[%s]: opened REAL PR %s (tier=%s)", inc.ID, pr.URL, finalJudgment.Tier)
+}
+
+func extractErrorSignature(logsText string) string {
+	lower := strings.ToLower(logsText)
+	for _, sig := range []string{
+		"nil pointer dereference",
+		"index out of range",
+		"divide by zero",
+		"nullpointerexception",
+		"panic",
+	} {
+		if strings.Contains(lower, sig) {
+			return sig
+		}
+	}
+	return ""
+}
+
+func parseGitHubOwnerRepo(repoURL string) (string, string, error) {
+	u, err := url.Parse(strings.TrimSpace(repoURL))
+	if err != nil {
+		return "", "", err
+	}
+	parts := strings.Split(strings.Trim(strings.TrimSuffix(u.Path, ".git"), "/"), "/")
+	if len(parts) < 2 {
+		return "", "", fmt.Errorf("cannot extract owner/repo from %q", repoURL)
+	}
+	return parts[len(parts)-2], parts[len(parts)-1], nil
+}
+
+func gitCloneAndCheckout(ctx context.Context, repoURL, commit, destDir string) error {
+	cloneURL := repoURL
+	if !strings.HasSuffix(cloneURL, ".git") {
+		cloneURL += ".git"
+	}
+	cmd := exec.CommandContext(ctx, "git", "clone", cloneURL, destDir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git clone: %w (%s)", err, string(out))
+	}
+	if commit != "" {
+		co := exec.CommandContext(ctx, "git", "-C", destDir, "checkout", commit)
+		if out, err := co.CombinedOutput(); err != nil {
+			return fmt.Errorf("git checkout %s: %w (%s)", commit, err, string(out))
+		}
+	}
+	return nil
+}
+
+func commitAndPushFix(ctx context.Context, baseDir, branch string, prop fixagent.FixProposal, token string) error {
+	run := func(args ...string) error {
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", baseDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Sentinel Bot",
+			"GIT_AUTHOR_EMAIL=sentinel-bot@users.noreply.github.com",
+			"GIT_COMMITTER_NAME=Sentinel Bot",
+			"GIT_COMMITTER_EMAIL=sentinel-bot@users.noreply.github.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, string(out))
+		}
+		return nil
+	}
+	if err := run("checkout", "-b", branch); err != nil {
+		return err
+	}
+	apply := exec.CommandContext(ctx, "git", "-C", baseDir, "apply", "--whitespace=nowarn", "-")
+	apply.Stdin = strings.NewReader(prop.CodePatch)
+	if out, err := apply.CombinedOutput(); err != nil {
+		return fmt.Errorf("git apply: %w (%s)", err, string(out))
+	}
+	if prop.ReproTestPath != "" && prop.ReproTestContent != "" {
+		abs := filepath.Join(baseDir, filepath.Clean(prop.ReproTestPath))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(abs, []byte(prop.ReproTestContent), 0o644); err != nil {
+			return err
+		}
+	}
+	if err := run("add", "-A"); err != nil {
+		return err
+	}
+	if err := run("commit", "-m", "fix: "+truncateStr(prop.Summary, 72)); err != nil {
+		return err
+	}
+	pushArgs := []string{"-C", baseDir}
+	if token != "" {
+		b64 := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+		pushArgs = append(pushArgs, "-c", "http.extraHeader=Authorization: Basic "+b64)
+	}
+	pushArgs = append(pushArgs, "push", "origin", branch)
+	pushCmd := exec.CommandContext(ctx, "git", pushArgs...)
+	if out, err := pushCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git push: %w (%s)", err, string(out))
+	}
+	return nil
+}
+
+func copyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, b, 0o644)
+	})
+}
+
+func truncateStr(s string, maxLen int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
+}

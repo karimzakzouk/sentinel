@@ -37,3 +37,12 @@ data:
       max_budget_usd: {{ .Values.llm.maxBudgetUSD }}
       max_tokens_per_run: {{ .Values.llm.maxTokensPerRun }}
       max_steps: {{ .Values.llm.maxSteps }}
+    forge:
+      provider: {{ .Values.forge.provider }}
+      base_url: {{ .Values.forge.baseURL | quote }}
+      token_env: {{ .Values.forge.tokenEnv }}
+      base_branch: {{ .Values.forge.baseBranch }}
+    {{- if .Values.serviceRepoMap }}
+    service_repo_map:
+{{ toYaml .Values.serviceRepoMap | indent 6 }}
+    {{- end }}

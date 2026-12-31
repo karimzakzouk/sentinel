@@ -15,12 +15,16 @@ import (
 	"github.com/karimzakzouk/sentinel/internal/config"
 	"github.com/karimzakzouk/sentinel/internal/detect"
 	"github.com/karimzakzouk/sentinel/internal/engine"
+	"github.com/karimzakzouk/sentinel/internal/fixagent"
+	"github.com/karimzakzouk/sentinel/internal/forge"
 	"github.com/karimzakzouk/sentinel/internal/graph"
 	"github.com/karimzakzouk/sentinel/internal/investigate"
+	"github.com/karimzakzouk/sentinel/internal/judge"
 	"github.com/karimzakzouk/sentinel/internal/ledger"
 	"github.com/karimzakzouk/sentinel/internal/llm"
 	"github.com/karimzakzouk/sentinel/internal/notify"
 	"github.com/karimzakzouk/sentinel/internal/policy"
+	"github.com/karimzakzouk/sentinel/internal/resolver"
 	"github.com/karimzakzouk/sentinel/internal/store"
 	"github.com/karimzakzouk/sentinel/internal/verify"
 	"github.com/karimzakzouk/sentinel/pkg/core"
@@ -131,7 +135,8 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 
 	prob := prober.New(5 * time.Second)
 	_ = reg.Register(prob)
-	_ = reg.Register(sandbox.NewLocal())
+	localSbx := sandbox.NewLocal()
+	_ = reg.Register(localSbx)
 
 	adapters, err := gitops.LoadBuiltinAdapters()
 	if err != nil {
@@ -168,9 +173,11 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	}
 
 	var llmProv llm.Provider
+	var llmBudget *llm.BudgetTracker
 	if cfg.LLM.APIKeyEnv != "" && os.Getenv(cfg.LLM.APIKeyEnv) != "" {
-		budget := llm.NewBudgetTracker(cfg.LLM.MaxTokensPerRun, cfg.LLM.MaxBudgetUSD)
-		llmProv = llm.NewHTTPClient(cfg.LLM, budget)
+		llmBudget = llm.NewBudgetTracker(cfg.LLM.MaxTokensPerRun, cfg.LLM.MaxBudgetUSD)
+		llmProv = llm.NewHTTPClient(cfg.LLM, llmBudget)
+		log.Printf("llm provider active: provider=%s model=%s base_url=%s", cfg.LLM.Provider, cfg.LLM.Model, cfg.LLM.BaseURL)
 	}
 
 	det := detect.New(cfg.Detection, st, g)
@@ -183,6 +190,16 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 		WithSnapshotCollector(engine.SnapshotCollectorFunc(func(vCtx context.Context, entityID core.EntityID) verify.Snapshot {
 			return prob.CollectSnapshot(vCtx, g, entityID)
 		}))
+	if llmProv != nil {
+		res := resolver.New(cfg.ServiceRepoMap)
+		fa := fixagent.New(llmProv, led, cfg.LLM.MaxSteps)
+		jdg := judge.New(localSbx, led)
+		var fg forge.Client
+		if cfg.Forge.TokenEnv != "" && os.Getenv(cfg.Forge.TokenEnv) != "" {
+			fg = forge.NewHTTPClient(cfg.Forge)
+		}
+		eng.WithFixPipeline(engine.NewFixPipeline(res, fa, jdg, fg, cfg.Forge, st, led, not, llmBudget))
+	}
 
 	g.OnSignal(func(sCtx context.Context, s core.Signal) {
 		newRev := s.Labels["new_revision"] == "true"
@@ -200,6 +217,9 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 			if err := kp.Start(ctx, g); err != nil {
 				return fmt.Errorf("start kubernetes plugin: %w", err)
 			}
+			eng.WithLogFetcher(engine.LogFetcherFunc(func(lCtx context.Context, entityID core.EntityID) string {
+				return kp.FetchDeploymentLogs(lCtx, entityID)
+			}))
 			log.Printf("kubernetes plugin active (namespace=%q)", namespace)
 			if cfg.Policy.WatchCRDs && dynClient != nil {
 				_ = k8splugin.StartPolicyWatcher(ctx, dynClient, namespace, polEng)

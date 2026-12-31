@@ -162,6 +162,8 @@ func NewHTTPClient(cfg config.LLMConfig, budget *BudgetTracker) *HTTPClient {
 	}
 }
 
+func (c *HTTPClient) Budget() *BudgetTracker { return c.budget }
+
 func (c *HTTPClient) WithRetryConfig(maxRetries int, baseDelay time.Duration) *HTTPClient {
 	c.maxRetries = maxRetries
 	c.baseDelay = baseDelay
@@ -191,7 +193,11 @@ func (c *HTTPClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse, e
 			"anthropic-version": "2023-06-01",
 		}
 	} else {
-		endpoint = c.baseURL + "/v1/chat/completions"
+		if strings.HasSuffix(c.baseURL, "/v1") {
+			endpoint = c.baseURL + "/chat/completions"
+		} else {
+			endpoint = c.baseURL + "/v1/chat/completions"
+		}
 		body, err = buildOpenAIBody(req)
 		headers = map[string]string{
 			"Content-Type":  "application/json",

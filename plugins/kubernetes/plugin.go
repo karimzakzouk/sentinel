@@ -905,3 +905,39 @@ func deploymentSpecKey(tpl corev1.PodTemplateSpec) string {
 	})
 	return redact.HashMap(map[string][]byte{"spec": b})["spec"]
 }
+
+// FetchDeploymentLogs reads recent redacted logs from pods belonging to a Deployment entity.
+func (p *Plugin) FetchDeploymentLogs(ctx context.Context, entityID core.EntityID) string {
+	ns, kind, name, err := ParseEntityID(entityID)
+	if err != nil {
+		return ""
+	}
+	if kind == "pod" {
+		txt, _, _ := p.ReadPodLogs(ctx, ns, name, "", 80)
+		return txt
+	}
+	if kind != "deployment" {
+		return ""
+	}
+	dep, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil || dep.Spec.Selector == nil {
+		return ""
+	}
+	selector := metav1.FormatLabelSelector(dep.Spec.Selector)
+	pods, err := p.client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{LabelSelector: selector})
+	if err != nil {
+		return ""
+	}
+	var out []string
+	for i := range pods.Items {
+		pod := pods.Items[i]
+		txt, _, lErr := p.ReadPodLogs(ctx, ns, pod.Name, "", 80)
+		if lErr == nil && strings.TrimSpace(txt) != "" {
+			out = append(out, fmt.Sprintf("--- pod/%s ---\n%s", pod.Name, txt))
+		}
+		if len(out) >= 2 {
+			break
+		}
+	}
+	return strings.Join(out, "\n")
+}

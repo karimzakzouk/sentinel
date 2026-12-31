@@ -55,6 +55,14 @@ llm:
   maxTokensPerRun: 120000
   maxSteps: 16
 
+forge:
+  provider: github
+  baseURL: ""
+  tokenEnv: GITHUB_TOKEN
+  baseBranch: main
+
+serviceRepoMap: {}
+
 rbac:
   # When true, creates narrow namespace-scoped write Role for Deployment rollbacks/scaling.
   # Kept false by default in observe mode (least privilege).
