@@ -154,7 +154,7 @@ func (c *HTTPClient) CreatePullRequest(ctx context.Context, in PullRequestInput)
 	if err != nil {
 		return PullRequest{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return PullRequest{}, err

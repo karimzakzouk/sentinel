@@ -126,7 +126,7 @@ func TestGRPCPluginHostEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial grpc: %v", err)
 	}
-	defer gp.Close()
+	defer func() { _ = gp.Close() }()
 
 	reg := plugin.NewRegistry()
 	if err := reg.Register(gp); err != nil {

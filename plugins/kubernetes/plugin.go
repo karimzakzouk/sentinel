@@ -419,7 +419,7 @@ func (p *Plugin) ReadPodLogs(ctx context.Context, namespace, pod, container stri
 	if err != nil {
 		return "", nil, err
 	}
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 	b, err := io.ReadAll(io.LimitReader(stream, 1<<20))
 	if err != nil {
 		return "", nil, err

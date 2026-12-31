@@ -149,7 +149,7 @@ func (s *SQLiteStore) ListIncidents(ctx context.Context, limit int) ([]core.Inci
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []core.Incident
 	for rows.Next() {
 		var raw string
@@ -194,7 +194,7 @@ func (s *SQLiteStore) ListChanges(ctx context.Context, entityID core.EntityID, s
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []core.Change
 	for rows.Next() {
 		var raw string
@@ -297,7 +297,7 @@ func (s *SQLiteStore) ListActiveWatches(ctx context.Context) ([]LongHorizonWatch
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []LongHorizonWatch
 	for rows.Next() {
 		var w LongHorizonWatch
@@ -374,7 +374,7 @@ func (s *SQLiteStore) ListLedger(ctx context.Context, incidentID string, limit i
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	return scanLedgerRows(rows)
 }
 
@@ -383,7 +383,7 @@ func (s *SQLiteStore) AllLedgerEntries(ctx context.Context) ([]core.LedgerEntry,
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	return scanLedgerRows(rows)
 }
 

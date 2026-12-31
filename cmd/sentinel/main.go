@@ -68,7 +68,7 @@ func main() {
 			if err != nil {
 				return err
 			}
-			defer st.Close()
+			defer func() { _ = st.Close() }()
 			n, err := ledger.New(st).VerifyChain(cmd.Context())
 			if err != nil {
 				return err
@@ -122,7 +122,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	if err != nil {
 		return err
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	led := ledger.New(st)
 	g := graph.New(st)
@@ -198,7 +198,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	}
 	go func() {
 		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 		_ = reg.CloseAll()

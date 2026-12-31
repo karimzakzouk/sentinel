@@ -91,7 +91,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	if err != nil {
 		return Judgment{}, err
 	}
-	defer os.RemoveAll(judgeDir)
+	defer func() { _ = os.RemoveAll(judgeDir) }()
 	if err := copyDir(req.BaseRepoDir, judgeDir); err != nil {
 		return Judgment{}, fmt.Errorf("copy base repo: %w", err)
 	}
@@ -254,12 +254,12 @@ func copyDir(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		defer in.Close()
+		defer func() { _ = in.Close() }()
 		out, err := os.Create(target)
 		if err != nil {
 			return err
 		}
-		defer out.Close()
+		defer func() { _ = out.Close() }()
 		_, err = io.Copy(out, in)
 		return err
 	})

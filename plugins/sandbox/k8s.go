@@ -58,9 +58,11 @@ func (k *K8sSandbox) Run(ctx context.Context, req core.SandboxRunRequest) (core.
 	}, metav1.CreateOptions{}); err != nil {
 		return core.SandboxRunResult{}, fmt.Errorf("create sandbox namespace: %w", err)
 	}
-	defer func() {
-		_ = k.client.CoreV1().Namespaces().Delete(context.Background(), nsName, metav1.DeleteOptions{})
-	}()
+	defer func(cleanCtx context.Context) {
+		cCtx, cancel := context.WithTimeout(context.WithoutCancel(cleanCtx), 15*time.Second)
+		defer cancel()
+		_ = k.client.CoreV1().Namespaces().Delete(cCtx, nsName, metav1.DeleteOptions{})
+	}(ctx)
 
 	// 2. Apply default-deny egress NetworkPolicy unless explicitly opened.
 	if !req.NetworkEgress {

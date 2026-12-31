@@ -74,7 +74,7 @@ func (p *Prober) probeHTTP(ctx context.Context, entityID core.EntityID, url stri
 			CheckedAt:  now,
 		}, nil
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	passed := resp.StatusCode >= 200 && resp.StatusCode < 400
 	return core.CheckResult{
 		CheckID:    "prober.http",

@@ -234,7 +234,7 @@ type LedgerEntry struct {
 // ComputeHash deterministically computes SHA-256 over the canonical fields of a LedgerEntry.
 func (e LedgerEntry) ComputeHash() string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s|%d|%s|%s|%s|%s|%s",
+	_, _ = fmt.Fprintf(h, "%s|%d|%s|%s|%s|%s|%s",
 		e.PrevHash,
 		e.Seq,
 		e.Timestamp.UTC().Format(time.RFC3339Nano),

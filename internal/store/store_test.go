@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sync"
 	"testing"
@@ -38,7 +39,7 @@ func runStoreContractSuite(t *testing.T, st store.Store) {
 	if err != nil || got.Title != "OOMKilled" {
 		t.Fatalf("GetIncident: %+v err=%v", got, err)
 	}
-	if _, err := st.GetIncident(ctx, "does-not-exist-"+prefix); err != store.ErrNotFound {
+	if _, err := st.GetIncident(ctx, "does-not-exist-"+prefix); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 
@@ -140,7 +141,7 @@ func TestSQLiteStoreContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	runStoreContractSuite(t, st)
 }
 
@@ -153,6 +154,6 @@ func TestPostgresStoreContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenPostgres: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	runStoreContractSuite(t, st)
 }

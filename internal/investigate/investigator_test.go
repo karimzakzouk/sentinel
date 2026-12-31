@@ -55,7 +55,7 @@ func TestInvestigatorSeparatesV2TriggerFromV1LatentDefect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	g := graph.New(st)
 	led := ledger.New(st)
 	reg := plugin.NewRegistry()

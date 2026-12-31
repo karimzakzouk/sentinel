@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -83,7 +84,7 @@ func (d *Drain) Add(rawLine string) TemplateResult {
 	defer d.mu.Unlock()
 
 	// Level 1: token length bucket.
-	lenKey := string(rune(len(tokens) + 32))
+	lenKey := strconv.Itoa(len(tokens))
 	node := d.getOrCreateChild(d.root, lenKey)
 
 	// Levels 2..depth: prefix tokens.

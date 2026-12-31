@@ -58,7 +58,7 @@ func (s *SlackNotifier) Notify(ctx context.Context, ev Event) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("slack webhook HTTP %d", resp.StatusCode)
 	}
@@ -88,7 +88,7 @@ func (w *WebhookNotifier) Notify(ctx context.Context, ev Event) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("webhook HTTP %d", resp.StatusCode)
 	}

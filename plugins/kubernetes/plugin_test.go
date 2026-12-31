@@ -38,7 +38,7 @@ func TestKubernetesPluginInformersSecretsAndRollbackUndo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	g := graph.New(st)
 	sigCh := make(chan core.Signal, 10)
@@ -109,7 +109,7 @@ func TestKubernetesPluginInformersSecretsAndRollbackUndo(t *testing.T) {
 	if err := kp.Start(ctx, g); err != nil {
 		t.Fatalf("start k8s plugin: %v", err)
 	}
-	defer kp.Close()
+	defer func() { _ = kp.Close() }()
 
 	// Wait for CrashLoopBackOff signal.
 	select {

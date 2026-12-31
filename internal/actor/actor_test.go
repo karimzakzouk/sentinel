@@ -34,7 +34,7 @@ func TestPolicyCELAndActorGitOpsPauseRollbackIdempotencyUndo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	led := ledger.New(st)
 
 	// 1. Observe mode MUST block writes.

@@ -105,7 +105,7 @@ func (v *Verifier) VerifyShort(ctx context.Context, incidentID string, entityID 
 	}
 
 	// 3. Statistical regression check (one-sided Mann-Whitney U: is post error distribution > pre baseline?).
-	var pVal float64 = 1.0
+	pVal := 1.0
 	if len(snap.PreErrorSamples) >= 3 && len(snap.PostErrorSamples) >= 3 {
 		pVal = MannWhitneyUpperPValue(snap.PreErrorSamples, snap.PostErrorSamples)
 		regOK := pVal >= v.cfg.Alpha

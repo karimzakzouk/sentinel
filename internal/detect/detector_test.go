@@ -18,7 +18,7 @@ func TestDetectorHardSignalColdStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	g := graph.New(st)
 	det := detect.New(config.Default().Detection, st, g)
 
@@ -42,7 +42,7 @@ func TestDetectorSeasonalGammaPoissonBaselineAndWarmup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	g := graph.New(st)
 
 	cfg := config.Default().Detection
@@ -87,7 +87,7 @@ func TestDetectorNovelTemplateAfterChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	g := graph.New(st)
 
 	now := time.Now().UTC()

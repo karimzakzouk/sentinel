@@ -3,7 +3,6 @@ package plugin
 import (
 	"context"
 	"fmt"
-	"io"
 	"time"
 
 	"github.com/karimzakzouk/sentinel/pkg/core"
@@ -101,7 +100,7 @@ func (g *GRPCPlugin) Start(ctx context.Context, sink EventSink) error {
 	go func() {
 		for {
 			ev, err := stream.Recv()
-			if err == io.EOF || err != nil {
+			if err != nil {
 				return
 			}
 			switch payload := ev.Event.(type) {

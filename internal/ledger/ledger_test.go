@@ -21,7 +21,7 @@ func TestSQLiteStoreRoundTripAndLedgerTamperDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	inc := core.Incident{
@@ -78,7 +78,7 @@ func TestSQLiteStoreRoundTripAndLedgerTamperDetection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rawDB.Close()
+	defer func() { _ = rawDB.Close() }()
 	if _, err := rawDB.Exec(`UPDATE ledger SET payload_json = '{"msg":"tampered"}' WHERE seq = 1`); err != nil {
 		t.Fatal(err)
 	}
