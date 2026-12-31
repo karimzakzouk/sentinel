@@ -1,0 +1,189 @@
+syntax = "proto3";
+
+package sentinel.plugin.v1;
+
+option go_package = "github.com/karimzakzouk/sentinel/pkg/plugin/proto/v1;pluginv1";
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/duration.proto";
+
+service PluginService {
+  rpc Info(InfoRequest) returns (InfoResponse);
+  rpc Health(HealthRequest) returns (HealthResponse);
+}
+
+service SourceService {
+  rpc StreamEvents(StreamEventsRequest) returns (stream PluginEvent);
+}
+
+service ActionService {
+  rpc ListActions(ListActionsRequest) returns (ListActionsResponse);
+  rpc Preview(ActionRequest) returns (ActionPreview);
+  rpc Execute(ActionRequest) returns (ActionResult);
+  rpc Verify(VerifyActionRequest) returns (CheckResult);
+  rpc Undo(UndoActionRequest) returns (ActionResult);
+}
+
+service CheckService {
+  rpc RunCheck(RunCheckRequest) returns (CheckResult);
+}
+
+service SandboxService {
+  rpc Run(SandboxRunRequest) returns (SandboxRunResult);
+}
+
+message InfoRequest {}
+message InfoResponse {
+  string name = 1;
+  string version = 2;
+  repeated string capabilities = 3;
+}
+
+message HealthRequest {}
+message HealthResponse {
+  bool healthy = 1;
+  string message = 2;
+}
+
+message StreamEventsRequest {}
+
+message Entity {
+  string id = 1;
+  string kind = 2;
+  string name = 3;
+  string scope = 4;
+  string provider = 5;
+  map<string, string> labels = 6;
+  map<string, string> annotations = 7;
+  google.protobuf.Struct attributes = 8;
+  google.protobuf.Timestamp observed_at = 9;
+}
+
+message Relation {
+  string from = 1;
+  string to = 2;
+  string kind = 3;
+}
+
+message Signal {
+  string id = 1;
+  string entity_id = 2;
+  string kind = 3;
+  string name = 4;
+  string severity = 5;
+  double value = 6;
+  string unit = 7;
+  string message = 8;
+  string template_id = 9;
+  map<string, string> labels = 10;
+  google.protobuf.Timestamp observed_at = 11;
+}
+
+message Change {
+  string id = 1;
+  string entity_id = 2;
+  string kind = 3;
+  string actor = 4;
+  string summary = 5;
+  google.protobuf.Struct before = 6;
+  google.protobuf.Struct after = 7;
+  string revision = 8;
+  map<string, string> labels = 9;
+  google.protobuf.Timestamp occurred_at = 10;
+}
+
+message PluginEvent {
+  oneof event {
+    Entity entity_upsert = 1;
+    string entity_delete_id = 2;
+    Relation relation_upsert = 3;
+    Change change_record = 4;
+    Signal signal_emit = 5;
+  }
+}
+
+message ListActionsRequest {}
+message ActionSpec {
+  string id = 1;
+  string plugin = 2;
+  string description = 3;
+  string risk_tier = 4;
+  repeated string required_params = 5;
+  bool supports_undo = 6;
+}
+message ListActionsResponse {
+  repeated ActionSpec actions = 1;
+}
+
+message ActionRequest {
+  string idempotency_key = 1;
+  string incident_id = 2;
+  string action_id = 3;
+  string target_entity = 4;
+  google.protobuf.Struct params = 5;
+  string reason = 6;
+}
+
+message ActionPreview {
+  bool allowed = 1;
+  string summary = 2;
+  int32 blast_radius = 3;
+  google.protobuf.Struct diff = 4;
+  repeated string warnings = 5;
+}
+
+message ActionResult {
+  string idempotency_key = 1;
+  bool succeeded = 2;
+  string summary = 3;
+  google.protobuf.Struct undo_token = 4;
+  google.protobuf.Timestamp executed_at = 5;
+  string error = 6;
+}
+
+message VerifyActionRequest {
+  ActionRequest request = 1;
+  ActionResult result = 2;
+}
+
+message UndoActionRequest {
+  ActionRequest request = 1;
+  ActionResult result = 2;
+}
+
+message RunCheckRequest {
+  Entity entity = 1;
+  google.protobuf.Struct params = 2;
+}
+
+message CheckResult {
+  string check_id = 1;
+  string entity_id = 2;
+  string kind = 3;
+  bool passed = 4;
+  double value = 5;
+  double baseline = 6;
+  int32 sample_size = 7;
+  string detail = 8;
+  google.protobuf.Timestamp checked_at = 9;
+}
+
+message SandboxRunRequest {
+  string run_id = 1;
+  string repo_dir = 2;
+  string image = 3;
+  repeated string command = 4;
+  map<string, string> env = 5;
+  google.protobuf.Duration timeout = 6;
+  bool network_egress = 7;
+}
+
+message SandboxRunResult {
+  string run_id = 1;
+  int32 exit_code = 2;
+  string stdout = 3;
+  string stderr = 4;
+  google.protobuf.Duration duration = 5;
+  bool timed_out = 6;
+}
