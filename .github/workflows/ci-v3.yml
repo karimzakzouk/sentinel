@@ -332,7 +332,7 @@ jobs:
           EOF
           sleep 3
 
-      - name: Run true black-box E2E suite (10 scenarios: Calico + Real Flux + Real Argo CD)
+      - name: Run true black-box E2E suite (10 scenarios - Calico + Real Flux + Real Argo CD)
         run: |
           kubectl -n sentinel-system port-forward svc/sentinel-sentinel 18080:8080 &
           PF1=$!
