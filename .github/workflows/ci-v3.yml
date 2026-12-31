@@ -124,14 +124,13 @@ jobs:
           go-version: "1.24"
           cache: true
 
-      - name: Install kind, kubectl, helm, and flux CLI
+      - name: Ensure kind, kubectl, helm, and flux CLI
         run: |
-          curl -fsSL https://kind.sigs.k8s.io/dl/v0.27.0/kind-linux-amd64 -o /usr/local/bin/kind
-          chmod +x /usr/local/bin/kind
-          curl -fsSL https://dl.k8s.io/release/v1.32.2/bin/linux/amd64/kubectl -o /usr/local/bin/kubectl
-          chmod +x /usr/local/bin/kubectl
-          curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          command -v kind >/dev/null || (curl -fsSL https://kind.sigs.k8s.io/dl/v0.27.0/kind-linux-amd64 -o /tmp/kind && sudo install -m 0755 /tmp/kind /usr/local/bin/kind)
+          command -v kubectl >/dev/null || (curl -fsSL https://dl.k8s.io/release/v1.32.2/bin/linux/amd64/kubectl -o /tmp/kubectl && sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl)
+          command -v helm >/dev/null || (curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash)
           curl -fsSL https://fluxcd.io/install.sh | sudo bash
+          kind version && kubectl version --client && helm version && flux --version
 
       - name: Create kind cluster (disableDefaultCNI for Calico NetworkPolicy enforcement)
         run: |
