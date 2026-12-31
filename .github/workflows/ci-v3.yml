@@ -255,6 +255,20 @@ jobs:
           kubectl -n argocd rollout status deployment/argocd-repo-server --timeout=180s
           cat <<'EOF' | kubectl apply -f -
           apiVersion: argoproj.io/v1alpha1
+          kind: AppProject
+          metadata:
+            name: default
+            namespace: argocd
+          spec:
+            sourceRepos: ['*']
+            destinations:
+              - namespace: '*'
+                server: '*'
+            clusterResourceWhitelist:
+              - group: '*'
+                kind: '*'
+          ---
+          apiVersion: argoproj.io/v1alpha1
           kind: Application
           metadata:
             name: bb-argo-app
@@ -348,6 +362,8 @@ jobs:
             kubectl -n sentinel-system logs deployment/sentinel-sentinel --tail=200 || true
             echo "=== INCIDENTS JSON ==="
             curl -sS http://127.0.0.1:18080/api/v1/incidents || true
+            echo "=== ARGO CD APP ==="
+            kubectl -n argocd get app bb-argo-app -o yaml || true
             exit 1
           fi
 
