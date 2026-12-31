@@ -1,0 +1,154 @@
+package fixagent_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/karimzakzouk/sentinel/internal/config"
+	"github.com/karimzakzouk/sentinel/internal/fixagent"
+	"github.com/karimzakzouk/sentinel/internal/forge"
+	"github.com/karimzakzouk/sentinel/internal/llm"
+	"github.com/karimzakzouk/sentinel/internal/resolver"
+	"github.com/karimzakzouk/sentinel/pkg/core"
+	"github.com/karimzakzouk/sentinel/pkg/plugin"
+)
+
+func TestResolverFiveStepFallbackChain(t *testing.T) {
+	r := resolver.New(map[string]config.RepoRef{
+		"prod/checkout": {RepoURL: "https://github.com/acme/checkout", BaseBranch: "main"},
+	})
+	// Step 1: OCI label
+	s1, err := r.Resolve(core.Entity{
+		Name: "checkout", Scope: "prod",
+		Annotations: map[string]string{"org.opencontainers.image.revision": "deadbeef1234", "org.opencontainers.image.source": "https://github.com/acme/checkout"},
+	}, "acme/checkout:latest", nil)
+	if err != nil || s1.Method != "oci_label" || s1.Commit != "deadbeef1234" {
+		t.Fatalf("step 1 failed: %+v err=%v", s1, err)
+	}
+	// Step 4: Tag heuristic when no OCI/attestation/GitOps labels
+	s4, err := r.Resolve(core.Entity{Name: "checkout", Scope: "prod"}, "acme/checkout:v2.14-abc1234", nil)
+	if err != nil || s4.Method != "tag_heuristic" || s4.Commit != "abc1234" {
+		t.Fatalf("step 4 failed: %+v err=%v", s4, err)
+	}
+	// Step 5: ServiceRepoMap when tag is just "latest"
+	s5, err := r.Resolve(core.Entity{Name: "checkout", Scope: "prod"}, "acme/checkout:latest", nil)
+	if err != nil || s5.Method != "service_repo_map" || s5.RepoURL != "https://github.com/acme/checkout" {
+		t.Fatalf("step 5 failed: %+v err=%v", s5, err)
+	}
+}
+
+func TestMCPAllowlistAndForgeTierCForcesDraft(t *testing.T) {
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Method string }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == "tools/list" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_metrics"},{"name":"delete_cluster"}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"ok":true}}`))
+	}))
+	defer mcpSrv.Close()
+
+	mc := plugin.NewMCPClient(config.MCPServerConfig{Name: "obs", URL: mcpSrv.URL, AllowedTools: []string{"read_metrics"}})
+	tools, err := mc.ListAllowedTools(context.Background())
+	if err != nil || len(tools) != 1 || tools[0].Name != "read_metrics" {
+		t.Fatalf("expected only allowlisted tool, got %+v err=%v", tools, err)
+	}
+	if _, err := mc.CallTool(context.Background(), "delete_cluster", nil); err == nil {
+		t.Fatal("expected non-allowlisted MCP tool to be rejected")
+	}
+
+	var sawDraft bool
+	forgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sawDraft, _ = body["draft"].(bool)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"number":7,"html_url":"https://github.com/acme/checkout/pull/7"}`))
+	}))
+	defer forgeSrv.Close()
+
+	fc := forge.NewHTTPClient(config.ForgeConfig{Provider: "github", BaseURL: forgeSrv.URL})
+	pr, err := fc.CreatePullRequest(context.Background(), forge.PullRequestInput{
+		Owner: "acme", Repo: "checkout", Title: "Fix coupon panic", HeadBranch: "sentinel/fix-1",
+		VerificationTier: core.TierCDraftUnverified,
+		Body:             forge.FormatPRBody(core.TierCDraftUnverified, "s", "rc", "tr", "notes"),
+	})
+	if err != nil || pr.Number != 7 || !sawDraft {
+		t.Fatalf("expected Tier C PR to be forced draft: pr=%+v sawDraft=%v err=%v", pr, sawDraft, err)
+	}
+}
+
+func TestFixAgentEditsWorkspaceAndProducesProposal(t *testing.T) {
+	ws := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", ws}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(ws, "coupon.go"), []byte("package coupon\nfunc Apply(c *string) int { return len(*c) }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "initial buggy coupon")
+
+	var turn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch turn.Add(1) {
+		case 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{
+						{"id": "c1", "type": "function", "function": map[string]any{
+							"name":      "edit_file",
+							"arguments": `{"path":"coupon.go","old_string":"return len(*c)","new_string":"if c == nil { return 0 }; return len(*c)"}`,
+						}},
+						{"id": "c2", "type": "function", "function": map[string]any{
+							"name":      "edit_file",
+							"arguments": `{"path":"repro_test.go","old_string":"","new_string":"package coupon\nimport \"testing\"\nfunc TestReproNilCoupon(t *testing.T) { if Apply(nil) != 0 { t.Fatal(\"bad\") } }\n"}`,
+						}},
+					},
+				}}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"summary":"guard nil coupon pointer","repro_test_path":"repro_test.go"}`,
+				}}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	client := llm.NewHTTPClient(config.LLMConfig{Provider: "openai", BaseURL: srv.URL, Model: "gpt-4o"}, llm.NewBudgetTracker(50000, 2.0))
+	agent := fixagent.New(client, nil, 6)
+	prop, err := agent.ProposeFix(context.Background(), fixagent.FixRequest{
+		IncidentID:      "inc-coupon",
+		WorkspaceDir:    ws,
+		RootCauseDefect: "nil pointer dereference in Apply",
+		ErrorSignature:  "nil pointer dereference",
+	})
+	if err != nil {
+		t.Fatalf("propose fix: %v", err)
+	}
+	if !strings.Contains(prop.CodePatch, "if c == nil") || prop.ReproTestPath != "repro_test.go" || !strings.Contains(prop.ReproTestContent, "TestReproNilCoupon") {
+		t.Fatalf("unexpected fix proposal: %+v", prop)
+	}
+}
