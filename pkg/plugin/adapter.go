@@ -44,12 +44,15 @@ type KeyValueMatch struct {
 }
 
 type OwnerRefSpec struct {
-	APIVersion       string `yaml:"apiVersion" json:"apiVersion"`
-	Kind             string `yaml:"kind" json:"kind"`
-	NameFromLabel    string `yaml:"nameFromLabel,omitempty" json:"nameFromLabel,omitempty"`
-	NameFromAnnot    string `yaml:"nameFromAnnotation,omitempty" json:"nameFromAnnotation,omitempty"`
-	NamespaceFromLab string `yaml:"namespaceFromLabel,omitempty" json:"namespaceFromLabel,omitempty"`
-	NamespaceDefault string `yaml:"namespaceDefault,omitempty" json:"namespaceDefault,omitempty"`
+	APIVersion          string   `yaml:"apiVersion" json:"apiVersion"`
+	Kind                string   `yaml:"kind" json:"kind"`
+	NameFromLabel       string   `yaml:"nameFromLabel,omitempty" json:"nameFromLabel,omitempty"`
+	NameFromLabels      []string `yaml:"nameFromLabels,omitempty" json:"nameFromLabels,omitempty"`
+	NameFromAnnot       string   `yaml:"nameFromAnnotation,omitempty" json:"nameFromAnnotation,omitempty"`
+	NameSplitBefore     string   `yaml:"nameSplitBefore,omitempty" json:"nameSplitBefore,omitempty"`
+	NamespaceFromLab    string   `yaml:"namespaceFromLabel,omitempty" json:"namespaceFromLabel,omitempty"`
+	NamespaceDefault    string   `yaml:"namespaceDefault,omitempty" json:"namespaceDefault,omitempty"`
+	StatusResourcesPath string   `yaml:"statusResourcesPath,omitempty" json:"statusResourcesPath,omitempty"`
 }
 
 type PatchAction struct {

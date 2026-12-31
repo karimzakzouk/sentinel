@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"strings"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
@@ -80,4 +82,73 @@ func (c *DynamicPatchClient) resolveGVR(gv schema.GroupVersion, kind string) (sc
 		return gv.WithResource(lower + "es"), true, nil
 	}
 	return gv.WithResource(lower + "s"), true, nil
+}
+
+func (c *DynamicPatchClient) ObjectExists(ctx context.Context, apiVersion, kind, namespace, name string) (bool, error) {
+	gv, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil {
+		return false, fmt.Errorf("parse apiVersion %q: %w", apiVersion, err)
+	}
+	gvr, namespaced, err := c.resolveGVR(gv, kind)
+	if err != nil {
+		return false, err
+	}
+	if namespaced {
+		_, err = c.dyn.Resource(gvr).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	} else {
+		_, err = c.dyn.Resource(gvr).Get(ctx, name, metav1.GetOptions{})
+	}
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// FindOwnerByStatusResource generically lists objects of (apiVersion, kind) in ownerNamespace
+// and returns the first object whose dot-separated statusPath slice contains an entry matching
+// targetKind, targetNamespace, and targetName (case-insensitive on kind).
+func (c *DynamicPatchClient) FindOwnerByStatusResource(ctx context.Context, apiVersion, kind, ownerNamespace, statusPath, targetKind, targetNamespace, targetName string) (string, error) {
+	gv, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil {
+		return "", fmt.Errorf("parse apiVersion %q: %w", apiVersion, err)
+	}
+	gvr, namespaced, err := c.resolveGVR(gv, kind)
+	if err != nil {
+		return "", err
+	}
+	var list *unstructured.UnstructuredList
+	if namespaced {
+		list, err = c.dyn.Resource(gvr).Namespace(ownerNamespace).List(ctx, metav1.ListOptions{})
+	} else {
+		list, err = c.dyn.Resource(gvr).List(ctx, metav1.ListOptions{})
+	}
+	if err != nil {
+		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	fields := strings.Split(statusPath, ".")
+	for _, item := range list.Items {
+		slice, found, err := unstructured.NestedSlice(item.Object, fields...)
+		if err != nil || !found {
+			continue
+		}
+		for _, entry := range slice {
+			m, ok := entry.(map[string]any)
+			if !ok {
+				continue
+			}
+			rk, _ := m["kind"].(string)
+			rn, _ := m["name"].(string)
+			rns, _ := m["namespace"].(string)
+			if strings.EqualFold(rk, targetKind) && rn == targetName && (rns == "" || rns == targetNamespace) {
+				return item.GetName(), nil
+			}
+		}
+	}
+	return "", nil
 }

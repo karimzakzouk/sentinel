@@ -9,12 +9,17 @@ spec:
       - key: argocd.argoproj.io/tracking-id
     anyLabels:
       - key: argocd.argoproj.io/instance
+      - key: app.kubernetes.io/instance
   ownerRef:
     apiVersion: argoproj.io/v1alpha1
     kind: Application
-    nameFromLabel: argocd.argoproj.io/instance
+    nameFromLabels:
+      - argocd.argoproj.io/instance
+      - app.kubernetes.io/instance
     nameFromAnnotation: argocd.argoproj.io/tracking-id
+    nameSplitBefore: ":"
     namespaceDefault: argocd
+    statusResourcesPath: status.resources
   pause:
     patchType: merge
     patch:

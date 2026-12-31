@@ -20,6 +20,14 @@ type PatchClient interface {
 	PatchObject(ctx context.Context, apiVersion, kind, namespace, name, patchType string, patchJSON []byte) error
 }
 
+// OwnerLookupClient is an optional extension of PatchClient that lets the generic adapter engine
+// verify an owner CRD exists (preventing shared-label collisions like app.kubernetes.io/instance
+// between Argo CD and Helm) and fall back to scanning an adapter's declared statusResourcesPath.
+type OwnerLookupClient interface {
+	ObjectExists(ctx context.Context, apiVersion, kind, namespace, name string) (bool, error)
+	FindOwnerByStatusResource(ctx context.Context, apiVersion, kind, ownerNamespace, statusPath, targetKind, targetNamespace, targetName string) (string, error)
+}
+
 // PauseToken captures the matched adapter and target controller object so Resume can undo Pause.
 type PauseToken struct {
 	AdapterName string `json:"adapter_name"`
@@ -68,33 +76,77 @@ func (e *Engine) Match(entity core.Entity) (plugin.IntegrationAdapter, bool) {
 	return plugin.MatchFirst(e.adapters, entity)
 }
 
-// PauseIfManaged matches entity against declarative adapters and applies the adapter's pause patch.
+// PauseIfManaged matches entity against declarative adapters (in priority order) and applies the
+// first adapter whose owning controller object can be resolved and verified.
+// Pass 1 checks direct label/annotation selectors; Pass 2 runs generic statusResourcesPath fallback
+// only if no direct selector matched an existing owner.
 func (e *Engine) PauseIfManaged(ctx context.Context, entity core.Entity) (*PauseToken, error) {
-	adapter, ok := e.Match(entity)
-	if !ok || adapter.Spec.Pause == nil {
-		return nil, nil
+	lookup, hasLookup := e.patcher.(OwnerLookupClient)
+
+	applyPause := func(adapter plugin.IntegrationAdapter, ns, name string) (*PauseToken, error) {
+		if e.patcher == nil {
+			return nil, fmt.Errorf("gitops engine has no patch client configured for adapter %s", adapter.Metadata.Name)
+		}
+		patchBytes, err := json.Marshal(adapter.Spec.Pause.Patch)
+		if err != nil {
+			return nil, err
+		}
+		if err := e.patcher.PatchObject(ctx, adapter.Spec.OwnerRef.APIVersion, adapter.Spec.OwnerRef.Kind, ns, name, adapter.Spec.Pause.PatchType, patchBytes); err != nil {
+			return nil, fmt.Errorf("pause %s (%s/%s): %w", adapter.Metadata.Name, ns, name, err)
+		}
+		return &PauseToken{
+			AdapterName: adapter.Metadata.Name,
+			APIVersion:  adapter.Spec.OwnerRef.APIVersion,
+			Kind:        adapter.Spec.OwnerRef.Kind,
+			Namespace:   ns,
+			Name:        name,
+		}, nil
 	}
-	if e.patcher == nil {
-		return nil, fmt.Errorf("gitops engine has no patch client configured for adapter %s", adapter.Metadata.Name)
+
+	// Pass 1: direct label/annotation selectors (verified via ObjectExists when supported).
+	for _, adapter := range e.adapters {
+		if adapter.Spec.Pause == nil || !adapter.MatchesEntity(entity) {
+			continue
+		}
+		if e.patcher == nil {
+			return nil, fmt.Errorf("gitops engine has no patch client configured for adapter %s", adapter.Metadata.Name)
+		}
+		candName, candNS := resolveOwnerTarget(adapter.Spec.OwnerRef, entity)
+		if candName == "" {
+			continue
+		}
+		if hasLookup {
+			exists, err := lookup.ObjectExists(ctx, adapter.Spec.OwnerRef.APIVersion, adapter.Spec.OwnerRef.Kind, candNS, candName)
+			if err != nil || !exists {
+				continue
+			}
+		}
+		return applyPause(adapter, candNS, candName)
 	}
-	name, ns := resolveOwnerTarget(adapter.Spec.OwnerRef, entity)
-	if name == "" {
-		return nil, nil
+
+	// Pass 2: generic statusResourcesPath fallback when no direct selector resolved an existing owner.
+	if hasLookup {
+		for _, adapter := range e.adapters {
+			if adapter.Spec.Pause == nil || adapter.Spec.OwnerRef.StatusResourcesPath == "" {
+				continue
+			}
+			candNS := resolveOwnerNamespace(adapter.Spec.OwnerRef, entity)
+			found, err := lookup.FindOwnerByStatusResource(
+				ctx,
+				adapter.Spec.OwnerRef.APIVersion,
+				adapter.Spec.OwnerRef.Kind,
+				candNS,
+				adapter.Spec.OwnerRef.StatusResourcesPath,
+				entity.Kind,
+				entity.Scope,
+				entity.Name,
+			)
+			if err == nil && found != "" {
+				return applyPause(adapter, candNS, found)
+			}
+		}
 	}
-	patchBytes, err := json.Marshal(adapter.Spec.Pause.Patch)
-	if err != nil {
-		return nil, err
-	}
-	if err := e.patcher.PatchObject(ctx, adapter.Spec.OwnerRef.APIVersion, adapter.Spec.OwnerRef.Kind, ns, name, adapter.Spec.Pause.PatchType, patchBytes); err != nil {
-		return nil, fmt.Errorf("pause %s (%s/%s): %w", adapter.Metadata.Name, ns, name, err)
-	}
-	return &PauseToken{
-		AdapterName: adapter.Metadata.Name,
-		APIVersion:  adapter.Spec.OwnerRef.APIVersion,
-		Kind:        adapter.Spec.OwnerRef.Kind,
-		Namespace:   ns,
-		Name:        name,
-	}, nil
+	return nil, nil
 }
 
 // Resume reverses a prior PauseIfManaged using the matched adapter's resume patch.
@@ -118,13 +170,28 @@ func resolveOwnerTarget(ref plugin.OwnerRefSpec, entity core.Entity) (name, name
 	if ref.NameFromLabel != "" {
 		name = entity.Labels[ref.NameFromLabel]
 	}
+	if name == "" {
+		for _, lbl := range ref.NameFromLabels {
+			if v := entity.Labels[lbl]; v != "" {
+				name = v
+				break
+			}
+		}
+	}
 	if name == "" && ref.NameFromAnnot != "" {
 		name = entity.Annotations[ref.NameFromAnnot]
-		// Argo CD tracking-id format is "<app-name>:<group>/<kind>:<ns>/<name>"; K8s names never contain ":".
-		if idx := strings.IndexByte(name, ':'); idx > 0 {
+	}
+	if name != "" && ref.NameSplitBefore != "" {
+		if idx := strings.Index(name, ref.NameSplitBefore); idx > 0 {
 			name = name[:idx]
 		}
 	}
+	namespace = resolveOwnerNamespace(ref, entity)
+	return name, namespace
+}
+
+func resolveOwnerNamespace(ref plugin.OwnerRefSpec, entity core.Entity) string {
+	var namespace string
 	if ref.NamespaceFromLab != "" {
 		namespace = entity.Labels[ref.NamespaceFromLab]
 	}
@@ -134,5 +201,5 @@ func resolveOwnerTarget(ref plugin.OwnerRefSpec, entity core.Entity) (name, name
 	if namespace == "" {
 		namespace = entity.Scope
 	}
-	return name, namespace
+	return namespace
 }

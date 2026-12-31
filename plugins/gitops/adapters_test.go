@@ -71,17 +71,13 @@ func TestDynamicPatchClientFluxPauseAndResume(t *testing.T) {
 	}
 }
 
-func TestArgoCDAdapter_TrackingIDAnnotation(t *testing.T) {
-	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	gvr := schema.GroupVersionResource{Group: "argoproj.io", Version: "v1alpha1", Resource: "applications"}
-
-	app := &unstructured.Unstructured{
+func makeArgoApp(name, targetNS, targetDep string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": "argoproj.io/v1alpha1",
 			"kind":       "Application",
 			"metadata": map[string]any{
-				"name":      "bb-argo-app",
+				"name":      name,
 				"namespace": "argocd",
 			},
 			"spec": map[string]any{
@@ -89,46 +85,120 @@ func TestArgoCDAdapter_TrackingIDAnnotation(t *testing.T) {
 					"automated": map[string]any{"prune": true, "selfHeal": true},
 				},
 			},
+			"status": map[string]any{
+				"resources": []any{
+					map[string]any{
+						"group":     "apps",
+						"kind":      "Deployment",
+						"namespace": targetNS,
+						"name":      targetDep,
+					},
+				},
+			},
 		},
 	}
+}
 
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
-		gvr: "ApplicationList",
-	}, app)
-
+func TestArgoCDAdapter_AllTrackingMethodsAndHelmNonCollision(t *testing.T) {
+	ctx := context.Background()
+	gvr := schema.GroupVersionResource{Group: "argoproj.io", Version: "v1alpha1", Resource: "applications"}
 	adapters, err := gitops.LoadBuiltinAdapters()
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng := gitops.NewEngine(adapters, gitops.NewDynamicPatchClientWithInterfaces(dyn, nil))
 
-	entity := core.Entity{
-		ID:    "k8s://bb-argocd/deployment/argo-app",
-		Kind:  "deployment",
-		Scope: "bb-argocd",
-		Name:  "argo-app",
-		Annotations: map[string]string{
-			"argocd.argoproj.io/tracking-id": "bb-argo-app:apps/Deployment:bb-argocd/argo-app",
+	cases := []struct {
+		name   string
+		entity core.Entity
+	}{
+		{
+			name: "annotation_tracking_argo3",
+			entity: core.Entity{
+				ID:    "k8s://bb-argocd/deployment/argo-app",
+				Kind:  "deployment",
+				Scope: "bb-argocd",
+				Name:  "argo-app",
+				Annotations: map[string]string{
+					"argocd.argoproj.io/tracking-id": "bb-argo-app:apps/Deployment:bb-argocd/argo-app",
+				},
+			},
+		},
+		{
+			name: "label_tracking_argo2_default",
+			entity: core.Entity{
+				ID:    "k8s://bb-argocd/deployment/argo-app",
+				Kind:  "deployment",
+				Scope: "bb-argocd",
+				Name:  "argo-app",
+				Labels: map[string]string{
+					"app.kubernetes.io/instance": "bb-argo-app",
+				},
+			},
+		},
+		{
+			name: "status_resources_fallback_no_labels_or_annotations",
+			entity: core.Entity{
+				ID:    "k8s://bb-argocd/deployment/argo-app",
+				Kind:  "deployment",
+				Scope: "bb-argocd",
+				Name:  "argo-app",
+			},
 		},
 	}
 
-	tok, err := eng.PauseIfManaged(ctx, entity)
-	if err != nil || tok == nil || tok.AdapterName != "argocd" || tok.Name != "bb-argo-app" || tok.Namespace != "argocd" {
-		t.Fatalf("pause argocd failed: tok=%+v err=%v", tok, err)
-	}
-	got, err := dyn.Resource(gvr).Namespace("argocd").Get(ctx, "bb-argo-app", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if auto, found, _ := unstructured.NestedMap(got.Object, "spec", "syncPolicy", "automated"); found && len(auto) > 0 {
-		t.Fatalf("expected spec.syncPolicy.automated paused (nil), got %+v", auto)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+				gvr: "ApplicationList",
+			}, makeArgoApp("bb-argo-app", "bb-argocd", "argo-app"))
+			eng := gitops.NewEngine(adapters, gitops.NewDynamicPatchClientWithInterfaces(dyn, nil))
+
+			tok, err := eng.PauseIfManaged(ctx, tc.entity)
+			if err != nil || tok == nil || tok.AdapterName != "argocd" || tok.Name != "bb-argo-app" || tok.Namespace != "argocd" {
+				t.Fatalf("pause argocd (%s) failed: tok=%+v err=%v", tc.name, tok, err)
+			}
+			got, err := dyn.Resource(gvr).Namespace("argocd").Get(ctx, "bb-argo-app", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if auto, found, _ := unstructured.NestedMap(got.Object, "spec", "syncPolicy", "automated"); found && len(auto) > 0 {
+				t.Fatalf("expected spec.syncPolicy.automated paused (nil), got %+v", auto)
+			}
+
+			if err := eng.Resume(ctx, tok); err != nil {
+				t.Fatalf("resume argocd (%s) failed: %v", tc.name, err)
+			}
+			gotAfter, _ := dyn.Resource(gvr).Namespace("argocd").Get(ctx, "bb-argo-app", metav1.GetOptions{})
+			if selfHeal, _, _ := unstructured.NestedBool(gotAfter.Object, "spec", "syncPolicy", "automated", "selfHeal"); !selfHeal {
+				t.Fatalf("expected spec.syncPolicy.automated.selfHeal=true after resume, got %+v", gotAfter.Object)
+			}
+		})
 	}
 
-	if err := eng.Resume(ctx, tok); err != nil {
-		t.Fatalf("resume argocd failed: %v", err)
-	}
-	gotAfter, _ := dyn.Resource(gvr).Namespace("argocd").Get(ctx, "bb-argo-app", metav1.GetOptions{})
-	if selfHeal, _, _ := unstructured.NestedBool(gotAfter.Object, "spec", "syncPolicy", "automated", "selfHeal"); !selfHeal {
-		t.Fatalf("expected spec.syncPolicy.automated.selfHeal=true after resume, got %+v", gotAfter.Object)
-	}
+	t.Run("helm_workload_with_instance_label_does_not_match_argocd", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+			gvr: "ApplicationList",
+		})
+		eng := gitops.NewEngine(adapters, gitops.NewDynamicPatchClientWithInterfaces(dyn, nil))
+
+		helmEntity := core.Entity{
+			ID:    "k8s://prod/deployment/my-chart",
+			Kind:  "deployment",
+			Scope: "prod",
+			Name:  "my-chart",
+			Labels: map[string]string{
+				"app.kubernetes.io/instance":   "my-helm-release",
+				"app.kubernetes.io/managed-by": "Helm",
+			},
+		}
+		tok, err := eng.PauseIfManaged(ctx, helmEntity)
+		if err != nil {
+			t.Fatalf("unexpected error for helm workload: %v", err)
+		}
+		if tok != nil {
+			t.Fatalf("expected nil pause token for non-Argo Helm workload, got %+v", tok)
+		}
+	})
 }
