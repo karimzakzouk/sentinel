@@ -129,7 +129,11 @@ func (p *Prober) tickTarget(ctx context.Context, sink plugin.EventSink, eid core
 		sample = 1.0
 	} else {
 		p.mu.Lock()
-		st.everSucceeded = true
+		if !st.everSucceeded {
+			st.everSucceeded = true
+			// Clear any pre-deployment DNS/connection errors accumulated before the service existed.
+			st.samples = nil
+		}
 		p.mu.Unlock()
 	}
 	p.mu.Lock()
@@ -169,7 +173,7 @@ func (p *Prober) tickTarget(ctx context.Context, sink plugin.EventSink, eid core
 	p.mu.RLock()
 	seenOK := st.everSucceeded
 	p.mu.RUnlock()
-	if sink != nil && seenOK && recentCount >= 2 && errRate >= st.cfg.ErrorThreshold {
+	if sink != nil && seenOK && sample == 1.0 && recentCount >= 2 && errRate >= st.cfg.ErrorThreshold {
 		_ = sink.EmitSignal(ctx, core.Signal{
 			ID:         uuid.NewString(),
 			EntityID:   eid,
