@@ -426,8 +426,7 @@ func (p *Plugin) ReadPodLogs(ctx context.Context, namespace, pod, container stri
 	}
 	clean := redact.Text(string(b))
 	var templates []logs.TemplateResult
-	for _, line := range strings.Split(clean, "
-") {
+	for _, line := range strings.Split(clean, "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
