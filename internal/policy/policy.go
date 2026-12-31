@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"cel.dev/cel-go/cel"
 	"github.com/karimzakzouk/sentinel/pkg/core"
@@ -227,11 +228,6 @@ func (e *CELEngine) Evaluate(_ context.Context, in EvalInput) (Verdict, error) {
 		},
 	}
 
-	// Hard observe mode blocks all writes even if rules would allow.
-	if e.defaultMode == ModeObserve {
-		return Verdict{Decision: DecisionObserve, Rule: "default-mode-observe", Reason: "policy is in observe (watch-only) mode"}, nil
-	}
-
 	for _, cr := range e.rules {
 		out, _, err := cr.prg.Eval(vars)
 		if err != nil {
@@ -241,19 +237,26 @@ func (e *CELEngine) Evaluate(_ context.Context, in EvalInput) (Verdict, error) {
 		if !ok || !matched {
 			continue
 		}
-		// Deny is always final, even with human approval.
+		// Deny is always final, even with human approval or observe defaultMode.
 		if cr.rule.Effect == DecisionDeny {
 			return Verdict{Decision: DecisionDeny, Rule: cr.rule.Name, Reason: cr.rule.Reason}, nil
+		}
+		isCROverride := strings.HasPrefix(cr.rule.Name, "cr/")
+		if e.defaultMode == ModeObserve && !isCROverride {
+			return Verdict{Decision: DecisionObserve, Rule: "default-mode-observe", Reason: "policy is in observe (watch-only) mode"}, nil
 		}
 		if cr.rule.Effect == DecisionRequireApproval && in.HumanApproved {
 			return Verdict{Decision: DecisionAllow, Rule: cr.rule.Name, Reason: "approved by human"}, nil
 		}
-		if cr.rule.Effect == DecisionAllow && e.defaultMode == ModeApprove && !in.HumanApproved {
+		if cr.rule.Effect == DecisionAllow && e.defaultMode == ModeApprove && !isCROverride && !in.HumanApproved {
 			return Verdict{Decision: DecisionRequireApproval, Rule: "default-mode-approve", Reason: "policy default_mode requires human approval"}, nil
 		}
 		return Verdict{Decision: cr.rule.Effect, Rule: cr.rule.Name, Reason: cr.rule.Reason}, nil
 	}
 
+	if e.defaultMode == ModeObserve {
+		return Verdict{Decision: DecisionObserve, Rule: "default-mode-observe", Reason: "policy is in observe (watch-only) mode"}, nil
+	}
 	if e.defaultMode == ModeAuto {
 		return Verdict{Decision: DecisionAllow, Rule: "default-mode-auto", Reason: "allowed by default auto mode"}, nil
 	}
