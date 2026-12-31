@@ -315,3 +315,108 @@ jobs:
             curl -sS http://127.0.0.1:18080/api/v1/incidents || true
             exit 1
           fi
+
+  live-groq-fix-pr:
+    name: Live Groq LLM Fix Agent + Anti-Gaming Judge + Real PR E2E
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/v3'
+    timeout-minutes: 15
+    env:
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      SENTINEL_FORGE_TOKEN: ${{ secrets.SENTINEL_FORGE_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Check secrets present (gated on push to v3)
+        run: |
+          if [ -z "$GROQ_API_KEY" ] || [ -z "$SENTINEL_FORGE_TOKEN" ]; then
+            echo "Secrets not configured; failing gated live-fix job"
+            exit 1
+          fi
+
+      - name: Ensure kind, kubectl, helm
+        run: |
+          command -v kind >/dev/null || (curl -fsSL https://kind.sigs.k8s.io/dl/v0.27.0/kind-linux-amd64 -o /tmp/kind && sudo install -m 0755 /tmp/kind /usr/local/bin/kind)
+          command -v kubectl >/dev/null || (curl -fsSL https://dl.k8s.io/release/v1.32.2/bin/linux/amd64/kubectl -o /tmp/kubectl && sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl)
+          command -v helm >/dev/null || (curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash)
+
+      - name: Create kind cluster
+        run: kind create cluster --name sentinel-livefix --wait 90s
+
+      - name: Build & load Sentinel, helper, and fixture v1/v2 images with OCI revision labels
+        run: |
+          docker build -t sentinel:livefix .
+          docker build -t sentinel-bb-helper:livefix test/blackbox/helper
+          git clone https://github.com/karimzakzouk/sentinel-fixture.git /tmp/fixture
+          git -C /tmp/fixture checkout v1
+          V1_SHA=$(git -C /tmp/fixture rev-parse HEAD)
+          docker build --build-arg GIT_REV="$V1_SHA" -t sentinel-fixture:v1 /tmp/fixture
+          git -C /tmp/fixture checkout v2
+          V2_SHA=$(git -C /tmp/fixture rev-parse HEAD)
+          docker build --build-arg GIT_REV="$V2_SHA" -t sentinel-fixture:v2 /tmp/fixture
+          echo "FIXTURE_V1_SHA=$V1_SHA" >> "$GITHUB_ENV"
+          echo "FIXTURE_V2_SHA=$V2_SHA" >> "$GITHUB_ENV"
+          kind load docker-image sentinel:livefix --name sentinel-livefix
+          kind load docker-image sentinel-bb-helper:livefix --name sentinel-livefix
+          kind load docker-image sentinel-fixture:v1 --name sentinel-livefix
+          kind load docker-image sentinel-fixture:v2 --name sentinel-livefix
+
+      - name: Install Sentinel via Helm pointing at real Groq API + GitHub Forge
+        run: |
+          kubectl create namespace sentinel-system --dry-run=client -o yaml | kubectl apply -f -
+          kubectl create namespace live-fix --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n sentinel-system create secret generic sentinel-llm-forge \
+            --from-literal=GROQ_API_KEY="$GROQ_API_KEY" \
+            --from-literal=SENTINEL_FORGE_TOKEN="$SENTINEL_FORGE_TOKEN"
+          helm install sentinel charts/sentinel \
+            --namespace sentinel-system \
+            --set image.repository=sentinel \
+            --set image.tag=livefix \
+            --set image.pullPolicy=Never \
+            --set policy.defaultMode=observe \
+            --set policy.watchCRDs=true \
+            --set verification.shortHorizon=20s \
+            --set verification.pollInterval=2s \
+            --set verification.minTrafficFloor=1.0 \
+            --set llm.provider=openai-compatible \
+            --set llm.baseURL=https://api.groq.com/openai/v1 \
+            --set llm.model=openai/gpt-oss-120b \
+            --set llm.apiKeySecretName=sentinel-llm-forge \
+            --set llm.apiKeySecretKey=GROQ_API_KEY \
+            --set llm.maxBudgetUSD=1.0 \
+            --set llm.maxTokensPerRun=80000 \
+            --set llm.maxSteps=14 \
+            --set forge.provider=github \
+            --set forge.tokenEnv=SENTINEL_FORGE_TOKEN \
+            --set forge.baseBranch=main \
+            --set rbac.enableMitigationWrites=true \
+            --set 'rbac.targetNamespaces={live-fix}' \
+            -f test/livefix/values.yaml
+          kubectl -n sentinel-system rollout status deployment/sentinel-sentinel --timeout=120s
+          cat <<'EOF' | kubectl apply -f -
+          apiVersion: sentinel.io/v1alpha1
+          kind: SentinelPolicy
+          metadata:
+            name: auto-live-fix
+            namespace: live-fix
+          spec:
+            defaultMode: auto
+          EOF
+          sleep 3
+
+      - name: Run Live Groq Fix Agent + Anti-Gaming Judge + Real GitHub PR E2E
+        run: |
+          kubectl -n sentinel-system port-forward svc/sentinel-sentinel 18080:8080 &
+          PF=$!
+          trap "kill $PF 2>/dev/null || true" EXIT
+          sleep 3
+          curl -fsS http://127.0.0.1:18080/healthz
+          if ! go test -v -tags=livefix -count=1 -timeout=8m ./test/livefix/...; then
+            echo "=== SENTINEL POD LOGS ==="
+            kubectl -n sentinel-system logs deployment/sentinel-sentinel --tail=250 || true
+            exit 1
+          fi

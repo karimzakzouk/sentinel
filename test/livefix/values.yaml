@@ -1,0 +1,5 @@
+probes:
+  - entity_id: k8s://live-fix/deployment/checkout
+    url: http://checkout.live-fix.svc.cluster.local:8081/checkout?coupon=UNKNOWN
+    metrics_url: http://checkout.live-fix.svc.cluster.local:8081/stats
+    interval: 2s
