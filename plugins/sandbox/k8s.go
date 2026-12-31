@@ -83,17 +83,20 @@ func (k *K8sSandbox) Run(ctx context.Context, req core.SandboxRunRequest) (core.
 		img = k.defaultImage
 	}
 	runAsNonRoot := true
+	runAsUser := int64(10001)
 	allowPrivEsc := false
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "runner", Namespace: nsName},
 		Spec: corev1.PodSpec{
 			RestartPolicy: corev1.RestartPolicyNever,
 			Containers: []corev1.Container{{
-				Name:    "runner",
-				Image:   img,
-				Command: req.Command,
+				Name:            "runner",
+				Image:           img,
+				ImagePullPolicy: corev1.PullIfNotPresent,
+				Command:         req.Command,
 				SecurityContext: &corev1.SecurityContext{
 					RunAsNonRoot:             &runAsNonRoot,
+					RunAsUser:                &runAsUser,
 					AllowPrivilegeEscalation: &allowPrivEsc,
 				},
 			}},

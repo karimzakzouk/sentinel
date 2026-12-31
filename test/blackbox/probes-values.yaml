@@ -1,0 +1,21 @@
+probes:
+  - entity_id: k8s://bb-auto/deployment/web-crash
+    url: http://web-crash.bb-auto.svc.cluster.local:8081/checkout
+    metrics_url: http://web-crash.bb-auto.svc.cluster.local:8081/stats
+    interval: 2s
+  - entity_id: k8s://bb-auto/deployment/web-traffic
+    url: http://web-traffic.bb-auto.svc.cluster.local:8081/checkout
+    metrics_url: http://web-traffic.bb-auto.svc.cluster.local:8081/stats
+    interval: 2s
+  - entity_id: k8s://bb-auto/deployment/web-oom
+    url: http://web-oom.bb-auto.svc.cluster.local:8081/checkout
+    metrics_url: http://web-oom.bb-auto.svc.cluster.local:8081/stats
+    interval: 2s
+  - entity_id: k8s://bb-auto/deployment/web-silenced
+    url: http://web-silenced.bb-auto.svc.cluster.local:8081/checkout
+    metrics_url: http://web-silenced.bb-auto.svc.cluster.local:8081/stats
+    interval: 2s
+  - entity_id: k8s://bb-flux/deployment/flux-app
+    url: http://flux-app.bb-flux.svc.cluster.local:8081/checkout
+    metrics_url: http://flux-app.bb-flux.svc.cluster.local:8081/stats
+    interval: 2s
