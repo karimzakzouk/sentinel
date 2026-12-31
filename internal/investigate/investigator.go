@@ -56,27 +56,30 @@ func (inv *Investigator) RegisterReadOnlyTool(def llm.ToolDef, fn ToolFunc) {
 }
 
 func (inv *Investigator) Investigate(ctx context.Context, incidentID string, det detect.Detection, podLogs string, newPodsOnly bool) (core.InvestigationResult, error) {
-	if det.Kind == "hard_failure" && newPodsOnly && len(det.RecentChanges) == 1 && det.RecentChanges[0].Kind == "rollout" {
-		chg := det.RecentChanges[0]
-		res := core.InvestigationResult{
-			Summary:       fmt.Sprintf("fast-path reflex: %s on new-revision pods immediately after rollout %s", det.Signal.Name, chg.Summary),
-			TriggerChange: &chg,
-			Confidence:    0.95,
-			FastPath:      true,
-			ProposedAction: &core.ActionRequest{
-				IdempotencyKey: incidentID + ":fastpath:rollback",
-				IncidentID:     incidentID,
-				ActionID:       "k8s.deployment.rollback",
-				TargetEntity:   chg.EntityID,
-				Reason:         "new-revision pods hard-failing immediately after rollout",
-			},
-			Evidence:    []string{det.Summary, chg.Summary},
-			CompletedAt: time.Now().UTC(),
+	if det.Kind == "hard_failure" && (newPodsOnly || det.Signal.Labels["new_revision"] == "true") && len(det.RecentChanges) > 0 {
+		if chg, target, actionID, ok := selectFastPathChange(inv.graph, det); ok {
+			res := core.InvestigationResult{
+				Summary:       fmt.Sprintf("fast-path reflex: %s immediately after %s (%s)", det.Signal.Name, chg.Kind, chg.Summary),
+				TriggerChange: &chg,
+				Confidence:    0.95,
+				FastPath:      true,
+				Evidence:      []string{det.Summary, chg.Summary},
+				CompletedAt:   time.Now().UTC(),
+			}
+			if actionID != "" {
+				res.ProposedAction = &core.ActionRequest{
+					IdempotencyKey: incidentID + ":fastpath:" + actionID,
+					IncidentID:     incidentID,
+					ActionID:       actionID,
+					TargetEntity:   target,
+					Reason:         fmt.Sprintf("%s immediately after %s", det.Signal.Name, chg.Kind),
+				}
+			}
+			if inv.ledger != nil {
+				_, _ = inv.ledger.Record(ctx, incidentID, "investigator", "fastpath_result", res)
+			}
+			return res, nil
 		}
-		if inv.ledger != nil {
-			_, _ = inv.ledger.Record(ctx, incidentID, "investigator", "fastpath_result", res)
-		}
-		return res, nil
 	}
 
 	if inv.provider == nil {
@@ -288,4 +291,46 @@ func parseVerdictJSON(incidentID, content string, changes []core.Change) (core.I
 		}
 	}
 	return res, nil
+}
+
+// selectFastPathChange picks the most relevant recent change in the entity's graph neighborhood.
+// Priority:
+// 1. If a ConfigMap/Secret used by the workload changed (config_hash/secret_hash) around a config_rollout,
+//    blame the config_hash/secret_hash directly.
+// 2. Otherwise, pick the most recent rollout, resource_change, or config_rollout on the root workload
+//    and propose k8s.deployment.rollback.
+func selectFastPathChange(g *graph.Graph, det detect.Detection) (core.Change, core.EntityID, string, bool) {
+	rootID := det.EntityID
+	if g != nil {
+		rootID = g.RootOwner(det.EntityID)
+	}
+	var latestConfig *core.Change
+	var latestDeploy *core.Change
+	for i := range det.RecentChanges {
+		c := det.RecentChanges[i]
+		switch c.Kind {
+		case "config_hash", "secret_hash":
+			if latestConfig == nil || c.OccurredAt.After(latestConfig.OccurredAt) {
+				cp := c
+				latestConfig = &cp
+			}
+		case "rollout", "resource_change", "config_rollout":
+			if latestDeploy == nil || c.OccurredAt.After(latestDeploy.OccurredAt) {
+				cp := c
+				latestDeploy = &cp
+			}
+		}
+	}
+	// If a config/secret changed and there was no image/resource rollout after it, blame the config change.
+	if latestConfig != nil && (latestDeploy == nil || latestDeploy.Kind == "config_rollout") {
+		return *latestConfig, rootID, "", true
+	}
+	if latestDeploy != nil {
+		target := latestDeploy.EntityID
+		if target == "" {
+			target = rootID
+		}
+		return *latestDeploy, target, "k8s.deployment.rollback", true
+	}
+	return core.Change{}, "", "", false
 }

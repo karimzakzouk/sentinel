@@ -19,6 +19,7 @@ type Snapshot struct {
 	ReadyEndpoints     int
 	DesiredEndpoints   int
 	ObservedTrafficRPS float64
+	RequireTraffic     bool // when true, ObservedTrafficRPS >= MinTrafficFloor is strictly required (not bypassed by synthetic probe alone)
 	SyntheticProbe     *core.CheckResult
 	PreErrorSamples    []float64 // baseline error-rate samples before incident
 	PostErrorSamples   []float64 // error-rate samples after mitigation
@@ -84,18 +85,22 @@ func (v *Verifier) VerifyShort(ctx context.Context, incidentID string, entityID 
 		checks = append(checks, *snap.SyntheticProbe)
 	}
 	trafficOK := snap.ObservedTrafficRPS >= v.cfg.MinTrafficFloor
+	gatePassed := trafficOK || probeOK
+	if snap.RequireTraffic {
+		gatePassed = trafficOK && (snap.SyntheticProbe == nil || probeOK)
+	}
 	checks = append(checks, core.CheckResult{
 		CheckID:    "verify.traffic_or_probe",
 		EntityID:   entityID,
 		Kind:       core.CheckTraffic,
-		Passed:     trafficOK || probeOK,
+		Passed:     gatePassed,
 		Value:      snap.ObservedTrafficRPS,
 		Baseline:   v.cfg.MinTrafficFloor,
 		SampleSize: 1,
-		Detail:     fmt.Sprintf("rps=%.2f (floor=%.2f) synthetic_probe_ok=%v", snap.ObservedTrafficRPS, v.cfg.MinTrafficFloor, probeOK),
+		Detail:     fmt.Sprintf("rps=%.2f (floor=%.2f) synthetic_probe_ok=%v require_traffic=%v", snap.ObservedTrafficRPS, v.cfg.MinTrafficFloor, probeOK, snap.RequireTraffic),
 		CheckedAt:  now,
 	})
-	if !trafficOK && !probeOK {
+	if !gatePassed {
 		return v.finalize(ctx, incidentID, Report{
 			Passed:     false,
 			Reason:     "traffic/liveness gate failed: zero traffic and no passing synthetic probe (service may be silenced)",

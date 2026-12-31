@@ -5,20 +5,32 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sync/atomic"
+	"time"
 )
 
+var oomSink [][]byte
+var reqTotal atomic.Int64
+
 // sentinel-testapp is a minimal real workload used in kind E2E tests.
-// Behavior is controlled via MODE env var:
-//   - "healthy" (default): /healthz -> 200, /checkout -> 200
+// Behavior is controlled via MODE (or APP_MODE) env var:
+//   - "healthy" / "ok" (default): /healthz -> 200, / and /checkout -> 200
 //   - "crash": exits immediately with code 1 (triggers CrashLoopBackOff)
-//   - "http500": /healthz -> 200 (passes readiness!), /checkout -> 500 + logs panic
+//   - "http500": /healthz -> 200 (passes readiness!), / and /checkout -> 500 + logs panic
 //   - "oom": allocates memory until OOMKilled by kernel cgroup limit
 func main() {
 	mode := os.Getenv("MODE")
 	if mode == "" {
+		mode = os.Getenv("APP_MODE")
+	}
+	if mode == "" {
 		mode = "healthy"
 	}
-	log.Printf("sentinel-testapp starting in MODE=%s", mode)
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8081"
+	}
+	log.Printf("sentinel-testapp starting in MODE=%s port=%s", mode, port)
 
 	switch mode {
 	case "crash":
@@ -26,21 +38,27 @@ func main() {
 		os.Exit(1)
 	case "oom":
 		log.Println("allocating memory to trigger OOMKilled")
-		var blocks [][]byte
 		for {
 			b := make([]byte, 8*1024*1024)
 			for i := 0; i < len(b); i += 4096 {
 				b[i] = 1
 			}
-			blocks = append(blocks, b)
+			oomSink = append(oomSink, b)
+			time.Sleep(10 * time.Millisecond)
 		}
 	}
 
-	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprintln(w, "ok")
 	})
-	http.HandleFunc("/checkout", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/stats", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"requests_total":%d}`+"\n", reqTotal.Load())
+	})
+	handleWork := func(w http.ResponseWriter, _ *http.Request) {
+		reqTotal.Add(1)
 		if mode == "http500" {
 			log.Println("ERROR: panic: runtime error: invalid memory address or nil pointer dereference in checkout")
 			w.WriteHeader(http.StatusInternalServerError)
@@ -49,7 +67,14 @@ func main() {
 		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprintln(w, "checkout ok")
-	})
+	}
+	mux.HandleFunc("/checkout", handleWork)
+	mux.HandleFunc("/", handleWork)
 
-	log.Fatal(http.ListenAndServe(":8081", nil))
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	log.Fatal(srv.ListenAndServe())
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/karimzakzouk/sentinel/plugins/prober"
 	"github.com/karimzakzouk/sentinel/plugins/sandbox"
 	"github.com/spf13/cobra"
+	"k8s.io/client-go/dynamic"
 	k8s "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -128,7 +129,8 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	g := graph.New(st)
 	reg := plugin.NewRegistry()
 
-	_ = reg.Register(prober.New(5 * time.Second))
+	prob := prober.New(5 * time.Second)
+	_ = reg.Register(prob)
 	_ = reg.Register(sandbox.NewLocal())
 
 	adapters, err := gitops.LoadBuiltinAdapters()
@@ -142,10 +144,16 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 		}
 		adapters = append(adapters, extra...)
 	}
+
+	restCfg, restErr := buildRestConfig()
 	var patcher gitops.PatchClient
-	if restCfg, rErr := buildRestConfig(); rErr == nil {
+	var dynClient dynamic.Interface
+	if restErr == nil {
 		if dp, dErr := gitops.NewDynamicPatchClient(restCfg); dErr == nil {
 			patcher = dp
+		}
+		if dc, dErr := dynamic.NewForConfig(restCfg); dErr == nil {
+			dynClient = dc
 		}
 	}
 	goEng := gitops.NewEngine(adapters, patcher)
@@ -154,7 +162,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	if err != nil {
 		return err
 	}
-	polEng, err := policy.NewCELEngine(ps)
+	polEng, err := policy.NewHotEngine(ps)
 	if err != nil {
 		return err
 	}
@@ -170,25 +178,40 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	act := actor.New(reg, polEng, st, led, goEng)
 	ver := verify.New(cfg.Verification, st, led)
 	not := notify.FromConfig(cfg.Notify)
-	eng := engine.New(st, led, g, det, inv, act, ver, not)
+	eng := engine.New(st, led, g, det, inv, act, ver, not).
+		WithVerificationConfig(cfg.Verification).
+		WithSnapshotCollector(engine.SnapshotCollectorFunc(func(vCtx context.Context, entityID core.EntityID) verify.Snapshot {
+			return prob.CollectSnapshot(vCtx, g, entityID)
+		}))
 
 	g.OnSignal(func(sCtx context.Context, s core.Signal) {
-		if _, err := eng.HandleSignal(sCtx, s, "", false); err != nil {
+		newRev := s.Labels["new_revision"] == "true"
+		if _, err := eng.HandleSignal(sCtx, s, "", newRev); err != nil {
 			log.Printf("signal handling error for %s: %v", s.EntityID, err)
 		}
 	})
 
-	if kc, err := buildKubeClient(); err == nil {
-		kp := k8splugin.New(kc, namespace)
-		if err := reg.Register(kp); err != nil {
-			return err
+	if restErr == nil {
+		if kc, err := k8s.NewForConfig(restCfg); err == nil {
+			kp := k8splugin.New(kc, namespace)
+			if err := reg.Register(kp); err != nil {
+				return err
+			}
+			if err := kp.Start(ctx, g); err != nil {
+				return fmt.Errorf("start kubernetes plugin: %w", err)
+			}
+			log.Printf("kubernetes plugin active (namespace=%q)", namespace)
+			if cfg.Policy.WatchCRDs && dynClient != nil {
+				_ = k8splugin.StartPolicyWatcher(ctx, dynClient, namespace, polEng)
+			}
 		}
-		if err := kp.Start(ctx, g); err != nil {
-			return fmt.Errorf("start kubernetes plugin: %w", err)
-		}
-		log.Printf("kubernetes plugin active (namespace=%q)", namespace)
 	} else {
-		log.Printf("no kubernetes cluster detected (%v); running API/core in standalone mode", err)
+		log.Printf("no kubernetes cluster detected (%v); running API/core in standalone mode", restErr)
+	}
+
+	if len(cfg.Probes) > 0 {
+		prob.Start(ctx, g, cfg.Probes)
+		log.Printf("prober active with %d configured target(s)", len(cfg.Probes))
 	}
 
 	srv := &http.Server{
@@ -201,6 +224,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
+		_ = eng.Close()
 		_ = reg.CloseAll()
 	}()
 
@@ -224,12 +248,4 @@ func buildRestConfig() (*rest.Config, error) {
 	}
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, &clientcmd.ConfigOverrides{}).ClientConfig()
-}
-
-func buildKubeClient() (k8s.Interface, error) {
-	cfg, err := buildRestConfig()
-	if err != nil {
-		return nil, err
-	}
-	return k8s.NewForConfig(cfg)
 }

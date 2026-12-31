@@ -41,6 +41,10 @@ type Plugin struct {
 	secretHashes map[string]map[string]string // ns/name -> key -> sha256
 	cmHashes     map[string]map[string]string
 	depImages    map[string]string // ns/name -> joined images
+	depResources map[string]string // ns/name -> serialized container resources
+	depSpecHash  map[string]string // ns/name -> pod template env/config/annotations hash
+	depRevs      map[string]string // ns/name -> current deployment revision
+	rsRevs       map[string]string // ns/name -> replicaset revision
 	stopCh       chan struct{}
 }
 
@@ -52,6 +56,10 @@ func New(client k8s.Interface, namespace string) *Plugin {
 		secretHashes: make(map[string]map[string]string),
 		cmHashes:     make(map[string]map[string]string),
 		depImages:    make(map[string]string),
+		depResources: make(map[string]string),
+		depSpecHash:  make(map[string]string),
+		depRevs:      make(map[string]string),
+		rsRevs:       make(map[string]string),
 	}
 }
 
@@ -201,28 +209,70 @@ func (p *Plugin) handleDeployment(ctx context.Context, sink plugin.EventSink, d 
 	})
 	p.emitOwnerRelations(ctx, sink, d.Namespace, id, d.OwnerReferences)
 
+	p.emitConfigRelations(ctx, sink, d.Namespace, id, d.Spec.Template.Spec)
+
+	resKey := deploymentResourcesKey(d.Spec.Template.Spec.Containers)
+	specKey := deploymentSpecKey(d.Spec.Template)
+
 	key := d.Namespace + "/" + d.Name
 	p.mu.Lock()
 	prevImg, had := p.depImages[key]
+	prevRes := p.depResources[key]
+	prevSpec := p.depSpecHash[key]
 	p.depImages[key] = imgKey
+	p.depResources[key] = resKey
+	p.depSpecHash[key] = specKey
+	if rev != "" {
+		p.depRevs[key] = rev
+	}
 	p.mu.Unlock()
 
-	if isUpdate && had && prevImg != imgKey {
-		_ = sink.RecordChange(ctx, core.Change{
-			ID:         uuid.NewString(),
-			EntityID:   id,
-			Kind:       "rollout",
-			Summary:    fmt.Sprintf("deployment %s/%s image changed: %s -> %s", d.Namespace, d.Name, prevImg, imgKey),
-			Before:     map[string]any{"images": prevImg},
-			After:      map[string]any{"images": imgKey},
-			Revision:   rev,
-			OccurredAt: time.Now().UTC(),
-		})
+	if isUpdate && had {
+		now := time.Now().UTC()
+		if prevImg != imgKey {
+			_ = sink.RecordChange(ctx, core.Change{
+				ID:         uuid.NewString(),
+				EntityID:   id,
+				Kind:       "rollout",
+				Summary:    fmt.Sprintf("deployment %s/%s image changed: %s -> %s", d.Namespace, d.Name, prevImg, imgKey),
+				Before:     map[string]any{"images": prevImg},
+				After:      map[string]any{"images": imgKey},
+				Revision:   rev,
+				OccurredAt: now,
+			})
+		} else if prevRes != resKey {
+			_ = sink.RecordChange(ctx, core.Change{
+				ID:         uuid.NewString(),
+				EntityID:   id,
+				Kind:       "resource_change",
+				Summary:    fmt.Sprintf("deployment %s/%s resources changed: %s -> %s", d.Namespace, d.Name, prevRes, resKey),
+				Before:     map[string]any{"resources": prevRes},
+				After:      map[string]any{"resources": resKey},
+				Revision:   rev,
+				OccurredAt: now,
+			})
+		} else if prevSpec != specKey {
+			_ = sink.RecordChange(ctx, core.Change{
+				ID:         uuid.NewString(),
+				EntityID:   id,
+				Kind:       "config_rollout",
+				Summary:    fmt.Sprintf("deployment %s/%s pod template config/annotations changed (rev %s)", d.Namespace, d.Name, rev),
+				Before:     map[string]any{"spec_hash": prevSpec},
+				After:      map[string]any{"spec_hash": specKey},
+				Revision:   rev,
+				OccurredAt: now,
+			})
+		}
 	}
 }
 
 func (p *Plugin) handleReplicaSet(ctx context.Context, sink plugin.EventSink, rs *appsv1.ReplicaSet) {
 	id := EntityID(rs.Namespace, "replicaset", rs.Name)
+	if rev := rs.Annotations["deployment.kubernetes.io/revision"]; rev != "" {
+		p.mu.Lock()
+		p.rsRevs[rs.Namespace+"/"+rs.Name] = rev
+		p.mu.Unlock()
+	}
 	_ = sink.UpsertEntity(ctx, core.Entity{
 		ID:          id,
 		Kind:        "replicaset",
@@ -276,21 +326,35 @@ func (p *Plugin) handlePod(ctx context.Context, sink plugin.EventSink, pod *core
 					Severity:   core.SeverityCritical,
 					Value:      float64(cs.RestartCount),
 					Message:    redact.Text(cs.State.Waiting.Message),
-					Labels:     map[string]string{"container": cs.Name, "namespace": pod.Namespace},
+					Labels: func() map[string]string {
+						l := map[string]string{"container": cs.Name, "namespace": pod.Namespace}
+						if p.isPodNewRevision(pod) {
+							l["new_revision"] = "true"
+						}
+						return l
+					}(),
 					ObservedAt: now,
 				})
 			}
 		}
-		if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason == "OOMKilled" {
+		oomTerm := cs.LastTerminationState.Terminated
+		if oomTerm == nil || oomTerm.Reason != "OOMKilled" {
+			oomTerm = cs.State.Terminated
+		}
+		if oomTerm != nil && oomTerm.Reason == "OOMKilled" {
+			labels := map[string]string{"container": cs.Name, "namespace": pod.Namespace}
+			if p.isPodNewRevision(pod) {
+				labels["new_revision"] = "true"
+			}
 			_ = sink.EmitSignal(ctx, core.Signal{
 				ID:         uuid.NewString(),
 				EntityID:   id,
 				Kind:       core.SignalHardFailure,
 				Name:       "OOMKilled",
 				Severity:   core.SeverityCritical,
-				Value:      float64(cs.RestartCount),
-				Message:    fmt.Sprintf("container %s OOMKilled (exit %d)", cs.Name, cs.LastTerminationState.Terminated.ExitCode),
-				Labels:     map[string]string{"container": cs.Name, "namespace": pod.Namespace},
+				Value:      float64(max(cs.RestartCount, 1)),
+				Message:    fmt.Sprintf("container %s OOMKilled (exit %d)", cs.Name, oomTerm.ExitCode),
+				Labels:     labels,
 				ObservedAt: now,
 			})
 		}
@@ -738,4 +802,106 @@ func intParam(m map[string]any, key string) (int, error) {
 	default:
 		return 0, fmt.Errorf("param %q must be an integer", key)
 	}
+}
+
+func (p *Plugin) emitConfigRelations(ctx context.Context, sink plugin.EventSink, ns string, depID core.EntityID, spec corev1.PodSpec) {
+	seen := map[core.EntityID]bool{}
+	link := func(kind, name string) {
+		if name == "" {
+			return
+		}
+		target := EntityID(ns, kind, name)
+		if seen[target] {
+			return
+		}
+		seen[target] = true
+		_ = sink.UpsertRelation(ctx, core.Relation{From: depID, To: target, Kind: "uses_config"})
+	}
+	for _, c := range spec.Containers {
+		for _, ef := range c.EnvFrom {
+			if ef.ConfigMapRef != nil {
+				link("configmap", ef.ConfigMapRef.Name)
+			}
+			if ef.SecretRef != nil {
+				link("secret", ef.SecretRef.Name)
+			}
+		}
+		for _, e := range c.Env {
+			if e.ValueFrom != nil {
+				if e.ValueFrom.ConfigMapKeyRef != nil {
+					link("configmap", e.ValueFrom.ConfigMapKeyRef.Name)
+				}
+				if e.ValueFrom.SecretKeyRef != nil {
+					link("secret", e.ValueFrom.SecretKeyRef.Name)
+				}
+			}
+		}
+	}
+	for _, v := range spec.Volumes {
+		if v.ConfigMap != nil {
+			link("configmap", v.ConfigMap.Name)
+		}
+		if v.Secret != nil {
+			link("secret", v.Secret.SecretName)
+		}
+	}
+}
+
+func (p *Plugin) isPodNewRevision(pod *corev1.Pod) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, ref := range pod.OwnerReferences {
+		if strings.EqualFold(ref.Kind, "ReplicaSet") {
+			rsRev := p.rsRevs[pod.Namespace+"/"+ref.Name]
+			if rsRev == "" {
+				return true
+			}
+			// Match against deployment name prefix (ReplicaSet name is "<dep>-<hash>")
+			for k, depRev := range p.depRevs {
+				if strings.HasPrefix(k, pod.Namespace+"/") {
+					depName := strings.TrimPrefix(k, pod.Namespace+"/")
+					if strings.HasPrefix(ref.Name, depName+"-") && depRev == rsRev {
+						return true
+					}
+				}
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func deploymentResourcesKey(containers []corev1.Container) string {
+	var parts []string
+	for _, c := range containers {
+		parts = append(parts, fmt.Sprintf("%s:lim=%s/%s:req=%s/%s",
+			c.Name,
+			c.Resources.Limits.Memory().String(),
+			c.Resources.Limits.Cpu().String(),
+			c.Resources.Requests.Memory().String(),
+			c.Resources.Requests.Cpu().String(),
+		))
+	}
+	return strings.Join(parts, ";")
+}
+
+func deploymentSpecKey(tpl corev1.PodTemplateSpec) string {
+	b, _ := json.Marshal(map[string]any{
+		"annotations": tpl.Annotations,
+		"env": func() [][]corev1.EnvVar {
+			out := make([][]corev1.EnvVar, 0, len(tpl.Spec.Containers))
+			for _, c := range tpl.Spec.Containers {
+				out = append(out, c.Env)
+			}
+			return out
+		}(),
+		"envFrom": func() [][]corev1.EnvFromSource {
+			out := make([][]corev1.EnvFromSource, 0, len(tpl.Spec.Containers))
+			for _, c := range tpl.Spec.Containers {
+				out = append(out, c.EnvFrom)
+			}
+			return out
+		}(),
+	})
+	return redact.HashMap(map[string][]byte{"spec": b})["spec"]
 }

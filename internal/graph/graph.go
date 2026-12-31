@@ -181,3 +181,26 @@ func (g *Graph) RecentChangesForNeighborhood(ctx context.Context, entityID core.
 	}
 	return filtered, nil
 }
+
+// RootOwner walks incoming "owns" relations upward to find the top-level workload entity
+// (e.g. pod -> replicaset -> deployment). Returns id itself if it has no owner.
+func (g *Graph) RootOwner(id core.EntityID) core.EntityID {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	cur := id
+	visited := map[core.EntityID]bool{cur: true}
+	for {
+		var parent core.EntityID
+		for _, r := range g.inEdges[cur] {
+			if r.Kind == "owns" && !visited[r.From] {
+				parent = r.From
+				break
+			}
+		}
+		if parent == "" {
+			return cur
+		}
+		visited[parent] = true
+		cur = parent
+	}
+}

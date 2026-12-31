@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/karimzakzouk/sentinel/internal/engine"
 	"github.com/karimzakzouk/sentinel/internal/graph"
 	"github.com/karimzakzouk/sentinel/internal/ledger"
 	"github.com/karimzakzouk/sentinel/internal/store"
+	"github.com/karimzakzouk/sentinel/pkg/core"
 	"github.com/karimzakzouk/sentinel/pkg/plugin"
 )
 
@@ -34,7 +36,7 @@ const dashboardHTML = `<!doctype html>
   <script>
     fetch('/api/v1/incidents').then(r=>r.json()).then(d=>document.getElementById('incidents').textContent=JSON.stringify(d,null,2));
     fetch('/api/v1/ledger/verify').then(r=>r.json()).then(d=>document.getElementById('ledger').textContent=JSON.stringify(d,null,2));
-  <\/script>
+  </script>
 </body>
 </html>`
 
@@ -54,7 +56,9 @@ func New(st store.Store, led *ledger.Ledger, g *graph.Graph, reg *plugin.Registr
 	s.mux.HandleFunc("GET /api/v1/incidents", s.handleListIncidents)
 	s.mux.HandleFunc("GET /api/v1/incidents/{id}", s.handleGetIncident)
 	s.mux.HandleFunc("POST /api/v1/incidents/{id}/approve", s.handleApproveIncident)
+	s.mux.HandleFunc("POST /api/v1/incidents/{id}/undo", s.handleUndoIncident)
 	s.mux.HandleFunc("GET /api/v1/entities", s.handleListEntities)
+	s.mux.HandleFunc("GET /api/v1/changes", s.handleListChanges)
 	s.mux.HandleFunc("GET /api/v1/actions", s.handleListActions)
 	s.mux.HandleFunc("GET /api/v1/ledger", s.handleListLedger)
 	s.mux.HandleFunc("GET /api/v1/ledger/verify", s.handleVerifyLedger)
@@ -109,8 +113,33 @@ func (s *Server) handleApproveIncident(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, inc)
 }
 
+func (s *Server) handleUndoIncident(w http.ResponseWriter, r *http.Request) {
+	if s.engine == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "engine unavailable"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	inc, err := s.engine.UndoIncident(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, inc)
+}
+
 func (s *Server) handleListEntities(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"entities": s.graph.ListEntities()})
+}
+
+func (s *Server) handleListChanges(w http.ResponseWriter, r *http.Request) {
+	entityID := core.EntityID(strings.TrimSpace(r.URL.Query().Get("entity_id")))
+	since := time.Now().UTC().Add(-24 * time.Hour)
+	list, err := s.store.ListChanges(r.Context(), entityID, since, 100)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"changes": list})
 }
 
 func (s *Server) handleListActions(w http.ResponseWriter, _ *http.Request) {

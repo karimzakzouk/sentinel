@@ -12,6 +12,23 @@ data:
     policy:
       default_mode: {{ .Values.policy.defaultMode }}
       preset: {{ .Values.policy.preset }}
+      watch_crds: {{ .Values.policy.watchCRDs }}
+    detection:
+      enabled: {{ .Values.detection.enabled }}
+      rollout_recency: {{ .Values.detection.rolloutRecency }}
+    verification:
+      short_horizon: {{ .Values.verification.shortHorizon }}
+      long_horizon: {{ .Values.verification.longHorizon }}
+      poll_interval: {{ .Values.verification.pollInterval }}
+      min_traffic_floor: {{ .Values.verification.minTrafficFloor }}
+      alpha: {{ .Values.verification.alpha }}
+    notify:
+      webhook_url: {{ .Values.notify.webhookURL | quote }}
+      slack_webhook_env: {{ .Values.notify.slackWebhookEnv | quote }}
+    {{- if .Values.probes }}
+    probes:
+{{ toYaml .Values.probes | indent 6 }}
+    {{- end }}
     llm:
       provider: {{ .Values.llm.provider }}
       base_url: {{ .Values.llm.baseURL | quote }}

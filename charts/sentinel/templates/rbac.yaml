@@ -10,6 +10,9 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments", "replicasets", "statefulsets"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["sentinel.io"]
+    resources: ["sentinelpolicies", "integrationadapters"]
+    verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -48,6 +51,37 @@ subjects:
 roleRef:
   kind: Role
   name: {{ $.Release.Name }}-sentinel-mitigate
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}
+{{- end }}
+{{- if .Values.rbac.enableGitOpsWrites }}
+{{- range .Values.rbac.gitOpsNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $.Release.Name }}-sentinel-gitops
+  namespace: {{ . }}
+rules:
+  - apiGroups: ["kustomize.toolkit.fluxcd.io"]
+    resources: ["kustomizations"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications"]
+    verbs: ["get", "list", "watch", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Name }}-sentinel-gitops
+  namespace: {{ . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $.Release.Name }}-sentinel
+    namespace: {{ $.Release.Namespace }}
+roleRef:
+  kind: Role
+  name: {{ $.Release.Name }}-sentinel-gitops
   apiGroup: rbac.authorization.k8s.io
 {{- end }}
 {{- end }}

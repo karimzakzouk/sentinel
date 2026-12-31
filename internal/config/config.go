@@ -23,6 +23,7 @@ type Config struct {
 	MCPServers     []MCPServerConfig   `yaml:"mcp_servers,omitempty" json:"mcp_servers,omitempty"`
 	AdapterDirs    []string            `yaml:"adapter_dirs,omitempty" json:"adapter_dirs,omitempty"`
 	ServiceRepoMap map[string]RepoRef  `yaml:"service_repo_map,omitempty" json:"service_repo_map,omitempty"`
+	Probes         []ProbeTargetConfig `yaml:"probes,omitempty" json:"probes,omitempty"`
 }
 
 type StorageConfig struct {
@@ -34,6 +35,7 @@ type PolicyFileConfig struct {
 	DefaultMode string `yaml:"default_mode" json:"default_mode"` // "observe" (default) | "approve" | "auto"
 	Preset      string `yaml:"preset" json:"preset"`             // "conservative" | "balanced" | "autonomous"
 	PolicyFile  string `yaml:"policy_file,omitempty" json:"policy_file,omitempty"`
+	WatchCRDs   bool   `yaml:"watch_crds,omitempty" json:"watch_crds,omitempty"`
 }
 
 type LLMConfig struct {
@@ -88,6 +90,15 @@ type MCPServerConfig struct {
 	AuthHeaderEnv string   `yaml:"auth_header_env,omitempty" json:"auth_header_env,omitempty"`
 }
 
+type ProbeTargetConfig struct {
+	EntityID       string        `yaml:"entity_id" json:"entity_id"`
+	URL            string        `yaml:"url" json:"url"`
+	MetricsURL     string        `yaml:"metrics_url,omitempty" json:"metrics_url,omitempty"`
+	Interval       time.Duration `yaml:"interval,omitempty" json:"interval,omitempty"`
+	ErrorThreshold float64       `yaml:"error_threshold,omitempty" json:"error_threshold,omitempty"`
+	WindowSize     int           `yaml:"window_size,omitempty" json:"window_size,omitempty"`
+}
+
 type RepoRef struct {
 	RepoURL    string `yaml:"repo_url" json:"repo_url"`
 	Subdir     string `yaml:"subdir,omitempty" json:"subdir,omitempty"`
@@ -105,6 +116,7 @@ func Default() Config {
 		Policy: PolicyFileConfig{
 			DefaultMode: "observe",
 			Preset:      "conservative",
+			WatchCRDs:   true,
 		},
 		LLM: LLMConfig{
 			Provider:        "openai",

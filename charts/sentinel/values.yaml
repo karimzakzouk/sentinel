@@ -5,10 +5,12 @@ image:
 
 replicaCount: 1
 
-# Safe-by-default: observe (watch-only) mode. Set to "approve" or "auto" to enable writes.
+# Safe-by-default: observe (watch-only) mode. Set to "approve" or "auto" to enable writes,
+# or keep global observe and scope automation per namespace with SentinelPolicy CRs.
 policy:
   defaultMode: observe
   preset: conservative
+  watchCRDs: true
 
 # Zero-dependency default: embedded SQLite on a small PVC.
 # Swap to Postgres/RDS by setting driver: postgres and dsn: postgres://...
@@ -19,6 +21,29 @@ storage:
     enabled: true
     size: 1Gi
     storageClassName: ""
+
+detection:
+  enabled: true
+  rolloutRecency: 30m
+
+verification:
+  shortHorizon: 10m
+  longHorizon: 24h
+  pollInterval: 30s
+  minTrafficFloor: 1.0
+  alpha: 0.05
+
+notify:
+  webhookURL: ""
+  slackWebhookEnv: ""
+
+# Optional synthetic prober targets:
+# probes:
+#   - entity_id: k8s://prod/deployment/web
+#     url: http://web.prod.svc.cluster.local:8080/
+#     metrics_url: http://web.prod.svc.cluster.local:8080/stats
+#     interval: 3s
+probes: []
 
 llm:
   provider: openai
@@ -35,6 +60,10 @@ rbac:
   # Kept false by default in observe mode (least privilege).
   enableMitigationWrites: false
   targetNamespaces: []
+  # When true, grants narrow patch permission on Flux Kustomizations and Argo CD Applications
+  # so Sentinel can pause GitOps before rolling back and resume on undo.
+  enableGitOpsWrites: false
+  gitOpsNamespaces: ["flux-system", "argocd"]
 
 # Optional Tier 2 telemetry: eBPF auto-instrumentation (opt-in only).
 ebpf:

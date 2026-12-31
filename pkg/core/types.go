@@ -202,6 +202,21 @@ const (
 	TierCDraftUnverified    VerificationTier = "tier_c_draft_unverified"
 )
 
+// PolicyVerdict records the policy engine decision on an incident's proposed action.
+type PolicyVerdict struct {
+	Decision string `json:"decision"`
+	Rule     string `json:"rule"`
+	Reason   string `json:"reason"`
+}
+
+// VerificationSummary records the outcome of multi-signal verification.
+type VerificationSummary struct {
+	Passed       bool      `json:"passed"`
+	Reason       string    `json:"reason"`
+	MannWhitneyP float64   `json:"mann_whitney_p,omitempty"`
+	VerifiedAt   time.Time `json:"verified_at"`
+}
+
 type Incident struct {
 	ID               string               `json:"id"`
 	EntityID         EntityID             `json:"entity_id"`
@@ -211,6 +226,8 @@ type Incident struct {
 	Title            string               `json:"title"`
 	Signals          []Signal             `json:"signals"`
 	Investigation    *InvestigationResult `json:"investigation,omitempty"`
+	PolicyVerdict    *PolicyVerdict       `json:"policy_verdict,omitempty"`
+	Verification     *VerificationSummary `json:"verification,omitempty"`
 	ActionResults    []ActionResult       `json:"action_results,omitempty"`
 	Checks           []CheckResult        `json:"checks,omitempty"`
 	PRURL            string               `json:"pr_url,omitempty"`

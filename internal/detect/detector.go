@@ -64,7 +64,7 @@ func (d *Detector) Evaluate(ctx context.Context, s core.Signal) (*Detection, err
 		if recency <= 0 {
 			recency = 30 * time.Minute
 		}
-		recentChanges, _ = d.graph.RecentChangesForNeighborhood(ctx, s.EntityID, 2, now.Add(-recency), 10)
+		recentChanges, _ = d.graph.RecentChangesForNeighborhood(ctx, s.EntityID, 3, now.Add(-recency), 20)
 	}
 
 	// 1. Zero-cold-start hard signals (works from minute 1).
