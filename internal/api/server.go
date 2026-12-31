@@ -1,0 +1,143 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+
+	"github.com/karimzakzouk/sentinel/internal/engine"
+	"github.com/karimzakzouk/sentinel/internal/graph"
+	"github.com/karimzakzouk/sentinel/internal/ledger"
+	"github.com/karimzakzouk/sentinel/internal/store"
+	"github.com/karimzakzouk/sentinel/pkg/plugin"
+)
+
+const dashboardHTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Sentinel v3</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem; background: #0f172a; color: #e2e8f0; }
+  h1 { margin: 0 0 0.5rem; }
+  .muted { color: #94a3b8; font-size: 0.9rem; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+  pre { overflow-x: auto; font-size: 0.85rem; }
+</style>
+</head>
+<body>
+  <h1>Sentinel v3</h1>
+  <div class="muted">Always-on AI engineer — Notice &rarr; Think &rarr; Permit &rarr; Act &rarr; Prove &rarr; Fix &rarr; Record</div>
+  <div class="card"><h3>Incidents</h3><pre id="incidents">Loading...</pre></div>
+  <div class="card"><h3>Audit Ledger Integrity</h3><pre id="ledger">Loading...</pre></div>
+  <script>
+    fetch('/api/v1/incidents').then(r=>r.json()).then(d=>document.getElementById('incidents').textContent=JSON.stringify(d,null,2));
+    fetch('/api/v1/ledger/verify').then(r=>r.json()).then(d=>document.getElementById('ledger').textContent=JSON.stringify(d,null,2));
+  <\/script>
+</body>
+</html>`
+
+type Server struct {
+	store    store.Store
+	ledger   *ledger.Ledger
+	graph    *graph.Graph
+	registry *plugin.Registry
+	engine   *engine.Engine
+	mux      *http.ServeMux
+}
+
+func New(st store.Store, led *ledger.Ledger, g *graph.Graph, reg *plugin.Registry, eng *engine.Engine) *Server {
+	s := &Server{store: st, ledger: led, graph: g, registry: reg, engine: eng, mux: http.NewServeMux()}
+	s.mux.HandleFunc("GET /", s.handleUI)
+	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/incidents", s.handleListIncidents)
+	s.mux.HandleFunc("GET /api/v1/incidents/{id}", s.handleGetIncident)
+	s.mux.HandleFunc("POST /api/v1/incidents/{id}/approve", s.handleApproveIncident)
+	s.mux.HandleFunc("GET /api/v1/entities", s.handleListEntities)
+	s.mux.HandleFunc("GET /api/v1/actions", s.handleListActions)
+	s.mux.HandleFunc("GET /api/v1/ledger", s.handleListLedger)
+	s.mux.HandleFunc("GET /api/v1/ledger/verify", s.handleVerifyLedger)
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
+
+func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(dashboardHTML))
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": "3.0.0-alpha"})
+}
+
+func (s *Server) handleListIncidents(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListIncidents(r.Context(), 50)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"incidents": list})
+}
+
+func (s *Server) handleGetIncident(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	inc, err := s.store.GetIncident(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, inc)
+}
+
+func (s *Server) handleApproveIncident(w http.ResponseWriter, r *http.Request) {
+	if s.engine == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "engine unavailable"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	inc, err := s.engine.ApproveIncident(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, inc)
+}
+
+func (s *Server) handleListEntities(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"entities": s.graph.ListEntities()})
+}
+
+func (s *Server) handleListActions(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"actions": s.registry.ListActions()})
+}
+
+func (s *Server) handleListLedger(w http.ResponseWriter, r *http.Request) {
+	incID := r.URL.Query().Get("incident_id")
+	entries, err := s.store.ListLedger(r.Context(), incID, 200)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+func (s *Server) handleVerifyLedger(w http.ResponseWriter, r *http.Request) {
+	n, err := s.ledger.VerifyChain(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"valid": false, "checked": n, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"valid": true, "entries": n})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

@@ -1,0 +1,225 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/karimzakzouk/sentinel/internal/actor"
+	"github.com/karimzakzouk/sentinel/internal/api"
+	"github.com/karimzakzouk/sentinel/internal/config"
+	"github.com/karimzakzouk/sentinel/internal/detect"
+	"github.com/karimzakzouk/sentinel/internal/engine"
+	"github.com/karimzakzouk/sentinel/internal/graph"
+	"github.com/karimzakzouk/sentinel/internal/investigate"
+	"github.com/karimzakzouk/sentinel/internal/ledger"
+	"github.com/karimzakzouk/sentinel/internal/llm"
+	"github.com/karimzakzouk/sentinel/internal/notify"
+	"github.com/karimzakzouk/sentinel/internal/policy"
+	"github.com/karimzakzouk/sentinel/internal/store"
+	"github.com/karimzakzouk/sentinel/internal/verify"
+	"github.com/karimzakzouk/sentinel/pkg/core"
+	"github.com/karimzakzouk/sentinel/pkg/plugin"
+	"github.com/karimzakzouk/sentinel/plugins/gitops"
+	k8splugin "github.com/karimzakzouk/sentinel/plugins/kubernetes"
+	"github.com/karimzakzouk/sentinel/plugins/prober"
+	"github.com/karimzakzouk/sentinel/plugins/sandbox"
+	"github.com/spf13/cobra"
+	k8s "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+)
+
+const version = "3.0.0-alpha"
+
+func main() {
+	var cfgPath string
+	var namespace string
+
+	root := &cobra.Command{
+		Use:   "sentinel",
+		Short: "Sentinel v3 — Always-on AI engineer that fixes production incidents",
+	}
+	root.PersistentFlags().StringVarP(&cfgPath, "config", "c", "", "Path to sentinel.yaml config file")
+
+	serveCmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Run Sentinel agent, plugins, and HTTP API/UI",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runServe(cmd.Context(), cfgPath, namespace)
+		},
+	}
+	serveCmd.Flags().StringVarP(&namespace, "namespace", "n", "", "Kubernetes namespace to watch (empty = all namespaces)")
+
+	verifyLedgerCmd := &cobra.Command{
+		Use:   "ledger-verify",
+		Short: "Verify the SHA-256 hash chain of the audit ledger",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				return err
+			}
+			st, err := store.Open(cmd.Context(), cfg.Storage)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			n, err := ledger.New(st).VerifyChain(cmd.Context())
+			if err != nil {
+				return err
+			}
+			fmt.Printf("OK: verified %d hash-chained ledger entries\n", n)
+			return nil
+		},
+	}
+
+	policyCheckCmd := &cobra.Command{
+		Use:   "policy-check",
+		Short: "Compile and validate CEL policy rules",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				return err
+			}
+			ps, err := loadPolicySet(cfg)
+			if err != nil {
+				return err
+			}
+			if _, err := policy.NewCELEngine(ps); err != nil {
+				return err
+			}
+			fmt.Printf("OK: compiled %d CEL policy rules (default_mode=%s)\n", len(ps.Rules), ps.DefaultMode)
+			return nil
+		},
+	}
+
+	versionCmd := &cobra.Command{
+		Use:   "version",
+		Short: "Print Sentinel version",
+		Run:   func(_ *cobra.Command, _ []string) { fmt.Println("sentinel", version) },
+	}
+
+	root.AddCommand(serveCmd, verifyLedgerCmd, policyCheckCmd, versionCmd)
+	if err := root.Execute(); err != nil {
+		os.Exit(1)
+	}
+}
+
+func runServe(ctx context.Context, cfgPath, namespace string) error {
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(ctx, cfg.Storage)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	led := ledger.New(st)
+	g := graph.New(st)
+	reg := plugin.NewRegistry()
+
+	_ = reg.Register(prober.New(5 * time.Second))
+	_ = reg.Register(sandbox.NewLocal())
+
+	adapters, err := gitops.LoadBuiltinAdapters()
+	if err != nil {
+		return err
+	}
+	for _, dir := range cfg.AdapterDirs {
+		extra, err := plugin.LoadAdaptersFromDir(dir)
+		if err != nil {
+			return fmt.Errorf("load adapters from %s: %w", dir, err)
+		}
+		adapters = append(adapters, extra...)
+	}
+	goEng := gitops.NewEngine(adapters, nil)
+
+	ps, err := loadPolicySet(cfg)
+	if err != nil {
+		return err
+	}
+	polEng, err := policy.NewCELEngine(ps)
+	if err != nil {
+		return err
+	}
+
+	var llmProv llm.Provider
+	if cfg.LLM.APIKeyEnv != "" && os.Getenv(cfg.LLM.APIKeyEnv) != "" {
+		budget := llm.NewBudgetTracker(cfg.LLM.MaxTokensPerRun, cfg.LLM.MaxBudgetUSD)
+		llmProv = llm.NewHTTPClient(cfg.LLM, budget)
+	}
+
+	det := detect.New(cfg.Detection, st, g)
+	inv := investigate.New(llmProv, g, reg, led, cfg.LLM.MaxSteps)
+	act := actor.New(reg, polEng, st, led, goEng)
+	ver := verify.New(cfg.Verification, st, led)
+	not := notify.FromConfig(cfg.Notify)
+	eng := engine.New(st, led, g, det, inv, act, ver, not)
+
+	g.OnSignal(func(sCtx context.Context, s core.Signal) {
+		if _, err := eng.HandleSignal(sCtx, s, "", false); err != nil {
+			log.Printf("signal handling error for %s: %v", s.EntityID, err)
+		}
+	})
+
+	if kc, err := buildKubeClient(); err == nil {
+		kp := k8splugin.New(kc, namespace)
+		if err := reg.Register(kp); err != nil {
+			return err
+		}
+		if err := kp.Start(ctx, g); err != nil {
+			return fmt.Errorf("start kubernetes plugin: %w", err)
+		}
+		log.Printf("kubernetes plugin active (namespace=%q)", namespace)
+	} else {
+		log.Printf("no kubernetes cluster detected (%v); running API/core in standalone mode", err)
+	}
+
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           api.New(st, led, g, reg, eng),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		_ = reg.CloseAll()
+	}()
+
+	log.Printf("sentinel %s listening on %s (mode=%s, storage=%s)", version, cfg.ListenAddr, ps.DefaultMode, cfg.Storage.Driver)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+func loadPolicySet(cfg config.Config) (policy.PolicySet, error) {
+	if cfg.Policy.PolicyFile != "" {
+		return policy.LoadPolicyFile(cfg.Policy.PolicyFile)
+	}
+	return policy.Preset(cfg.Policy.Preset, policy.Mode(cfg.Policy.DefaultMode)), nil
+}
+
+func buildKubeClient() (k8s.Interface, error) {
+	if cfg, err := rest.InClusterConfig(); err == nil {
+		return k8s.NewForConfig(cfg)
+	}
+	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, &clientcmd.ConfigOverrides{}).ClientConfig()
+	if err != nil {
+		return nil, err
+	}
+	return k8s.NewForConfig(cfg)
+}
