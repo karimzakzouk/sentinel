@@ -91,7 +91,12 @@ jobs:
         run: |
           helm lint charts/sentinel
           helm install sentinel charts/sentinel             --namespace sentinel-system --create-namespace             --set image.repository=sentinel             --set image.tag=e2e             --set image.pullPolicy=Never
-          kubectl -n sentinel-system rollout status deploy/sentinel-sentinel --timeout=90s
+          if ! kubectl -n sentinel-system rollout status deploy/sentinel-sentinel --timeout=90s; then
+            kubectl -n sentinel-system get pods -o wide
+            kubectl -n sentinel-system describe pods
+            kubectl -n sentinel-system logs -l app.kubernetes.io/name=sentinel --tail=100 || true
+            exit 1
+          fi
           kubectl -n sentinel-system port-forward svc/sentinel-sentinel 18080:8080 &
           PF_PID=$!
           sleep 3

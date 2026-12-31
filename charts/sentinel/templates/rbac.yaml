@@ -4,7 +4,8 @@ metadata:
   name: {{ .Release.Name }}-sentinel-observe
 rules:
   - apiGroups: [""]
-    resources: ["pods", "pods/log", "events", "services", "configmaps"]
+    # Secrets are watched strictly to compute SHA-256 change hashes; raw values are never stored or sent to LLMs.
+    resources: ["pods", "pods/log", "events", "services", "configmaps", "secrets"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["apps"]
     resources: ["deployments", "replicasets", "statefulsets"]
