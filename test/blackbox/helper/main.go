@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/cgi"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -179,7 +180,14 @@ spec:
 		w.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprintf(w, "committed mode=%s\n", m)
 	})
-	mux.Handle("/repo.git/", http.StripPrefix("/repo.git/", http.FileServer(http.Dir(bareDir))))
+	gitCGI := &cgi.Handler{
+		Path: "/usr/libexec/git-core/git-http-backend",
+		Env: []string{
+			"GIT_PROJECT_ROOT=/tmp/gitserve",
+			"GIT_HTTP_EXPORT_ALL=true",
+		},
+	}
+	mux.Handle("/repo.git/", gitCGI)
 
 	srv := &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	log.Println("gitserver listening on :8080")

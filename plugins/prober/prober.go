@@ -24,10 +24,12 @@ type targetState struct {
 	cfg          config.ProbeTargetConfig
 	samples      []float64 // 0.0 = ok, 1.0 = error
 	preBaseline  []float64
-	lastReqCount int64
-	lastReqTime  time.Time
-	hasReqSample bool
-	observedRPS  float64
+	lastReqCount      int64
+	lastReqTime       time.Time
+	hasReqSample      bool
+	observedRPS       float64
+	probesSinceScrape int64
+	everSucceeded     bool
 }
 
 // Prober is a zero-dependency built-in HTTP/TCP synthetic prober implementing plugin.CheckPlugin.
@@ -125,7 +127,14 @@ func (p *Prober) tickTarget(ctx context.Context, sink plugin.EventSink, eid core
 	sample := 0.0
 	if err != nil || !res.Passed {
 		sample = 1.0
+	} else {
+		p.mu.Lock()
+		st.everSucceeded = true
+		p.mu.Unlock()
 	}
+	p.mu.Lock()
+	st.probesSinceScrape++
+	p.mu.Unlock()
 
 	var rps float64
 	if st.cfg.MetricsURL != "" {
@@ -157,7 +166,10 @@ func (p *Prober) tickTarget(ctx context.Context, sink plugin.EventSink, eid core
 	}
 	p.mu.Unlock()
 
-	if sink != nil && recentCount >= 2 && errRate >= st.cfg.ErrorThreshold {
+	p.mu.RLock()
+	seenOK := st.everSucceeded
+	p.mu.RUnlock()
+	if sink != nil && seenOK && recentCount >= 2 && errRate >= st.cfg.ErrorThreshold {
 		_ = sink.EmitSignal(ctx, core.Signal{
 			ID:         uuid.NewString(),
 			EntityID:   eid,
@@ -188,17 +200,24 @@ func (p *Prober) scrapeRPS(ctx context.Context, st *targetState, now time.Time) 
 		return 0.0
 	}
 	dt := now.Sub(st.lastReqTime).Seconds()
-	if dt <= 0.05 {
+	if dt <= 0.005 {
 		return st.observedRPS
 	}
 	delta := count - st.lastReqCount
+	ownProbes := st.probesSinceScrape
 	st.lastReqCount = count
 	st.lastReqTime = now
+	st.probesSinceScrape = 0
 	if delta < 0 {
 		// Counter reset (pod restarted / rolled back); use new count over dt.
 		delta = count
 	}
-	return float64(delta) / dt
+	userDelta := delta - ownProbes
+	if userDelta < 0 {
+		userDelta = 0
+	}
+	st.observedRPS = float64(userDelta) / dt
+	return st.observedRPS
 }
 
 func (p *Prober) fetchRequestCount(ctx context.Context, metricsURL string) (int64, bool) {
@@ -269,6 +288,9 @@ func (p *Prober) CollectSnapshot(ctx context.Context, g *graph.Graph, entityID c
 
 	if st != nil {
 		chk, err := p.probeHTTP(ctx, entityID, cfg.URL, time.Now().UTC())
+		p.mu.Lock()
+		st.probesSinceScrape++
+		p.mu.Unlock()
 		if err == nil {
 			snap.SyntheticProbe = &chk
 		}
