@@ -204,7 +204,14 @@ func (p *Prober) scrapeRPS(ctx context.Context, st *targetState, now time.Time) 
 		return 0.0
 	}
 	dt := now.Sub(st.lastReqTime).Seconds()
-	if dt <= 0.005 {
+	minWindow := st.cfg.Interval.Seconds() * 0.5
+	if minWindow > 1.0 {
+		minWindow = 1.0
+	}
+	if minWindow < 0.02 {
+		minWindow = 0.02
+	}
+	if dt < minWindow {
 		return st.observedRPS
 	}
 	delta := count - st.lastReqCount
