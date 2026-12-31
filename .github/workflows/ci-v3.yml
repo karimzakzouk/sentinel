@@ -1,0 +1,109 @@
+name: Sentinel v3 CI & Real-Cluster E2E
+
+on:
+  push:
+    branches: [v3]
+  pull_request:
+    branches: [v3]
+
+jobs:
+  unit-lint-fuzz:
+    name: Unit Tests, Race, Lint & Fuzz
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: Verify zero k8s.io imports in generic core
+        run: |
+          if go list -f '{{.ImportPath}}: {{.Imports}}' ./pkg/... ./internal/engine ./internal/graph ./internal/detect ./internal/policy ./internal/actor ./internal/verify ./internal/investigate ./internal/fixagent ./internal/judge | grep -q 'k8s.io/'; then
+            echo "ERROR: k8s.io import leaked into generic core"
+            exit 1
+          fi
+      - name: Vet & Race Unit Tests with Coverage
+        run: |
+          go vet ./...
+          go test -race -count=1 -cover ./...
+      - name: Fuzz Smoke Tests
+        run: |
+          go test -fuzz=FuzzRedactText -fuzztime=5s ./internal/redact
+          go test -fuzz=FuzzDrainAdd -fuzztime=5s ./internal/logs
+          go test -fuzz=FuzzCELEvaluate -fuzztime=5s ./internal/policy
+      - name: Build Static Binary & Example gRPC Plugin
+        run: |
+          CGO_ENABLED=0 go build -o bin/sentinel ./cmd/sentinel
+          ./bin/sentinel version
+          ./bin/sentinel policy-check
+          CGO_ENABLED=0 go build -o bin/grpc-plugin ./examples/grpc-plugin
+
+  postgres-integration:
+    name: Live PostgreSQL 16 Store Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sentinel
+          POSTGRES_PASSWORD: sentinel
+          POSTGRES_DB: sentinel_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: Run PostgresStore Contract & Concurrent Ledger Tests
+        env:
+          SENTINEL_TEST_POSTGRES_DSN: postgres://sentinel:sentinel@127.0.0.1:5432/sentinel_test?sslmode=disable
+        run: go test -race -count=1 -v ./internal/store
+
+  e2e-kind:
+    name: Real Kubernetes (kind) + Flux + Helm E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: sentinel-e2e
+      - uses: azure/setup-helm@v4
+
+      - name: Build & Load Sentinel + TestApp Images into kind
+        run: |
+          docker build -t sentinel:e2e .
+          docker build -t sentinel-testapp:e2e test/e2e/testapp
+          kind load docker-image sentinel:e2e --name sentinel-e2e
+          kind load docker-image sentinel-testapp:e2e --name sentinel-e2e
+
+      - name: Helm Lint & One-Command Install in Observe Mode
+        run: |
+          helm lint charts/sentinel
+          helm install sentinel charts/sentinel             --namespace sentinel-system --create-namespace             --set image.repository=sentinel             --set image.tag=e2e             --set image.pullPolicy=Never
+          kubectl -n sentinel-system rollout status deploy/sentinel-sentinel --timeout=90s
+          kubectl -n sentinel-system port-forward svc/sentinel-sentinel 18080:8080 &
+          PF_PID=$!
+          sleep 3
+          curl -fsS http://127.0.0.1:18080/healthz
+          curl -fsS http://127.0.0.1:18080/api/v1/ledger/verify
+          kill $PF_PID || true
+
+      - name: Install Flux Kustomization CRD for GitOps E2E
+        run: |
+          kubectl apply -f https://github.com/fluxcd/kustomize-controller/releases/latest/download/kustomize-controller.crds.yaml
+          kubectl wait --for=condition=Established crd/kustomizations.kustomize.toolkit.fluxcd.io --timeout=60s
+
+      - name: Run Full E2E Suite (Scenarios a-i) against Live kind Cluster
+        run: |
+          go test -tags=e2e -v -timeout=12m ./test/e2e/...
