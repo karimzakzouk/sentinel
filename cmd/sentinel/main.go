@@ -142,7 +142,13 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 		}
 		adapters = append(adapters, extra...)
 	}
-	goEng := gitops.NewEngine(adapters, nil)
+	var patcher gitops.PatchClient
+	if restCfg, rErr := buildRestConfig(); rErr == nil {
+		if dp, dErr := gitops.NewDynamicPatchClient(restCfg); dErr == nil {
+			patcher = dp
+		}
+	}
+	goEng := gitops.NewEngine(adapters, patcher)
 
 	ps, err := loadPolicySet(cfg)
 	if err != nil {
@@ -212,12 +218,16 @@ func loadPolicySet(cfg config.Config) (policy.PolicySet, error) {
 	return policy.Preset(cfg.Policy.Preset, policy.Mode(cfg.Policy.DefaultMode)), nil
 }
 
-func buildKubeClient() (k8s.Interface, error) {
+func buildRestConfig() (*rest.Config, error) {
 	if cfg, err := rest.InClusterConfig(); err == nil {
-		return k8s.NewForConfig(cfg)
+		return cfg, nil
 	}
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
-	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, &clientcmd.ConfigOverrides{}).ClientConfig()
+	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, &clientcmd.ConfigOverrides{}).ClientConfig()
+}
+
+func buildKubeClient() (k8s.Interface, error) {
+	cfg, err := buildRestConfig()
 	if err != nil {
 		return nil, err
 	}

@@ -287,7 +287,7 @@ func (s *PostgresStore) ListActiveWatches(ctx context.Context) ([]LongHorizonWat
 }
 
 func (s *PostgresStore) AppendLedger(ctx context.Context, incidentID, actor, kind, payloadJSON string, ts time.Time) (core.LedgerEntry, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return core.LedgerEntry{}, err
 	}
