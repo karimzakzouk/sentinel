@@ -107,23 +107,32 @@ func runGitServer() {
 	mustCmd(workDir, "git", "remote", "add", "origin", bareDir)
 
 	var mu sync.Mutex
-	commitMode := func(appMode string) {
+	commitMode := func(target, appMode string) {
+		var subDir, ns, appName string
+		if target == "argo" {
+			subDir, ns, appName = "argocd", "bb-argocd", "argo-app"
+		} else {
+			subDir, ns, appName = "flux", "bb-flux", "flux-app"
+		}
+		if err := os.MkdirAll(filepath.Join(workDir, subDir), 0o755); err != nil {
+			log.Fatal(err)
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		manifest := fmt.Sprintf(`apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: flux-app
-  namespace: bb-flux
+  name: %s
+  namespace: %s
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: flux-app
+      app: %s
   template:
     metadata:
       labels:
-        app: flux-app
+        app: %s
     spec:
       containers:
         - name: app
@@ -144,27 +153,28 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: flux-app
-  namespace: bb-flux
+  name: %s
+  namespace: %s
 spec:
   selector:
-    app: flux-app
+    app: %s
   ports:
     - port: 8081
       targetPort: 8081
-`, appMode)
-		if err := os.WriteFile(filepath.Join(workDir, "deployment.yaml"), []byte(manifest), 0o644); err != nil {
+`, appName, ns, appName, appName, appMode, appName, ns, appName)
+		if err := os.WriteFile(filepath.Join(workDir, subDir, "deployment.yaml"), []byte(manifest), 0o644); err != nil {
 			log.Fatal(err)
 		}
-		mustCmd(workDir, "git", "add", "deployment.yaml")
-		mustCmd(workDir, "git", "commit", "--allow-empty", "-m", "set flux-app MODE="+appMode)
+		mustCmd(workDir, "git", "add", filepath.Join(subDir, "deployment.yaml"))
+		mustCmd(workDir, "git", "commit", "--allow-empty", "-m", "set "+appName+" MODE="+appMode)
 		mustCmd(workDir, "git", "push", "origin", "main")
 		mustCmd(bareDir, "git", "symbolic-ref", "HEAD", "refs/heads/main")
 		mustCmd(bareDir, "git", "update-server-info")
 		log.Printf("gitserver committed MODE=%s and updated server-info", appMode)
 	}
 
-	commitMode("healthy")
+	commitMode("flux", "healthy")
+	commitMode("argo", "healthy")
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -176,7 +186,8 @@ spec:
 		if m == "" {
 			m = "crash"
 		}
-		commitMode(m)
+		target := r.URL.Query().Get("target")
+		commitMode(target, m)
 		w.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprintf(w, "committed mode=%s\n", m)
 	})

@@ -13,6 +13,7 @@ spec:
     apiVersion: argoproj.io/v1alpha1
     kind: Application
     nameFromLabel: argocd.argoproj.io/instance
+    nameFromAnnotation: argocd.argoproj.io/tracking-id
     namespaceDefault: argocd
   pause:
     patchType: merge

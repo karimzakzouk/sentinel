@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/karimzakzouk/sentinel/pkg/core"
 	"github.com/karimzakzouk/sentinel/pkg/plugin"
@@ -119,6 +120,10 @@ func resolveOwnerTarget(ref plugin.OwnerRefSpec, entity core.Entity) (name, name
 	}
 	if name == "" && ref.NameFromAnnot != "" {
 		name = entity.Annotations[ref.NameFromAnnot]
+		// Argo CD tracking-id format is "<app-name>:<group>/<kind>:<ns>/<name>"; K8s names never contain ":".
+		if idx := strings.IndexByte(name, ':'); idx > 0 {
+			name = name[:idx]
+		}
 	}
 	if ref.NamespaceFromLab != "" {
 		namespace = entity.Labels[ref.NamespaceFromLab]

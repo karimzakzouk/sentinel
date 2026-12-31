@@ -585,3 +585,67 @@ func TestBlackBox_9_LiveInClusterSandboxWithCalicoNetworkPolicy(t *testing.T) {
 		t.Fatalf("SECURITY FAILURE: sealed sandbox pod reached webhook-sink despite deny-all-egress NetworkPolicy! stdout=%q", egressRes.Stdout)
 	}
 }
+
+func TestBlackBox_10_RealArgoCDAutoSyncPauseRollbackAndUndo(t *testing.T) {
+	ctx := context.Background()
+	b := setupBB(t)
+
+	// Wait for real Argo CD application-controller + repo-server to reconcile healthy argo-app from in-cluster Git repo.
+	b.waitDeploymentReady(t, ctx, "bb-argocd", "argo-app", 150*time.Second)
+	b.deployLoadgen(t, ctx, "bb-argocd", "argo-app")
+	time.Sleep(4 * time.Second)
+
+	// Push a REAL broken Git commit (MODE=crash) for Argo CD to our in-cluster Git HTTP server!
+	resp, err := b.http.Post(b.gitURL+"/set-mode?target=argo&mode=crash", "text/plain", nil)
+	if err != nil {
+		t.Fatalf("POST gitserver /set-mode?target=argo&mode=crash: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	// Wait for real Argo CD to sync the broken commit and Sentinel to pause Argo CD auto-sync + roll back + verify!
+	targetID := core.EntityID("k8s://bb-argocd/deployment/argo-app")
+	inc := b.waitIncident(t, targetID, 180*time.Second, func(i core.Incident) bool {
+		return i.State == core.IncidentResolved
+	})
+
+	// Verify real Argo CD Application has spec.syncPolicy.automated paused (nil/removed) so Argo CD did NOT self-heal it back!
+	appGVR := schema.GroupVersionResource{Group: "argoproj.io", Version: "v1alpha1", Resource: "applications"}
+	appObj, err := b.dyn.Resource(appGVR).Namespace("argocd").Get(ctx, "bb-argo-app", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get Argo CD Application: %v", err)
+	}
+	automated, found, _ := unstructured.NestedMap(appObj.Object, "spec", "syncPolicy", "automated")
+	if found && len(automated) > 0 {
+		t.Fatalf("expected Argo CD Application spec.syncPolicy.automated to be paused (nil), got %+v", automated)
+	}
+
+	// Wait across a full Argo CD 10s reconciliation interval and prove Deployment stays healthy!
+	time.Sleep(13 * time.Second)
+	d, err := b.kc.AppsV1().Deployments("bb-argocd").Get(ctx, "argo-app", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d.Spec.Template.Spec.Containers[0].Env[0].Value; got != "healthy" {
+		t.Fatalf("expected argo-app to remain rolled back to healthy while Argo CD auto-sync is paused, got %q", got)
+	}
+
+	// Call POST /api/v1/incidents/{id}/undo and prove Sentinel resumes Argo CD auto-sync (prune+selfHeal)!
+	undoResp, err := b.http.Post(b.apiURL+"/api/v1/incidents/"+inc.ID+"/undo", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /undo: %v", err)
+	}
+	defer func() { _ = undoResp.Body.Close() }()
+	if undoResp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(undoResp.Body)
+		t.Fatalf("POST /undo status=%d body=%s", undoResp.StatusCode, string(body))
+	}
+	appAfter, err := b.dyn.Resource(appGVR).Namespace("argocd").Get(ctx, "bb-argo-app", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfHeal, _, _ := unstructured.NestedBool(appAfter.Object, "spec", "syncPolicy", "automated", "selfHeal")
+	if !selfHeal {
+		t.Fatalf("expected Argo CD Application spec.syncPolicy.automated.selfHeal == true after undo, got %+v", appAfter.Object["spec"])
+	}
+}

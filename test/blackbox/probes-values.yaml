@@ -19,3 +19,7 @@ probes:
     url: http://flux-app.bb-flux.svc.cluster.local:8081/checkout
     metrics_url: http://flux-app.bb-flux.svc.cluster.local:8081/stats
     interval: 2s
+  - entity_id: k8s://bb-argocd/deployment/argo-app
+    url: http://argo-app.bb-argocd.svc.cluster.local:8081/checkout
+    metrics_url: http://argo-app.bb-argocd.svc.cluster.local:8081/stats
+    interval: 2s

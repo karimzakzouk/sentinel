@@ -114,7 +114,7 @@ jobs:
           go test -tags=e2e -v -timeout=12m ./test/e2e/...
 
   blackbox-kind:
-    name: True Black-Box E2E (kind + Calico + Real Flux + Helm)
+    name: True Black-Box E2E (kind + Calico + Real Flux + Real Argo CD + Helm)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -157,7 +157,7 @@ jobs:
 
       - name: Create test namespaces, webhook sink, and in-cluster Git HTTP server
         run: |
-          for ns in sentinel-system bb-auto bb-observe db bb-flux; do
+          for ns in sentinel-system bb-auto bb-observe db bb-flux argocd bb-argocd; do
             kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
           done
           cat <<'EOF' | kubectl apply -f -
@@ -240,11 +240,38 @@ jobs:
             namespace: flux-system
           spec:
             interval: 10s
-            path: ./
+            path: ./flux
             prune: true
             sourceRef:
               kind: GitRepository
               name: bb-flux-repo
+          EOF
+
+      - name: Install real Argo CD (core) and Application from in-cluster Git server
+        run: |
+          kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/v2.13.3/manifests/core-install.yaml
+          kubectl -n argocd patch configmap argocd-cm --type merge -p '{"data":{"timeout.reconciliation":"10s"}}'
+          kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=180s
+          kubectl -n argocd rollout status deployment/argocd-repo-server --timeout=180s
+          cat <<'EOF' | kubectl apply -f -
+          apiVersion: argoproj.io/v1alpha1
+          kind: Application
+          metadata:
+            name: bb-argo-app
+            namespace: argocd
+          spec:
+            project: default
+            source:
+              repoURL: http://git-server.bb-flux.svc.cluster.local:8080/repo.git
+              targetRevision: main
+              path: argocd
+            destination:
+              server: https://kubernetes.default.svc
+              namespace: bb-argocd
+            syncPolicy:
+              automated:
+                prune: true
+                selfHeal: true
           EOF
 
       - name: Install Sentinel with ONE helm install command + apply SentinelPolicy CRs
@@ -261,9 +288,9 @@ jobs:
             --set verification.minTrafficFloor=1.0 \
             --set notify.webhookURL=http://webhook-sink.sentinel-system.svc.cluster.local:8080/webhook \
             --set rbac.enableMitigationWrites=true \
-            --set 'rbac.targetNamespaces={bb-auto,bb-observe,db,bb-flux}' \
+            --set 'rbac.targetNamespaces={bb-auto,bb-observe,db,bb-flux,bb-argocd}' \
             --set rbac.enableGitOpsWrites=true \
-            --set 'rbac.gitOpsNamespaces={flux-system}' \
+            --set 'rbac.gitOpsNamespaces={flux-system,argocd}' \
             -f test/blackbox/probes-values.yaml
           if ! kubectl -n sentinel-system rollout status deployment/sentinel-sentinel --timeout=120s; then
             kubectl -n sentinel-system describe pods
@@ -290,6 +317,14 @@ jobs:
           apiVersion: sentinel.io/v1alpha1
           kind: SentinelPolicy
           metadata:
+            name: auto-argocd
+            namespace: bb-argocd
+          spec:
+            defaultMode: auto
+          ---
+          apiVersion: sentinel.io/v1alpha1
+          kind: SentinelPolicy
+          metadata:
             name: attempt-auto-db
             namespace: db
           spec:
@@ -297,7 +332,7 @@ jobs:
           EOF
           sleep 3
 
-      - name: Run true black-box E2E suite (9 scenarios + live Calico NetworkPolicy sandbox)
+      - name: Run true black-box E2E suite (10 scenarios: Calico + Real Flux + Real Argo CD)
         run: |
           kubectl -n sentinel-system port-forward svc/sentinel-sentinel 18080:8080 &
           PF1=$!
