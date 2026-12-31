@@ -1,0 +1,742 @@
+package kubernetes
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/karimzakzouk/sentinel/internal/logs"
+	"github.com/karimzakzouk/sentinel/internal/redact"
+	"github.com/karimzakzouk/sentinel/pkg/core"
+	"github.com/karimzakzouk/sentinel/pkg/plugin"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/informers"
+	k8s "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
+)
+
+const (
+	ActionDeploymentRollback = "k8s.deployment.rollback"
+	ActionDeploymentScale    = "k8s.deployment.scale"
+	ActionDeploymentRestart  = "k8s.deployment.restart"
+)
+
+// Plugin implements both SourcePlugin (informers + pods/log) and ActionPlugin
+// (typed reversible rollback, scale, restart) for Kubernetes.
+type Plugin struct {
+	client    k8s.Interface
+	namespace string // "" watches all namespaces
+	drain     *logs.Drain
+
+	mu           sync.Mutex
+	secretHashes map[string]map[string]string // ns/name -> key -> sha256
+	cmHashes     map[string]map[string]string
+	depImages    map[string]string // ns/name -> joined images
+	stopCh       chan struct{}
+}
+
+func New(client k8s.Interface, namespace string) *Plugin {
+	return &Plugin{
+		client:       client,
+		namespace:    namespace,
+		drain:        logs.NewDrain(4, 0.5),
+		secretHashes: make(map[string]map[string]string),
+		cmHashes:     make(map[string]map[string]string),
+		depImages:    make(map[string]string),
+	}
+}
+
+func (p *Plugin) Info() plugin.PluginInfo {
+	return plugin.PluginInfo{
+		Name:         "kubernetes",
+		Version:      "3.0.0",
+		Capabilities: []string{"source", "action", "check"},
+	}
+}
+
+func (p *Plugin) Health(ctx context.Context) error {
+	_, err := p.client.Discovery().ServerVersion()
+	return err
+}
+
+func (p *Plugin) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopCh != nil {
+		select {
+		case <-p.stopCh:
+		default:
+			close(p.stopCh)
+		}
+	}
+	return nil
+}
+
+// EntityID builds a canonical Sentinel EntityID for a Kubernetes object.
+func EntityID(namespace, kind, name string) core.EntityID {
+	return core.EntityID(fmt.Sprintf("k8s://%s/%s/%s", namespace, strings.ToLower(kind), name))
+}
+
+// ParseEntityID parses "k8s://<namespace>/<kind>/<name>".
+func ParseEntityID(id core.EntityID) (namespace, kind, name string, err error) {
+	s := strings.TrimPrefix(string(id), "k8s://")
+	parts := strings.Split(s, "/")
+	if len(parts) != 3 {
+		return "", "", "", fmt.Errorf("invalid k8s entity id %q", id)
+	}
+	return parts[0], parts[1], parts[2], nil
+}
+
+// Start runs client-go SharedInformers and streams Entities, Relations, Changes, and Signals to sink.
+func (p *Plugin) Start(ctx context.Context, sink plugin.EventSink) error {
+	var opts []informers.SharedInformerOption
+	if p.namespace != "" {
+		opts = append(opts, informers.WithNamespace(p.namespace))
+	}
+	factory := informers.NewSharedInformerFactoryWithOptions(p.client, 5*time.Minute, opts...)
+
+	depInf := factory.Apps().V1().Deployments().Informer()
+	rsInf := factory.Apps().V1().ReplicaSets().Informer()
+	podInf := factory.Core().V1().Pods().Informer()
+	cmInf := factory.Core().V1().ConfigMaps().Informer()
+	secInf := factory.Core().V1().Secrets().Informer()
+	svcInf := factory.Core().V1().Services().Informer()
+	evInf := factory.Core().V1().Events().Informer()
+
+	_, _ = depInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { p.handleDeployment(ctx, sink, obj.(*appsv1.Deployment), false) },
+		UpdateFunc: func(_, newObj any) { p.handleDeployment(ctx, sink, newObj.(*appsv1.Deployment), true) },
+		DeleteFunc: func(obj any) {
+			if d, ok := obj.(*appsv1.Deployment); ok {
+				_ = sink.DeleteEntity(ctx, EntityID(d.Namespace, "deployment", d.Name))
+			}
+		},
+	})
+	_, _ = rsInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { p.handleReplicaSet(ctx, sink, obj.(*appsv1.ReplicaSet)) },
+		UpdateFunc: func(_, newObj any) { p.handleReplicaSet(ctx, sink, newObj.(*appsv1.ReplicaSet)) },
+	})
+	_, _ = podInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { p.handlePod(ctx, sink, obj.(*corev1.Pod)) },
+		UpdateFunc: func(_, newObj any) { p.handlePod(ctx, sink, newObj.(*corev1.Pod)) },
+		DeleteFunc: func(obj any) {
+			if pod, ok := obj.(*corev1.Pod); ok {
+				_ = sink.DeleteEntity(ctx, EntityID(pod.Namespace, "pod", pod.Name))
+			}
+		},
+	})
+	_, _ = cmInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { p.handleConfigMap(ctx, sink, obj.(*corev1.ConfigMap), false) },
+		UpdateFunc: func(_, newObj any) { p.handleConfigMap(ctx, sink, newObj.(*corev1.ConfigMap), true) },
+	})
+	_, _ = secInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { p.handleSecret(ctx, sink, obj.(*corev1.Secret), false) },
+		UpdateFunc: func(_, newObj any) { p.handleSecret(ctx, sink, newObj.(*corev1.Secret), true) },
+	})
+	_, _ = svcInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { p.handleService(ctx, sink, obj.(*corev1.Service)) },
+		UpdateFunc: func(_, newObj any) { p.handleService(ctx, sink, newObj.(*corev1.Service)) },
+	})
+	_, _ = evInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) { p.handleEvent(ctx, sink, obj.(*corev1.Event)) },
+	})
+
+	stopCh := make(chan struct{})
+	p.mu.Lock()
+	p.stopCh = stopCh
+	p.mu.Unlock()
+
+	factory.Start(stopCh)
+	if !cache.WaitForCacheSync(ctx.Done(),
+		depInf.HasSynced, rsInf.HasSynced, podInf.HasSynced,
+		cmInf.HasSynced, secInf.HasSynced, svcInf.HasSynced, evInf.HasSynced,
+	) {
+		return fmt.Errorf("kubernetes informer cache sync failed")
+	}
+
+	go func() {
+		<-ctx.Done()
+		_ = p.Close()
+	}()
+	return nil
+}
+
+func (p *Plugin) handleDeployment(ctx context.Context, sink plugin.EventSink, d *appsv1.Deployment, isUpdate bool) {
+	id := EntityID(d.Namespace, "deployment", d.Name)
+	var images []string
+	for _, c := range d.Spec.Template.Spec.Containers {
+		images = append(images, c.Image)
+	}
+	imgKey := strings.Join(images, ",")
+	rev := d.Annotations["deployment.kubernetes.io/revision"]
+	replicas := int32(1)
+	if d.Spec.Replicas != nil {
+		replicas = *d.Spec.Replicas
+	}
+
+	_ = sink.UpsertEntity(ctx, core.Entity{
+		ID:          id,
+		Kind:        "deployment",
+		Name:        d.Name,
+		Scope:       d.Namespace,
+		Provider:    "kubernetes",
+		Labels:      d.Labels,
+		Annotations: d.Annotations,
+		Attributes: map[string]any{
+			"images":         images,
+			"revision":       rev,
+			"replicas":       replicas,
+			"ready_replicas": d.Status.ReadyReplicas,
+		},
+		ObservedAt: time.Now().UTC(),
+	})
+	p.emitOwnerRelations(ctx, sink, d.Namespace, id, d.OwnerReferences)
+
+	key := d.Namespace + "/" + d.Name
+	p.mu.Lock()
+	prevImg, had := p.depImages[key]
+	p.depImages[key] = imgKey
+	p.mu.Unlock()
+
+	if isUpdate && had && prevImg != imgKey {
+		_ = sink.RecordChange(ctx, core.Change{
+			ID:         uuid.NewString(),
+			EntityID:   id,
+			Kind:       "rollout",
+			Summary:    fmt.Sprintf("deployment %s/%s image changed: %s -> %s", d.Namespace, d.Name, prevImg, imgKey),
+			Before:     map[string]any{"images": prevImg},
+			After:      map[string]any{"images": imgKey},
+			Revision:   rev,
+			OccurredAt: time.Now().UTC(),
+		})
+	}
+}
+
+func (p *Plugin) handleReplicaSet(ctx context.Context, sink plugin.EventSink, rs *appsv1.ReplicaSet) {
+	id := EntityID(rs.Namespace, "replicaset", rs.Name)
+	_ = sink.UpsertEntity(ctx, core.Entity{
+		ID:          id,
+		Kind:        "replicaset",
+		Name:        rs.Name,
+		Scope:       rs.Namespace,
+		Provider:    "kubernetes",
+		Labels:      rs.Labels,
+		Annotations: rs.Annotations,
+		Attributes: map[string]any{
+			"revision":       rs.Annotations["deployment.kubernetes.io/revision"],
+			"ready_replicas": rs.Status.ReadyReplicas,
+		},
+		ObservedAt: time.Now().UTC(),
+	})
+	p.emitOwnerRelations(ctx, sink, rs.Namespace, id, rs.OwnerReferences)
+}
+
+func (p *Plugin) handlePod(ctx context.Context, sink plugin.EventSink, pod *corev1.Pod) {
+	id := EntityID(pod.Namespace, "pod", pod.Name)
+	var restarts int32
+	for _, cs := range pod.Status.ContainerStatuses {
+		restarts += cs.RestartCount
+	}
+	_ = sink.UpsertEntity(ctx, core.Entity{
+		ID:          id,
+		Kind:        "pod",
+		Name:        pod.Name,
+		Scope:       pod.Namespace,
+		Provider:    "kubernetes",
+		Labels:      pod.Labels,
+		Annotations: pod.Annotations,
+		Attributes: map[string]any{
+			"phase":    string(pod.Status.Phase),
+			"restarts": restarts,
+			"pod_ip":   pod.Status.PodIP,
+		},
+		ObservedAt: time.Now().UTC(),
+	})
+	p.emitOwnerRelations(ctx, sink, pod.Namespace, id, pod.OwnerReferences)
+
+	now := time.Now().UTC()
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.State.Waiting != nil {
+			reason := cs.State.Waiting.Reason
+			if reason == "CrashLoopBackOff" || reason == "ImagePullBackOff" || reason == "ErrImagePull" {
+				_ = sink.EmitSignal(ctx, core.Signal{
+					ID:         uuid.NewString(),
+					EntityID:   id,
+					Kind:       core.SignalHardFailure,
+					Name:       reason,
+					Severity:   core.SeverityCritical,
+					Value:      float64(cs.RestartCount),
+					Message:    redact.Text(cs.State.Waiting.Message),
+					Labels:     map[string]string{"container": cs.Name, "namespace": pod.Namespace},
+					ObservedAt: now,
+				})
+			}
+		}
+		if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason == "OOMKilled" {
+			_ = sink.EmitSignal(ctx, core.Signal{
+				ID:         uuid.NewString(),
+				EntityID:   id,
+				Kind:       core.SignalHardFailure,
+				Name:       "OOMKilled",
+				Severity:   core.SeverityCritical,
+				Value:      float64(cs.RestartCount),
+				Message:    fmt.Sprintf("container %s OOMKilled (exit %d)", cs.Name, cs.LastTerminationState.Terminated.ExitCode),
+				Labels:     map[string]string{"container": cs.Name, "namespace": pod.Namespace},
+				ObservedAt: now,
+			})
+		}
+	}
+}
+
+func (p *Plugin) handleConfigMap(ctx context.Context, sink plugin.EventSink, cm *corev1.ConfigMap, isUpdate bool) {
+	id := EntityID(cm.Namespace, "configmap", cm.Name)
+	raw := make(map[string][]byte, len(cm.Data))
+	for k, v := range cm.Data {
+		raw[k] = []byte(v)
+	}
+	hashes := redact.HashMap(raw)
+	_ = sink.UpsertEntity(ctx, core.Entity{
+		ID:         id,
+		Kind:       "configmap",
+		Name:       cm.Name,
+		Scope:      cm.Namespace,
+		Provider:   "kubernetes",
+		Labels:     cm.Labels,
+		Attributes: map[string]any{"data_hashes": hashes},
+		ObservedAt: time.Now().UTC(),
+	})
+
+	key := cm.Namespace + "/" + cm.Name
+	p.mu.Lock()
+	prev, had := p.cmHashes[key]
+	p.cmHashes[key] = hashes
+	p.mu.Unlock()
+
+	if isUpdate && had && !equalStringMaps(prev, hashes) {
+		_ = sink.RecordChange(ctx, core.Change{
+			ID:         uuid.NewString(),
+			EntityID:   id,
+			Kind:       "config_hash",
+			Summary:    fmt.Sprintf("configmap %s/%s changed", cm.Namespace, cm.Name),
+			Before:     map[string]any{"hashes": prev},
+			After:      map[string]any{"hashes": hashes},
+			OccurredAt: time.Now().UTC(),
+		})
+	}
+}
+
+// handleSecret hashes Secret values immediately via SHA-256 and NEVER stores raw secret bytes.
+func (p *Plugin) handleSecret(ctx context.Context, sink plugin.EventSink, sec *corev1.Secret, isUpdate bool) {
+	id := EntityID(sec.Namespace, "secret", sec.Name)
+	hashes := redact.HashMap(sec.Data)
+	_ = sink.UpsertEntity(ctx, core.Entity{
+		ID:         id,
+		Kind:       "secret",
+		Name:       sec.Name,
+		Scope:      sec.Namespace,
+		Provider:   "kubernetes",
+		Labels:     sec.Labels,
+		Attributes: map[string]any{"data_hashes": hashes}, // hashes only, never values
+		ObservedAt: time.Now().UTC(),
+	})
+
+	key := sec.Namespace + "/" + sec.Name
+	p.mu.Lock()
+	prev, had := p.secretHashes[key]
+	p.secretHashes[key] = hashes
+	p.mu.Unlock()
+
+	if isUpdate && had && !equalStringMaps(prev, hashes) {
+		_ = sink.RecordChange(ctx, core.Change{
+			ID:         uuid.NewString(),
+			EntityID:   id,
+			Kind:       "secret_hash",
+			Summary:    fmt.Sprintf("secret %s/%s data hash changed", sec.Namespace, sec.Name),
+			Before:     map[string]any{"hashes": prev},
+			After:      map[string]any{"hashes": hashes},
+			OccurredAt: time.Now().UTC(),
+		})
+	}
+}
+
+func (p *Plugin) handleService(ctx context.Context, sink plugin.EventSink, svc *corev1.Service) {
+	id := EntityID(svc.Namespace, "service", svc.Name)
+	_ = sink.UpsertEntity(ctx, core.Entity{
+		ID:       id,
+		Kind:     "service",
+		Name:     svc.Name,
+		Scope:    svc.Namespace,
+		Provider: "kubernetes",
+		Labels:   svc.Labels,
+		Attributes: map[string]any{
+			"selector":   svc.Spec.Selector,
+			"cluster_ip": svc.Spec.ClusterIP,
+		},
+		ObservedAt: time.Now().UTC(),
+	})
+}
+
+func (p *Plugin) handleEvent(ctx context.Context, sink plugin.EventSink, ev *corev1.Event) {
+	if ev.Type != corev1.EventTypeWarning {
+		return
+	}
+	target := EntityID(ev.InvolvedObject.Namespace, ev.InvolvedObject.Kind, ev.InvolvedObject.Name)
+	_ = sink.EmitSignal(ctx, core.Signal{
+		ID:         uuid.NewString(),
+		EntityID:   target,
+		Kind:       core.SignalAlertWebhook,
+		Name:       ev.Reason,
+		Severity:   core.SeverityWarning,
+		Value:      float64(max(ev.Count, 1)),
+		Message:    redact.Text(ev.Message),
+		ObservedAt: time.Now().UTC(),
+	})
+}
+
+func (p *Plugin) emitOwnerRelations(ctx context.Context, sink plugin.EventSink, ns string, child core.EntityID, refs []metav1.OwnerReference) {
+	for _, ref := range refs {
+		ownerID := EntityID(ns, ref.Kind, ref.Name)
+		_ = sink.UpsertRelation(ctx, core.Relation{From: ownerID, To: child, Kind: "owns"})
+	}
+}
+
+// ReadPodLogs fetches pod logs via Kubernetes pods/log API, redacts secrets, and mines Drain templates.
+func (p *Plugin) ReadPodLogs(ctx context.Context, namespace, pod, container string, tailLines int64) (string, []logs.TemplateResult, error) {
+	opts := &corev1.PodLogOptions{Container: container}
+	if tailLines > 0 {
+		opts.TailLines = &tailLines
+	}
+	stream, err := p.client.CoreV1().Pods(namespace).GetLogs(pod, opts).Stream(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	defer stream.Close()
+	b, err := io.ReadAll(io.LimitReader(stream, 1<<20))
+	if err != nil {
+		return "", nil, err
+	}
+	clean := redact.Text(string(b))
+	var templates []logs.TemplateResult
+	for _, line := range strings.Split(clean, "
+") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		templates = append(templates, p.drain.Add(line))
+	}
+	return clean, templates, nil
+}
+
+// --- ActionPlugin implementation ---
+
+func (p *Plugin) Actions() []core.ActionSpec {
+	return []core.ActionSpec{
+		{
+			ID:           ActionDeploymentRollback,
+			Plugin:       "kubernetes",
+			Description:  "Roll back a Kubernetes Deployment to its previous ReplicaSet revision",
+			RiskTier:     core.RiskReversibleLow,
+			SupportsUndo: true,
+		},
+		{
+			ID:             ActionDeploymentScale,
+			Plugin:         "kubernetes",
+			Description:    "Scale a Kubernetes Deployment to a target replica count",
+			RiskTier:       core.RiskReversibleLow,
+			RequiredParams: []string{"replicas"},
+			SupportsUndo:   true,
+		},
+		{
+			ID:           ActionDeploymentRestart,
+			Plugin:       "kubernetes",
+			Description:  "Trigger a rolling restart of a Kubernetes Deployment",
+			RiskTier:     core.RiskReversibleLow,
+			SupportsUndo: false,
+		},
+	}
+}
+
+func (p *Plugin) Preview(ctx context.Context, req core.ActionRequest) (core.ActionPreview, error) {
+	ns, kind, name, err := ParseEntityID(req.TargetEntity)
+	if err != nil || kind != "deployment" {
+		return core.ActionPreview{Allowed: false, Summary: "target must be a k8s deployment"}, err
+	}
+	dep, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return core.ActionPreview{}, err
+	}
+	replicas := int32(1)
+	if dep.Spec.Replicas != nil {
+		replicas = *dep.Spec.Replicas
+	}
+
+	switch req.ActionID {
+	case ActionDeploymentRollback:
+		prevRS, err := p.findPreviousReplicaSet(ctx, dep)
+		if err != nil {
+			return core.ActionPreview{Allowed: false, Summary: err.Error(), BlastRadius: int(replicas)}, nil
+		}
+		return core.ActionPreview{
+			Allowed:     true,
+			Summary:     fmt.Sprintf("rollback %s/%s from rev %s to rev %s", ns, name, dep.Annotations["deployment.kubernetes.io/revision"], prevRS.Annotations["deployment.kubernetes.io/revision"]),
+			BlastRadius: int(replicas),
+			Diff: map[string]any{
+				"from_revision": dep.Annotations["deployment.kubernetes.io/revision"],
+				"to_revision":   prevRS.Annotations["deployment.kubernetes.io/revision"],
+			},
+		}, nil
+	case ActionDeploymentScale:
+		target, err := intParam(req.Params, "replicas")
+		if err != nil {
+			return core.ActionPreview{Allowed: false, Summary: err.Error()}, nil
+		}
+		return core.ActionPreview{
+			Allowed:     target >= 0,
+			Summary:     fmt.Sprintf("scale %s/%s from %d to %d replicas", ns, name, replicas, target),
+			BlastRadius: int(max(replicas, int32(target))),
+			Diff:        map[string]any{"from_replicas": replicas, "to_replicas": target},
+		}, nil
+	case ActionDeploymentRestart:
+		return core.ActionPreview{
+			Allowed:     true,
+			Summary:     fmt.Sprintf("rolling restart %s/%s (%d replicas)", ns, name, replicas),
+			BlastRadius: int(replicas),
+		}, nil
+	default:
+		return core.ActionPreview{}, fmt.Errorf("unknown action %q", req.ActionID)
+	}
+}
+
+func (p *Plugin) Execute(ctx context.Context, req core.ActionRequest) (core.ActionResult, error) {
+	ns, kind, name, err := ParseEntityID(req.TargetEntity)
+	if err != nil || kind != "deployment" {
+		return core.ActionResult{}, fmt.Errorf("invalid deployment entity %q", req.TargetEntity)
+	}
+	dep, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return core.ActionResult{}, err
+	}
+
+	now := time.Now().UTC()
+	switch req.ActionID {
+	case ActionDeploymentRollback:
+		prevRS, err := p.findPreviousReplicaSet(ctx, dep)
+		if err != nil {
+			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+		}
+		oldTplBytes, _ := json.Marshal(dep.Spec.Template)
+		dep.Spec.Template = *prevRS.Spec.Template.DeepCopy()
+		delete(dep.Spec.Template.Labels, "pod-template-hash")
+		if _, err := p.client.AppsV1().Deployments(ns).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
+			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+		}
+		return core.ActionResult{
+			IdempotencyKey: req.IdempotencyKey,
+			Succeeded:      true,
+			Summary:        fmt.Sprintf("rolled back %s/%s to ReplicaSet %s (rev %s)", ns, name, prevRS.Name, prevRS.Annotations["deployment.kubernetes.io/revision"]),
+			UndoToken:      map[string]any{"previous_template_json": string(oldTplBytes)},
+			ExecutedAt:     now,
+		}, nil
+
+	case ActionDeploymentScale:
+		target, err := intParam(req.Params, "replicas")
+		if err != nil {
+			return core.ActionResult{}, err
+		}
+		prev := int32(1)
+		if dep.Spec.Replicas != nil {
+			prev = *dep.Spec.Replicas
+		}
+		r := int32(target)
+		dep.Spec.Replicas = &r
+		if _, err := p.client.AppsV1().Deployments(ns).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
+			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+		}
+		return core.ActionResult{
+			IdempotencyKey: req.IdempotencyKey,
+			Succeeded:      true,
+			Summary:        fmt.Sprintf("scaled %s/%s from %d to %d replicas", ns, name, prev, target),
+			UndoToken:      map[string]any{"previous_replicas": int(prev)},
+			ExecutedAt:     now,
+		}, nil
+
+	case ActionDeploymentRestart:
+		if dep.Spec.Template.Annotations == nil {
+			dep.Spec.Template.Annotations = make(map[string]string)
+		}
+		dep.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] = now.Format(time.RFC3339)
+		if _, err := p.client.AppsV1().Deployments(ns).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
+			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+		}
+		return core.ActionResult{
+			IdempotencyKey: req.IdempotencyKey,
+			Succeeded:      true,
+			Summary:        fmt.Sprintf("restarted %s/%s", ns, name),
+			ExecutedAt:     now,
+		}, nil
+	default:
+		return core.ActionResult{}, fmt.Errorf("unknown action %q", req.ActionID)
+	}
+}
+
+func (p *Plugin) Verify(ctx context.Context, req core.ActionRequest, _ core.ActionResult) (core.CheckResult, error) {
+	return p.RunCheck(ctx, core.Entity{ID: req.TargetEntity}, nil)
+}
+
+func (p *Plugin) Undo(ctx context.Context, req core.ActionRequest, res core.ActionResult) (core.ActionResult, error) {
+	ns, _, name, err := ParseEntityID(req.TargetEntity)
+	if err != nil {
+		return core.ActionResult{}, err
+	}
+	dep, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return core.ActionResult{}, err
+	}
+	now := time.Now().UTC()
+	switch req.ActionID {
+	case ActionDeploymentRollback:
+		raw, _ := res.UndoToken["previous_template_json"].(string)
+		if raw == "" {
+			return core.ActionResult{}, fmt.Errorf("missing previous_template_json in undo token")
+		}
+		var tpl corev1.PodTemplateSpec
+		if err := json.Unmarshal([]byte(raw), &tpl); err != nil {
+			return core.ActionResult{}, err
+		}
+		dep.Spec.Template = tpl
+		if _, err := p.client.AppsV1().Deployments(ns).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
+			return core.ActionResult{}, err
+		}
+		return core.ActionResult{
+			IdempotencyKey: req.IdempotencyKey + ":undo",
+			Succeeded:      true,
+			Summary:        fmt.Sprintf("undid rollback on %s/%s", ns, name),
+			ExecutedAt:     now,
+		}, nil
+	case ActionDeploymentScale:
+		prev, err := intParam(res.UndoToken, "previous_replicas")
+		if err != nil {
+			return core.ActionResult{}, err
+		}
+		r := int32(prev)
+		dep.Spec.Replicas = &r
+		if _, err := p.client.AppsV1().Deployments(ns).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
+			return core.ActionResult{}, err
+		}
+		return core.ActionResult{
+			IdempotencyKey: req.IdempotencyKey + ":undo",
+			Succeeded:      true,
+			Summary:        fmt.Sprintf("restored %s/%s to %d replicas", ns, name, prev),
+			ExecutedAt:     now,
+		}, nil
+	default:
+		return core.ActionResult{}, fmt.Errorf("action %q does not support undo", req.ActionID)
+	}
+}
+
+// --- CheckPlugin implementation (Readiness gate) ---
+
+func (p *Plugin) CheckKinds() []core.CheckKind {
+	return []core.CheckKind{core.CheckReadiness}
+}
+
+func (p *Plugin) RunCheck(ctx context.Context, entity core.Entity, _ map[string]any) (core.CheckResult, error) {
+	ns, kind, name, err := ParseEntityID(entity.ID)
+	if err != nil || kind != "deployment" {
+		return core.CheckResult{EntityID: entity.ID, Kind: core.CheckReadiness, Passed: false, Detail: "unsupported entity", CheckedAt: time.Now().UTC()}, nil
+	}
+	dep, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return core.CheckResult{}, err
+	}
+	desired := int32(1)
+	if dep.Spec.Replicas != nil {
+		desired = *dep.Spec.Replicas
+	}
+	passed := desired > 0 && dep.Status.ReadyReplicas >= desired
+	return core.CheckResult{
+		CheckID:    "k8s.readiness",
+		EntityID:   entity.ID,
+		Kind:       core.CheckReadiness,
+		Passed:     passed,
+		Value:      float64(dep.Status.ReadyReplicas),
+		Baseline:   float64(desired),
+		SampleSize: int(desired),
+		Detail:     fmt.Sprintf("ready=%d desired=%d", dep.Status.ReadyReplicas, desired),
+		CheckedAt:  time.Now().UTC(),
+	}, nil
+}
+
+func (p *Plugin) findPreviousReplicaSet(ctx context.Context, dep *appsv1.Deployment) (*appsv1.ReplicaSet, error) {
+	list, err := p.client.AppsV1().ReplicaSets(dep.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	type revRS struct {
+		rev int64
+		rs  *appsv1.ReplicaSet
+	}
+	var owned []revRS
+	for i := range list.Items {
+		rs := &list.Items[i]
+		if !isOwnedBy(rs.OwnerReferences, dep.Name) {
+			continue
+		}
+		rev, _ := strconv.ParseInt(rs.Annotations["deployment.kubernetes.io/revision"], 10, 64)
+		owned = append(owned, revRS{rev: rev, rs: rs})
+	}
+	sort.Slice(owned, func(i, j int) bool { return owned[i].rev > owned[j].rev })
+	if len(owned) < 2 {
+		return nil, fmt.Errorf("deployment %s/%s has no previous ReplicaSet to roll back to", dep.Namespace, dep.Name)
+	}
+	return owned[1].rs, nil
+}
+
+func isOwnedBy(refs []metav1.OwnerReference, ownerName string) bool {
+	for _, r := range refs {
+		if r.Name == ownerName {
+			return true
+		}
+	}
+	return false
+}
+
+func equalStringMaps(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func intParam(m map[string]any, key string) (int, error) {
+	v, ok := m[key]
+	if !ok {
+		return 0, fmt.Errorf("missing param %q", key)
+	}
+	switch n := v.(type) {
+	case int:
+		return n, nil
+	case int32:
+		return int(n), nil
+	case int64:
+		return int(n), nil
+	case float64:
+		return int(n), nil
+	default:
+		return 0, fmt.Errorf("param %q must be an integer", key)
+	}
+}
