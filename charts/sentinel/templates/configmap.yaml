@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-sentinel-config
+  namespace: {{ .Release.Namespace }}
+data:
+  sentinel.yaml: |
+    listen_addr: ":{{ .Values.service.port }}"
+    storage:
+      driver: {{ .Values.storage.driver }}
+      dsn: {{ .Values.storage.dsn }}
+    policy:
+      default_mode: {{ .Values.policy.defaultMode }}
+      preset: {{ .Values.policy.preset }}
+    llm:
+      provider: {{ .Values.llm.provider }}
+      base_url: {{ .Values.llm.baseURL | quote }}
+      api_key_env: {{ .Values.llm.apiKeySecretKey }}
+      model: {{ .Values.llm.model }}
+      max_budget_usd: {{ .Values.llm.maxBudgetUSD }}
+      max_tokens_per_run: {{ .Values.llm.maxTokensPerRun }}
+      max_steps: {{ .Values.llm.maxSteps }}

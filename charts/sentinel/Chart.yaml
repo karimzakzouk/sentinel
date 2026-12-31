@@ -1,0 +1,6 @@
+apiVersion: v2
+name: sentinel
+description: Sentinel v3 — Always-on AI engineer that fixes production incidents
+type: application
+version: 3.0.0-alpha.1
+appVersion: "3.0.0-alpha"

@@ -1,0 +1,52 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Name }}-sentinel-observe
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events", "services", "configmaps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "statefulsets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Name }}-sentinel-observe
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-sentinel
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: ClusterRole
+  name: {{ .Release.Name }}-sentinel-observe
+  apiGroup: rbac.authorization.k8s.io
+{{- if .Values.rbac.enableMitigationWrites }}
+{{- range .Values.rbac.targetNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $.Release.Name }}-sentinel-mitigate
+  namespace: {{ . }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Name }}-sentinel-mitigate
+  namespace: {{ . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $.Release.Name }}-sentinel
+    namespace: {{ $.Release.Namespace }}
+roleRef:
+  kind: Role
+  name: {{ $.Release.Name }}-sentinel-mitigate
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}
+{{- end }}
