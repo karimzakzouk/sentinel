@@ -1,0 +1,26 @@
+apiVersion: sentinel.io/v1alpha1
+kind: IntegrationAdapter
+metadata:
+  name: flux-kustomization
+spec:
+  priority: 90
+  match:
+    anyLabels:
+      - key: kustomize.toolkit.fluxcd.io/name
+  ownerRef:
+    apiVersion: kustomize.toolkit.fluxcd.io/v1
+    kind: Kustomization
+    nameFromLabel: kustomize.toolkit.fluxcd.io/name
+    namespaceFromLabel: kustomize.toolkit.fluxcd.io/namespace
+    namespaceDefault: flux-system
+  pause:
+    patchType: merge
+    patch:
+      spec:
+        suspend: true
+  resume:
+    patchType: merge
+    patch:
+      spec:
+        suspend: false
+  revisionPath: status.lastAppliedRevision

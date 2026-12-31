@@ -1,0 +1,16 @@
+apiVersion: sentinel.io/v1alpha1
+kind: IntegrationAdapter
+metadata:
+  name: helm
+spec:
+  priority: 50
+  match:
+    anyLabels:
+      - key: app.kubernetes.io/managed-by
+        value: Helm
+  ownerRef:
+    apiVersion: v1
+    kind: Secret
+    nameFromAnnotation: meta.helm.sh/release-name
+    namespaceDefault: default
+  revisionPath: metadata.annotations.meta.helm.sh/release-version

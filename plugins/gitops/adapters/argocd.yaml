@@ -1,0 +1,31 @@
+apiVersion: sentinel.io/v1alpha1
+kind: IntegrationAdapter
+metadata:
+  name: argocd
+spec:
+  priority: 100
+  match:
+    anyAnnotations:
+      - key: argocd.argoproj.io/tracking-id
+    anyLabels:
+      - key: argocd.argoproj.io/instance
+  ownerRef:
+    apiVersion: argoproj.io/v1alpha1
+    kind: Application
+    nameFromLabel: argocd.argoproj.io/instance
+    namespaceDefault: argocd
+  pause:
+    patchType: merge
+    patch:
+      spec:
+        syncPolicy:
+          automated: null
+  resume:
+    patchType: merge
+    patch:
+      spec:
+        syncPolicy:
+          automated:
+            prune: true
+            selfHeal: true
+  revisionPath: status.sync.revision
