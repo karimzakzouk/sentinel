@@ -47,10 +47,20 @@ type Server struct {
 	registry *plugin.Registry
 	engine   *engine.Engine
 	mux      *http.ServeMux
+	sandbox  SandboxAPI
 }
 
-func New(st store.Store, led *ledger.Ledger, g *graph.Graph, reg *plugin.Registry, eng *engine.Engine) *Server {
+// SandboxAPI configures the optional sandbox execution endpoint.
+type SandboxAPI struct {
+	Enabled bool
+	Driver  plugin.SandboxPlugin
+}
+
+func New(st store.Store, led *ledger.Ledger, g *graph.Graph, reg *plugin.Registry, eng *engine.Engine, sbx ...SandboxAPI) *Server {
 	s := &Server{store: st, ledger: led, graph: g, registry: reg, engine: eng, mux: http.NewServeMux()}
+	if len(sbx) > 0 {
+		s.sandbox = sbx[0]
+	}
 	s.mux.HandleFunc("GET /", s.handleUI)
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v1/incidents", s.handleListIncidents)
@@ -62,6 +72,7 @@ func New(st store.Store, led *ledger.Ledger, g *graph.Graph, reg *plugin.Registr
 	s.mux.HandleFunc("GET /api/v1/actions", s.handleListActions)
 	s.mux.HandleFunc("GET /api/v1/ledger", s.handleListLedger)
 	s.mux.HandleFunc("GET /api/v1/ledger/verify", s.handleVerifyLedger)
+	s.mux.HandleFunc("POST /api/v1/sandbox/runs", s.handleSandboxRun)
 	return s
 }
 
@@ -163,6 +174,32 @@ func (s *Server) handleVerifyLedger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"valid": true, "entries": n})
+}
+
+// handleSandboxRun executes a command through Sentinel's configured sandbox driver.
+// It is disabled unless sandbox.api_enabled is true, because it runs caller-supplied commands.
+func (s *Server) handleSandboxRun(w http.ResponseWriter, r *http.Request) {
+	if !s.sandbox.Enabled || s.sandbox.Driver == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "sandbox API disabled (set sandbox.api_enabled=true)"})
+		return
+	}
+	var req core.SandboxRunRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid sandbox request: " + err.Error()})
+		return
+	}
+	if len(req.Command) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "command must not be empty"})
+		return
+	}
+	res, err := s.sandbox.Driver.Run(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "result": res})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"driver": s.sandbox.Driver.Info().Name, "result": res})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

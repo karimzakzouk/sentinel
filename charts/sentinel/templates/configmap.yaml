@@ -37,6 +37,14 @@ data:
       max_budget_usd: {{ .Values.llm.maxBudgetUSD }}
       max_tokens_per_run: {{ .Values.llm.maxTokensPerRun }}
       max_steps: {{ .Values.llm.maxSteps }}
+      daily_max_tokens: {{ .Values.llm.dailyMaxTokens | default 0 }}
+      daily_max_usd: {{ .Values.llm.dailyMaxUSD | default 0 }}
+      max_in_call_wait: {{ if hasKey .Values.llm "maxInCallWait" }}{{ .Values.llm.maxInCallWait | quote }}{{ else }}"25s"{{ end }}
+      max_in_call_waits: {{ if hasKey .Values.llm "maxInCallWaits" }}{{ .Values.llm.maxInCallWaits }}{{ else }}3{{ end }}
+    sandbox:
+      driver: {{ ((.Values.sandbox).driver | default "local") | quote }}
+      image: {{ ((.Values.sandbox).image | default "") | quote }}
+      api_enabled: {{ ((.Values.sandbox).apiEnabled | default false) }}
     forge:
       provider: {{ .Values.forge.provider }}
       base_url: {{ .Values.forge.baseURL | quote }}

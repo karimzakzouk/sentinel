@@ -229,3 +229,63 @@ func TestLLMRouter_WaitsInPlaceForShortTPMCooldownWithoutAborting(t *testing.T) 
 		t.Fatalf("unexpected content: %q", resp.Message.Content)
 	}
 }
+
+func TestLLMRouter_InCallWaitLimitsAreConfigDriven(t *testing.T) {
+	newServer := func(calls *atomic.Int32) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if calls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte("short TPM limit"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "ok"}}},
+			})
+		}))
+	}
+	dur := func(d time.Duration) *time.Duration { return &d }
+	num := func(n int) *int { return &n }
+
+	// Explicit 0 waits from config disables in-call waiting: the short 429 surfaces as exhausted.
+	var c1 atomic.Int32
+	s1 := newServer(&c1)
+	defer s1.Close()
+	client1 := llm.NewHTTPClient(config.LLMConfig{
+		Endpoints:      []config.LLMEndpointConfig{{Name: "ep1", Protocol: "openai", BaseURL: s1.URL, Model: "m"}},
+		MaxInCallWaits: num(0),
+	}, nil)
+	_, err := client1.Chat(context.Background(), llm.ChatRequest{Messages: []llm.Message{{Role: llm.RoleUser, Content: "hi"}}})
+	var exhausted *llm.AllEndpointsExhaustedError
+	if !errors.As(err, &exhausted) {
+		t.Fatalf("max_in_call_waits=0 must disable in-call waits, got err=%v", err)
+	}
+
+	// Explicit max_in_call_wait below the cooldown also disables waiting for that cooldown.
+	var c2 atomic.Int32
+	s2 := newServer(&c2)
+	defer s2.Close()
+	client2 := llm.NewHTTPClient(config.LLMConfig{
+		Endpoints:     []config.LLMEndpointConfig{{Name: "ep1", Protocol: "openai", BaseURL: s2.URL, Model: "m"}},
+		MaxInCallWait: dur(200 * time.Millisecond),
+	}, nil)
+	_, err = client2.Chat(context.Background(), llm.ChatRequest{Messages: []llm.Message{{Role: llm.RoleUser, Content: "hi"}}})
+	if !errors.As(err, &exhausted) {
+		t.Fatalf("max_in_call_wait=200ms must not wait for a 1s cooldown, got err=%v", err)
+	}
+
+	// Configured waits allow recovery in place.
+	var c3 atomic.Int32
+	s3 := newServer(&c3)
+	defer s3.Close()
+	client3 := llm.NewHTTPClient(config.LLMConfig{
+		Endpoints:      []config.LLMEndpointConfig{{Name: "ep1", Protocol: "openai", BaseURL: s3.URL, Model: "m"}},
+		MaxInCallWait:  dur(3 * time.Second),
+		MaxInCallWaits: num(2),
+	}, nil)
+	resp, err := client3.Chat(context.Background(), llm.ChatRequest{Messages: []llm.Message{{Role: llm.RoleUser, Content: "hi"}}})
+	if err != nil || resp.Message.Content != "ok" {
+		t.Fatalf("configured in-call wait should recover, got resp=%+v err=%v", resp, err)
+	}
+}

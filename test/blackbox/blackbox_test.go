@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/karimzakzouk/sentinel/pkg/core"
-	"github.com/karimzakzouk/sentinel/plugins/sandbox"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -555,34 +554,102 @@ func TestBlackBox_8_RealFluxGitOpsSuspendRollbackAndUndo(t *testing.T) {
 func TestBlackBox_9_LiveInClusterSandboxWithCalicoNetworkPolicy(t *testing.T) {
 	ctx := context.Background()
 	b := setupBB(t)
+	client := &http.Client{Timeout: 120 * time.Second}
 
-	sbx := sandbox.NewK8s(b.kc, "sentinel-bb-helper:blackbox")
-
-	// 1. Local command inside sealed K8s sandbox pod must succeed.
-	okRes, err := sbx.Run(ctx, core.SandboxRunRequest{
-		RunID:         "calico-ok",
-		Image:         "sentinel-bb-helper:blackbox",
-		Command:       []string{"/bin/sh", "-c", "echo sandbox-sealed-ok"},
-		Timeout:       60 * time.Second,
-		NetworkEgress: false,
-	})
-	if err != nil || okRes.ExitCode != 0 || !strings.Contains(okRes.Stdout, "sandbox-sealed-ok") {
-		t.Fatalf("expected sealed sandbox local command to succeed, got res=%+v err=%v", okRes, err)
+	// runViaSentinel drives the sandbox ONLY through the installed Sentinel's API.
+	// While the run is in flight it observes cluster state created by Sentinel itself.
+	type runResp struct {
+		Driver string `json:"driver"`
+		Result struct {
+			ExitCode int    `json:"exit_code"`
+			Stdout   string `json:"stdout"`
+		}
+		Error  string `json:"error"`
+	}
+	runViaSentinel := func(runID, script string, egress bool) (runResp, bool, bool) {
+		body, _ := json.Marshal(map[string]any{
+			"run_id": runID, "image": "sentinel-bb-helper:blackbox",
+			"command": []string{"/bin/sh", "-c", script}, "timeout": int64(60 * time.Second), "network_egress": egress,
+		})
+		type outcome struct {
+			status int
+			rr     runResp
+			err    error
+		}
+		done := make(chan outcome, 1)
+		go func() {
+			resp, err := client.Post(b.apiURL+"/api/v1/sandbox/runs", "application/json", strings.NewReader(string(body)))
+			if err != nil {
+				done <- outcome{err: err}
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			var rr runResp
+			_ = json.NewDecoder(resp.Body).Decode(&rr)
+			done <- outcome{status: resp.StatusCode, rr: rr}
+		}()
+		nsName := "sentinel-sbx-" + runID
+		sawPod, sawDenyPolicy := false, false
+		deadline := time.Now().Add(90 * time.Second)
+		for time.Now().Before(deadline) {
+			if pods, err := b.kc.CoreV1().Pods(nsName).List(ctx, metav1.ListOptions{}); err == nil && len(pods.Items) > 0 {
+				sawPod = true
+			}
+			if nps, err := b.kc.NetworkingV1().NetworkPolicies(nsName).List(ctx, metav1.ListOptions{}); err == nil {
+				for _, np := range nps.Items {
+					for _, pt := range np.Spec.PolicyTypes {
+						if pt == "Egress" && len(np.Spec.Egress) == 0 {
+							sawDenyPolicy = true
+						}
+					}
+				}
+			}
+			select {
+			case o := <-done:
+				if o.err != nil {
+					t.Fatalf("POST /api/v1/sandbox/runs: %v", o.err)
+				}
+				if o.status != http.StatusOK {
+					t.Fatalf("POST /api/v1/sandbox/runs status=%d error=%q", o.status, o.rr.Error)
+				}
+				return o.rr, sawPod, sawDenyPolicy
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+		t.Fatalf("sandbox run %s did not finish", runID)
+		return runResp{}, false, false
 	}
 
-	// 2. Outbound network egress from sealed sandbox pod MUST be blocked by Calico NetworkPolicy!
-	egressRes, err := sbx.Run(ctx, core.SandboxRunRequest{
-		RunID:         "calico-deny",
-		Image:         "sentinel-bb-helper:blackbox",
-		Command:       []string{"/bin/sh", "-c", "wget -T 3 -qO- http://webhook-sink.sentinel-system.svc.cluster.local:8080/healthz"},
-		Timeout:       45 * time.Second,
-		NetworkEgress: false,
-	})
-	if err != nil {
-		t.Fatalf("sandbox Run errored unexpectedly: %v", err)
+	// 1. Command inside Sentinel's sealed k8s sandbox must succeed; Sentinel must create the
+	//    ephemeral namespace pod and a deny-all-egress NetworkPolicy.
+	okRes, sawPod, sawDeny := runViaSentinel("calico-ok", "echo sandbox-sealed-ok; sleep 6", false)
+	if okRes.Driver != "sandbox-k8s" {
+		t.Fatalf("expected installed Sentinel to use sandbox-k8s driver, got %q", okRes.Driver)
 	}
-	if egressRes.ExitCode == 0 {
-		t.Fatalf("SECURITY FAILURE: sealed sandbox pod reached webhook-sink despite deny-all-egress NetworkPolicy! stdout=%q", egressRes.Stdout)
+	if okRes.Result.ExitCode != 0 || !strings.Contains(okRes.Result.Stdout, "sandbox-sealed-ok") {
+		t.Fatalf("expected sealed sandbox local command to succeed, got %+v", okRes)
+	}
+	if !sawPod || !sawDeny {
+		t.Fatalf("expected Sentinel-created sandbox pod and deny-all-egress NetworkPolicy in sentinel-sbx-calico-ok (pod=%v policy=%v)", sawPod, sawDeny)
+	}
+
+	// 2. Outbound egress from the sealed sandbox MUST be blocked by Calico.
+	egressRes, _, sawDeny2 := runViaSentinel("calico-deny", "wget -T 3 -qO- http://webhook-sink.sentinel-system.svc.cluster.local:8080/healthz; sleep 4", false)
+	if !sawDeny2 {
+		t.Fatalf("expected deny-all-egress NetworkPolicy in sentinel-sbx-calico-deny")
+	}
+	if egressRes.Result.ExitCode == 0 {
+		t.Fatalf("SECURITY FAILURE: sealed sandbox pod reached webhook-sink despite deny-all-egress NetworkPolicy! stdout=%q", egressRes.Result.Stdout)
+	}
+
+	// 3. Control: the same egress request with network_egress=true (no deny policy) must succeed,
+	//    proving the block above is the NetworkPolicy and not a broken network or DNS.
+	openRes, _, sawDeny3 := runViaSentinel("calico-open", "wget -T 5 -qO- http://webhook-sink.sentinel-system.svc.cluster.local:8080/healthz", true)
+	if sawDeny3 {
+		t.Fatalf("did not expect deny-all-egress NetworkPolicy when network_egress=true")
+	}
+	if openRes.Result.ExitCode != 0 {
+		t.Fatalf("control run with egress allowed could not reach webhook-sink (exit=%d stdout=%q); egress-block assertion would be meaningless", openRes.Result.ExitCode, openRes.Result.Stdout)
 	}
 }
 

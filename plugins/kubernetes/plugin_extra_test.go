@@ -203,8 +203,8 @@ func TestPolicyWatcher_HotReloadsSentinelPolicyCR(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		v, _ := hot.Evaluate(ctx, policy.EvalInput{
-			Action: core.ActionSpec{ID: "k8s.deployment.rollback", RiskTier: core.RiskReversibleLow},
-			Entity: core.Entity{ID: "k8s://bb-auto/deployment/app", Scope: "bb-auto"},
+			Action:  core.ActionSpec{ID: "k8s.deployment.rollback", RiskTier: core.RiskReversibleLow},
+			Entity:  core.Entity{ID: "k8s://bb-auto/deployment/app", Scope: "bb-auto"},
 			Preview: core.ActionPreview{Allowed: true},
 		})
 		if v.Decision == policy.DecisionAllow {

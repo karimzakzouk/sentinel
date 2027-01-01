@@ -135,9 +135,6 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 
 	prob := prober.New(5 * time.Second)
 	_ = reg.Register(prob)
-	localSbx := sandbox.NewLocal()
-	_ = reg.Register(localSbx)
-
 	adapters, err := gitops.LoadBuiltinAdapters()
 	if err != nil {
 		return err
@@ -151,6 +148,21 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	}
 
 	restCfg, restErr := buildRestConfig()
+	// Sandbox driver is config-driven: "local" (default) or "k8s" (sealed pods + deny-all-egress NetworkPolicy).
+	var sbx plugin.SandboxPlugin = sandbox.NewLocal()
+	if cfg.Sandbox.Driver == "k8s" {
+		if restErr == nil {
+			kc, kErr := k8s.NewForConfig(restCfg)
+			if kErr != nil {
+				return fmt.Errorf("sandbox driver k8s: %w", kErr)
+			}
+			sbx = sandbox.NewK8s(kc, cfg.Sandbox.Image)
+		} else {
+			return fmt.Errorf("sandbox driver k8s requires a kubernetes cluster: %w", restErr)
+		}
+	}
+	_ = reg.Register(sbx)
+	log.Printf("sandbox driver active: %s", sbx.Info().Name)
 	var patcher gitops.PatchClient
 	var dynClient dynamic.Interface
 	if restErr == nil {
@@ -175,9 +187,17 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	var llmProv llm.Provider
 	var llmHTTP *llm.HTTPClient
 	var llmBudget *llm.BudgetTracker
+	var llmDailyCap *llm.DailyCap
 	if cfg.LLM.HasAnyKey() {
+		// llmBudget only carries the configured per-incident limits; FixPipeline.Run creates a
+		// fresh tracker per incident. The client itself holds no process-wide budget.
 		llmBudget = llm.NewBudgetTracker(cfg.LLM.MaxTokensPerRun, cfg.LLM.MaxBudgetUSD)
-		llmHTTP = llm.NewHTTPClient(cfg.LLM, llmBudget)
+		llmHTTP = llm.NewHTTPClient(cfg.LLM, nil)
+		if spend, ok := st.(store.LLMSpendStore); ok {
+			daily := llm.NewDailyCap(spend, cfg.LLM.DailyMaxTokens, cfg.LLM.DailyMaxUSD)
+			llmHTTP.WithDailyCap(daily)
+			llmDailyCap = daily
+		}
 		llmProv = llmHTTP
 		for _, ep := range cfg.LLM.ResolvedEndpoints() {
 			log.Printf("llm endpoint configured: name=%s protocol=%s model=%s base_url=%s key_set=%v",
@@ -198,12 +218,12 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	if llmProv != nil {
 		res := resolver.New(cfg.ServiceRepoMap)
 		fa := fixagent.New(llmProv, led, cfg.LLM.MaxSteps)
-		jdg := judge.New(localSbx, led)
+		jdg := judge.New(sbx, led)
 		var fg forge.Client
 		if cfg.Forge.TokenEnv != "" && os.Getenv(cfg.Forge.TokenEnv) != "" {
 			fg = forge.NewHTTPClient(cfg.Forge)
 		}
-		eng.WithFixPipeline(engine.NewFixPipeline(res, fa, jdg, fg, cfg.Forge, st, led, not, llmBudget).WithEndpointReporter(llmHTTP))
+		eng.WithFixPipeline(engine.NewFixPipeline(res, fa, jdg, fg, cfg.Forge, st, led, not, llmBudget).WithEndpointReporter(llmHTTP).WithDailyCap(llmDailyCap))
 	}
 
 	g.OnSignal(func(sCtx context.Context, s core.Signal) {
@@ -241,7 +261,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           api.New(st, led, g, reg, eng),
+		Handler:           api.New(st, led, g, reg, eng, api.SandboxAPI{Enabled: cfg.Sandbox.APIEnabled, Driver: sbx}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

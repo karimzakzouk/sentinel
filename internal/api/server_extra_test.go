@@ -1,8 +1,11 @@
 package api_test
 
 import (
+	"strings"
+
 	"context"
 	"encoding/json"
+	"github.com/karimzakzouk/sentinel/plugins/sandbox"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -127,5 +130,47 @@ func TestAPI_AllEndpoints(t *testing.T) {
 		if body["error"] == "" {
 			t.Fatalf("expected error payload")
 		}
+	}
+}
+
+func TestSandboxAPIDisabledByDefaultAndRunsConfiguredDriverWhenEnabled(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, config.StorageConfig{Driver: "sqlite", DSN: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	led := ledger.New(st)
+
+	disabled := httptest.NewServer(api.New(st, led, nil, nil, nil))
+	defer disabled.Close()
+	resp, err := http.Post(disabled.URL+"/api/v1/sandbox/runs", "application/json", strings.NewReader(`{"command":["/bin/sh","-c","echo hi"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("sandbox API must be disabled by default, got %d", resp.StatusCode)
+	}
+
+	enabled := httptest.NewServer(api.New(st, led, nil, nil, nil, api.SandboxAPI{Enabled: true, Driver: sandbox.NewLocal()}))
+	defer enabled.Close()
+	resp, err = http.Post(enabled.URL+"/api/v1/sandbox/runs", "application/json", strings.NewReader(`{"run_id":"t1","command":["/bin/sh","-c","echo sandbox-api-ok"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var out struct {
+		Driver string `json:"driver"`
+		Result struct {
+			Stdout   string `json:"stdout"`
+			ExitCode int    `json:"exit_code"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || out.Driver != "sandbox-local" || !strings.Contains(out.Result.Stdout, "sandbox-api-ok") {
+		t.Fatalf("unexpected sandbox API response status=%d body=%+v", resp.StatusCode, out)
 	}
 }

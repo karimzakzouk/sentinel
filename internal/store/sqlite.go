@@ -80,6 +80,14 @@ CREATE TABLE IF NOT EXISTS ledger (
 	hash TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_incident ON ledger(incident_id, seq);
+
+CREATE TABLE IF NOT EXISTS llm_spend (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	spent_at TEXT NOT NULL,
+	tokens INTEGER NOT NULL,
+	usd REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_llm_spend_time ON llm_spend(spent_at);
 `
 
 // SQLiteStore is the zero-dependency embedded SQLite Store implementation.

@@ -85,3 +85,37 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
 {{- end }}
 {{- end }}
+{{- if eq (((.Values.sandbox).driver | default "local")) "k8s" }}
+---
+# Sealed k8s sandbox: ephemeral namespaces, runner pods, and deny-all-egress NetworkPolicies.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Name }}-sentinel-sandbox
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["create", "get", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Name }}-sentinel-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-sentinel
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: ClusterRole
+  name: {{ .Release.Name }}-sentinel-sandbox
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}

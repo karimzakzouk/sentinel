@@ -79,6 +79,14 @@ CREATE TABLE IF NOT EXISTS ledger (
 	hash TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_incident ON ledger(incident_id, seq);
+
+CREATE TABLE IF NOT EXISTS llm_spend (
+	id BIGSERIAL PRIMARY KEY,
+	spent_at TIMESTAMPTZ NOT NULL,
+	tokens BIGINT NOT NULL,
+	usd DOUBLE PRECISION NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_llm_spend_time ON llm_spend(spent_at);
 `
 
 // PostgresStore implements Store over PostgreSQL / Amazon RDS / Cloud SQL.

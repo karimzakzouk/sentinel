@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,9 +44,7 @@ func (k *K8sSandbox) Run(ctx context.Context, req core.SandboxRunRequest) (core.
 		return core.SandboxRunResult{}, fmt.Errorf("sandbox command must not be empty")
 	}
 	runID := req.RunID
-	if runID == "" {
-		runID = uuid.NewString()[:8]
-	}
+	runID = sanitizeRunID(runID)
 	nsName := "sentinel-sbx-" + runID
 	start := time.Now()
 
@@ -143,4 +142,22 @@ func (k *K8sSandbox) Run(ctx context.Context, req core.SandboxRunRequest) (core.
 		}
 	}
 	return core.SandboxRunResult{RunID: runID, ExitCode: -1, TimedOut: true, Duration: time.Since(start)}, nil
+}
+
+// sanitizeRunID makes a caller-supplied run id a valid DNS-1123 namespace suffix.
+func sanitizeRunID(id string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(id) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if len(out) > 40 {
+		out = strings.Trim(out[:40], "-")
+	}
+	if out == "" {
+		out = uuid.NewString()[:8]
+	}
+	return out
 }

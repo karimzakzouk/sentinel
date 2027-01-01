@@ -28,15 +28,16 @@ import (
 // FixPipeline orchestrates Source Resolution -> Fix Agent -> Independent Anti-Gaming Judge -> Real Forge PR.
 // Kept generic with zero k8s.io imports.
 type FixPipeline struct {
-	resolver *resolver.Resolver
-	agent    *fixagent.Agent
-	judge    *judge.Judge
-	forge    forge.Client
-	forgeCfg config.ForgeConfig
-	store    store.Store
-	ledger   *ledger.Ledger
-	notifier notify.Notifier
-	budget             *llm.BudgetTracker
+	resolver           *resolver.Resolver
+	agent              *fixagent.Agent
+	judge              *judge.Judge
+	forge              forge.Client
+	forgeCfg           config.ForgeConfig
+	store              store.Store
+	ledger             *ledger.Ledger
+	notifier           notify.Notifier
+	budget             *llm.BudgetTracker // limits template only; each Run gets a fresh tracker
+	daily              *llm.DailyCap
 	maxTries           int
 	maxDeferredRetries int
 	endpointReporter   interface{ LastUsed() (string, string) }
@@ -57,18 +58,24 @@ func NewFixPipeline(
 		not = notify.NoopNotifier{}
 	}
 	return &FixPipeline{
-		resolver: res,
-		agent:    ag,
-		judge:    jdg,
-		forge:    fg,
-		forgeCfg: fgCfg,
-		store:    st,
-		ledger:   led,
-		notifier: not,
+		resolver:           res,
+		agent:              ag,
+		judge:              jdg,
+		forge:              fg,
+		forgeCfg:           fgCfg,
+		store:              st,
+		ledger:             led,
+		notifier:           not,
 		budget:             budget,
 		maxTries:           3,
 		maxDeferredRetries: 2,
 	}
+}
+
+// WithDailyCap attaches the optional global rolling daily cap.
+func (fp *FixPipeline) WithDailyCap(d *llm.DailyCap) *FixPipeline {
+	fp.daily = d
+	return fp
 }
 
 func (fp *FixPipeline) WithEndpointReporter(r interface{ LastUsed() (string, string) }) *FixPipeline {
@@ -117,12 +124,22 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 	var approvedProp fixagent.FixProposal
 	var finalJudgment judge.Judgment
 
+	// Fresh per-incident budget: limits come from configuration, spend starts at zero for this incident.
+	var incidentBudget *llm.BudgetTracker
+	if fp.budget != nil {
+		maxTok, maxUSD := fp.budget.Limits()
+		incidentBudget = llm.NewBudgetTracker(maxTok, maxUSD)
+	}
+	ctx = llm.WithBudget(ctx, incidentBudget)
+
 	for deferred := 0; deferred <= fp.maxDeferredRetries; deferred++ {
-		if fp.budget != nil {
-			if bErr := fp.budget.Check(); bErr != nil {
+		if bErr := incidentBudget.Check(); bErr != nil {
 			fp.recordBudgetExceeded(ctx, inc, bErr)
 			return
 		}
+		if dErr := fp.daily.Check(ctx); dErr != nil {
+			fp.recordBudgetExceeded(ctx, inc, dErr)
+			return
 		}
 
 		var exhaustedErr *llm.AllEndpointsExhaustedError
@@ -181,8 +198,8 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 			}
 			finalJudgment = jdg
 			tokens, usd := 0, 0.0
-			if fp.budget != nil {
-				tokens, usd = fp.budget.Totals()
+			if incidentBudget != nil {
+				tokens, usd = incidentBudget.Totals()
 			}
 			epName, epModel := "", ""
 			if fp.endpointReporter != nil {
@@ -447,7 +464,6 @@ func commitAndPushFix(ctx context.Context, baseDir, branch string, prop fixagent
 	return nil
 }
 
-
 func truncateStr(s string, max int) string {
 	s = strings.TrimSpace(s)
 	if len(s) <= max {
@@ -457,7 +473,7 @@ func truncateStr(s string, max int) string {
 }
 
 func (fp *FixPipeline) recordBudgetExceeded(ctx context.Context, inc core.Incident, bErr error) {
-	statusMsg := fmt.Sprintf("fix skipped: incident LLM budget exceeded (%v)", bErr)
+	statusMsg := fmt.Sprintf("fix skipped: LLM budget exceeded (%v)", bErr)
 	log.Printf("fix-pipeline[%s]: %s", inc.ID, statusMsg)
 	saveCtx := context.WithoutCancel(ctx)
 	if fp.store != nil {

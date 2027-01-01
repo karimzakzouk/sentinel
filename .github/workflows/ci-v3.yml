@@ -305,6 +305,9 @@ jobs:
             --set 'rbac.targetNamespaces={bb-auto,bb-observe,db,bb-flux,bb-argocd}' \
             --set rbac.enableGitOpsWrites=true \
             --set 'rbac.gitOpsNamespaces={flux-system,argocd}' \
+            --set sandbox.driver=k8s \
+            --set sandbox.image=sentinel-bb-helper:blackbox \
+            --set sandbox.apiEnabled=true \
             -f test/blackbox/probes-values.yaml
           if ! kubectl -n sentinel-system rollout status deployment/sentinel-sentinel --timeout=120s; then
             kubectl -n sentinel-system describe pods

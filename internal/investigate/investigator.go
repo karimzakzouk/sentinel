@@ -295,10 +295,10 @@ func parseVerdictJSON(incidentID, content string, changes []core.Change) (core.I
 
 // selectFastPathChange picks the most relevant recent change in the entity's graph neighborhood.
 // Priority:
-// 1. If a ConfigMap/Secret used by the workload changed (config_hash/secret_hash) around a config_rollout,
-//    blame the config_hash/secret_hash directly.
-// 2. Otherwise, pick the most recent rollout, resource_change, or config_rollout on the root workload
-//    and propose k8s.deployment.rollback.
+//  1. If a ConfigMap/Secret used by the workload changed (config_hash/secret_hash) around a config_rollout,
+//     blame the config_hash/secret_hash directly.
+//  2. Otherwise, pick the most recent rollout, resource_change, or config_rollout on the root workload
+//     and propose k8s.deployment.rollback.
 func selectFastPathChange(g *graph.Graph, det detect.Detection) (core.Change, core.EntityID, string, bool) {
 	rootID := det.EntityID
 	if g != nil {

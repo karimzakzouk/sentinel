@@ -21,9 +21,9 @@ import (
 )
 
 type targetState struct {
-	cfg          config.ProbeTargetConfig
-	samples      []float64 // 0.0 = ok, 1.0 = error
-	preBaseline  []float64
+	cfg               config.ProbeTargetConfig
+	samples           []float64 // 0.0 = ok, 1.0 = error
+	preBaseline       []float64
 	lastReqCount      int64
 	lastReqTime       time.Time
 	hasReqSample      bool

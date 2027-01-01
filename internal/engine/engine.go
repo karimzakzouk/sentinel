@@ -65,16 +65,16 @@ type Engine struct {
 	fixPipeline *FixPipeline
 	verCfg      config.VerificationConfig
 
-	mu             sync.Mutex
-	activeByRoot   map[core.EntityID]string    // root entity -> active incident ID
-	resolvedAt     map[core.EntityID]time.Time // root entity -> last resolved timestamp
-	outcomes       map[string]actor.ExecutionOutcome
-	requests       map[string]core.ActionRequest
-	buggyCtx       map[string]buggyContext
-	cooldown       time.Duration
-	stopCh         chan struct{}
-	stopOnce       sync.Once
-	wg             sync.WaitGroup
+	mu           sync.Mutex
+	activeByRoot map[core.EntityID]string    // root entity -> active incident ID
+	resolvedAt   map[core.EntityID]time.Time // root entity -> last resolved timestamp
+	outcomes     map[string]actor.ExecutionOutcome
+	requests     map[string]core.ActionRequest
+	buggyCtx     map[string]buggyContext
+	cooldown     time.Duration
+	stopCh       chan struct{}
+	stopOnce     sync.Once
+	wg           sync.WaitGroup
 }
 
 func New(st store.Store, led *ledger.Ledger, g *graph.Graph, det *detect.Detector, inv *investigate.Investigator, act *actor.Actor, ver *verify.Verifier, not notify.Notifier) *Engine {

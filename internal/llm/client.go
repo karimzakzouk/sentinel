@@ -160,6 +160,8 @@ type HTTPClient struct {
 	baseDelay       time.Duration
 	defaultCooldown time.Duration
 	maxInCallWait   time.Duration
+	maxInCallWaits  int
+	daily           *DailyCap
 	nowFn           func() time.Time
 	lastEndpoint    string
 	lastModel       string
@@ -186,15 +188,23 @@ func NewHTTPClient(cfg config.LLMConfig, budget *BudgetTracker) *HTTPClient {
 			httpClient: &http.Client{Timeout: timeout},
 		})
 	}
-	return &HTTPClient{
+	c := &HTTPClient{
 		endpoints:       eps,
 		budget:          budget,
 		maxRetries:      1,
 		baseDelay:       250 * time.Millisecond,
 		defaultCooldown: 30 * time.Second,
 		maxInCallWait:   25 * time.Second,
+		maxInCallWaits:  3,
 		nowFn:           time.Now,
 	}
+	if cfg.MaxInCallWait != nil {
+		c.maxInCallWait = *cfg.MaxInCallWait
+	}
+	if cfg.MaxInCallWaits != nil {
+		c.maxInCallWaits = *cfg.MaxInCallWaits
+	}
+	return c
 }
 
 func (c *HTTPClient) Budget() *BudgetTracker { return c.budget }
@@ -224,14 +234,14 @@ func (c *HTTPClient) LastUsed() (endpoint, model string) {
 }
 
 func (c *HTTPClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse, error) {
-	if err := c.budget.Check(); err != nil {
+	if err := c.checkBudgets(ctx); err != nil {
 		return ChatResponse{}, err
 	}
 	if len(c.endpoints) == 0 {
 		return ChatResponse{}, fmt.Errorf("no LLM endpoints configured")
 	}
 
-	const maxInCallWaits = 3
+	maxInCallWaits := c.maxInCallWaits
 	for waitRound := 0; waitRound <= maxInCallWaits; waitRound++ {
 		resp, err := c.chatOnce(ctx, req)
 		if err == nil {
@@ -314,7 +324,7 @@ func (c *HTTPClient) chatOnce(ctx context.Context, req ChatRequest) (ChatRespons
 			c.lastModel = epReq.Model
 			c.mu.Unlock()
 
-			resp.Usage = c.budget.Record(resp.Usage)
+			resp.Usage = c.recordUsage(ctx, resp.Usage)
 			resp.Endpoint = ep.cfg.Name
 			resp.Model = epReq.Model
 			return resp, nil
@@ -452,4 +462,37 @@ func parseRetryAfter(val string, now time.Time) time.Duration {
 		return t.Sub(now)
 	}
 	return 0
+}
+
+// WithDailyCap attaches the optional global rolling daily cap.
+func (c *HTTPClient) WithDailyCap(d *DailyCap) *HTTPClient {
+	c.daily = d
+	return c
+}
+
+// checkBudgets enforces the per-incident budget carried by ctx (falling back to the
+// client-level tracker only when a caller explicitly supplied one) and the global daily cap.
+func (c *HTTPClient) checkBudgets(ctx context.Context) error {
+	if b := BudgetFromContext(ctx); b != nil {
+		if err := b.Check(); err != nil {
+			return err
+		}
+	} else if err := c.budget.Check(); err != nil {
+		return err
+	}
+	return c.daily.Check(ctx)
+}
+
+func (c *HTTPClient) recordUsage(ctx context.Context, u Usage) Usage {
+	if b := BudgetFromContext(ctx); b != nil {
+		u = b.Record(u)
+	} else {
+		u = c.budget.Record(u)
+	}
+	if c.daily != nil {
+		if err := c.daily.Record(ctx, u); err != nil {
+			log.Printf("llm daily spend persist failed: %v", err)
+		}
+	}
+	return u
 }

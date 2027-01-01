@@ -319,13 +319,13 @@ func (p *Plugin) handlePod(ctx context.Context, sink plugin.EventSink, pod *core
 			reason := cs.State.Waiting.Reason
 			if reason == "CrashLoopBackOff" || reason == "ImagePullBackOff" || reason == "ErrImagePull" {
 				_ = sink.EmitSignal(ctx, core.Signal{
-					ID:         uuid.NewString(),
-					EntityID:   id,
-					Kind:       core.SignalHardFailure,
-					Name:       reason,
-					Severity:   core.SeverityCritical,
-					Value:      float64(cs.RestartCount),
-					Message:    redact.Text(cs.State.Waiting.Message),
+					ID:       uuid.NewString(),
+					EntityID: id,
+					Kind:     core.SignalHardFailure,
+					Name:     reason,
+					Severity: core.SeverityCritical,
+					Value:    float64(cs.RestartCount),
+					Message:  redact.Text(cs.State.Waiting.Message),
 					Labels: func() map[string]string {
 						l := map[string]string{"container": cs.Name, "namespace": pod.Namespace}
 						if p.isPodNewRevision(pod) {

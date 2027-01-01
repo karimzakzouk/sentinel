@@ -27,8 +27,8 @@ type FixRequest struct {
 // FixProposal is the candidate fix produced by the Fix Agent for the Independent Judge to verify.
 type FixProposal struct {
 	Summary          string `json:"summary"`
-	CodePatch        string `json:"code_patch"`        // git diff of non-test code changes
-	ReproTestPath    string `json:"repro_test_path"`   // relative path of the new reproduction test file
+	CodePatch        string `json:"code_patch"`      // git diff of non-test code changes
+	ReproTestPath    string `json:"repro_test_path"` // relative path of the new reproduction test file
 	ReproTestContent string `json:"repro_test_content"`
 	StepsUsed        int    `json:"steps_used"`
 }
@@ -348,10 +348,10 @@ func executeLocalTool(absWS, name string, args map[string]any) (string, error) {
 }
 
 // applyEdit replaces oldStr with newStr in orig:
-// 1) Normalizes CRLF to LF for matching.
-// 2) Tries exact substring match (failing closed if ambiguous / multiple matches).
-// 3) Falls back to whitespace-trimmed line-block matching (fixes Go tab vs space indentation),
-//    requiring a strictly unique match.
+//  1. Normalizes CRLF to LF for matching.
+//  2. Tries exact substring match (failing closed if ambiguous / multiple matches).
+//  3. Falls back to whitespace-trimmed line-block matching (fixes Go tab vs space indentation),
+//     requiring a strictly unique match.
 func applyEdit(orig, oldStr, newStr, displayPath string) (string, error) {
 	normOrig := strings.ReplaceAll(orig, "\r\n", "\n")
 	normOld := strings.ReplaceAll(oldStr, "\r\n", "\n")

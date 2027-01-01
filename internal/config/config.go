@@ -66,6 +66,15 @@ type LLMConfig struct {
 	MaxTokensPerRun int                 `yaml:"max_tokens_per_run" json:"max_tokens_per_run"`
 	MaxSteps        int                 `yaml:"max_steps" json:"max_steps"`
 
+	// Optional global rolling 24h caps across all incidents (0 = disabled). Persisted in the store.
+	DailyMaxTokens int     `yaml:"daily_max_tokens,omitempty" json:"daily_max_tokens,omitempty"`
+	DailyMaxUSD    float64 `yaml:"daily_max_usd,omitempty" json:"daily_max_usd,omitempty"`
+
+	// In-call wait for short cooldowns (e.g. TPM refills) when every endpoint is cooling down.
+	// nil = defaults (25s, 3 waits). Explicit 0 disables in-call waiting.
+	MaxInCallWait  *time.Duration `yaml:"max_in_call_wait,omitempty" json:"max_in_call_wait,omitempty"`
+	MaxInCallWaits *int           `yaml:"max_in_call_waits,omitempty" json:"max_in_call_waits,omitempty"`
+
 	// Legacy single-endpoint fields (normalized into Endpoints[0] only when Endpoints is empty).
 	Provider  string `yaml:"provider,omitempty" json:"provider,omitempty"`
 	BaseURL   string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
@@ -169,6 +178,10 @@ type SandboxConfig struct {
 	Driver         string        `yaml:"driver" json:"driver"` // "local" | "k8s"
 	Namespace      string        `yaml:"namespace,omitempty" json:"namespace,omitempty"`
 	DefaultTimeout time.Duration `yaml:"default_timeout" json:"default_timeout"`
+	Image          string        `yaml:"image,omitempty" json:"image,omitempty"`
+	// APIEnabled exposes POST /api/v1/sandbox/runs, which executes a command through the
+	// configured sandbox driver. Disabled by default because it runs caller-supplied commands.
+	APIEnabled bool `yaml:"api_enabled,omitempty" json:"api_enabled,omitempty"`
 }
 
 type MCPServerConfig struct {

@@ -25,13 +25,13 @@ func TestSQLiteStoreRoundTripAndLedgerTamperDetection(t *testing.T) {
 
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	inc := core.Incident{
-		ID:       "inc-1",
-		EntityID: "k8s://prod/deployment/checkout",
-		Scope:    "prod",
-		State:    core.IncidentOpen,
-		Severity: core.SeverityCritical,
-		Title:    "CrashLoopBackOff on checkout",
-		OpenedAt: now,
+		ID:        "inc-1",
+		EntityID:  "k8s://prod/deployment/checkout",
+		Scope:     "prod",
+		State:     core.IncidentOpen,
+		Severity:  core.SeverityCritical,
+		Title:     "CrashLoopBackOff on checkout",
+		OpenedAt:  now,
 		UpdatedAt: now,
 	}
 	if err := st.SaveIncident(ctx, inc); err != nil {

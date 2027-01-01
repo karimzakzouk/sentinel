@@ -62,6 +62,12 @@ llm:
   maxBudgetUSD: 2.0
   maxTokensPerRun: 120000
   maxSteps: 16
+  # Optional global rolling 24h caps across all incidents (0 = disabled). Spend is persisted in the store.
+  dailyMaxTokens: 0
+  dailyMaxUSD: 0
+  # Short-cooldown in-call wait when every endpoint is cooling (e.g. TPM refill). 0 disables.
+  maxInCallWait: 25s
+  maxInCallWaits: 3
 
 forge:
   provider: github
@@ -96,3 +102,9 @@ resources:
   limits:
     cpu: 500m
     memory: 512Mi
+
+# Sandbox used by the fix judge and (optionally) POST /api/v1/sandbox/runs.
+sandbox:
+  driver: local   # local | k8s
+  image: ""       # default image for k8s sandbox pods
+  apiEnabled: false
