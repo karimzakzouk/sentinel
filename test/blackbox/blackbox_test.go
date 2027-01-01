@@ -634,7 +634,7 @@ func TestBlackBox_9_LiveInClusterSandboxWithCalicoNetworkPolicy(t *testing.T) {
 	}
 
 	// 2. Outbound egress from the sealed sandbox MUST be blocked by Calico.
-	egressRes, _, sawDeny2 := runViaSentinel("calico-deny", "wget -T 3 -qO- http://webhook-sink.sentinel-system.svc.cluster.local:8080/healthz; sleep 4", false)
+	egressRes, _, sawDeny2 := runViaSentinel("calico-deny", "wget -T 3 -qO- http://webhook-sink.sentinel-system.svc.cluster.local:8080/healthz; rc=$?; sleep 4; exit $rc", false)
 	if !sawDeny2 {
 		t.Fatalf("expected deny-all-egress NetworkPolicy in sentinel-sbx-calico-deny")
 	}

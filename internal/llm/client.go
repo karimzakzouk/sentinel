@@ -363,6 +363,7 @@ func (c *HTTPClient) callEndpoint(ctx context.Context, ep *endpointState, adapte
 	if len(c.endpoints) == 1 && c.maxRetries > 0 {
 		retries = c.maxRetries
 	}
+	genAttempt := 0
 	for attempt := 0; attempt <= retries; attempt++ {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.cfg.BaseURL, bytes.NewReader(body))
 		if err != nil {
@@ -443,6 +444,19 @@ func (c *HTTPClient) callEndpoint(ctx context.Context, ep *endpointState, adapte
 		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound:
 			return ChatResponse{}, true, 15 * time.Minute, httpErr
 
+		case resp.StatusCode == http.StatusBadRequest && isModelToolCallFailure(raw):
+			// The provider rejected the MODEL's generated tool call (e.g. Groq tool_use_failed when
+			// gpt-oss leaks harmony channel tokens into the tool name). The request itself was valid,
+			// and generation is stochastic, so retry the same endpoint a bounded number of times,
+			// then fail over to the next endpoint instead of aborting the whole agent run.
+			if genAttempt < maxGenerationRetries {
+				genAttempt++
+				log.Printf("llm router: endpoint %s returned model tool-call failure, regenerating (%d/%d)", ep.cfg.Name, genAttempt, maxGenerationRetries)
+				attempt--
+				continue // does not consume the transport/429 retry budget
+			}
+			return ChatResponse{}, true, time.Second, httpErr
+
 		default:
 			return ChatResponse{}, false, 0, httpErr
 		}
@@ -495,4 +509,13 @@ func (c *HTTPClient) recordUsage(ctx context.Context, u Usage) Usage {
 		}
 	}
 	return u
+}
+
+const maxGenerationRetries = 2
+
+// isModelToolCallFailure reports whether a 400 response is the provider rejecting the model's
+// generated tool call rather than a malformed client request.
+func isModelToolCallFailure(raw []byte) bool {
+	body := strings.ToLower(string(raw))
+	return strings.Contains(body, "tool_use_failed") || strings.Contains(body, "tool call validation failed")
 }

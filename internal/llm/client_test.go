@@ -289,3 +289,51 @@ func TestLLMRouter_InCallWaitLimitsAreConfigDriven(t *testing.T) {
 		t.Fatalf("configured in-call wait should recover, got resp=%+v err=%v", resp, err)
 	}
 }
+
+func TestLLMRouter_ModelToolCallFailureRegeneratesThenFailsOver(t *testing.T) {
+	var badCalls atomic.Int32
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		badCalls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"Tool call validation failed: attempted to call tool 'git_diff<|channel|>commentary' which was not in request.tools","code":"tool_use_failed"}}`))
+	}))
+	defer bad.Close()
+	var goodCalls atomic.Int32
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		goodCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer good.Close()
+
+	c := llm.NewHTTPClient(config.LLMConfig{Endpoints: []config.LLMEndpointConfig{
+		{Name: "bad", Protocol: "openai", BaseURL: bad.URL, Model: "m1"},
+		{Name: "good", Protocol: "openai", BaseURL: good.URL, Model: "m2"},
+	}}, nil)
+	resp, err := c.Chat(context.Background(), llm.ChatRequest{Messages: []llm.Message{{Role: llm.RoleUser, Content: "hi"}}})
+	if err != nil || resp.Message.Content != "ok" {
+		t.Fatalf("expected failover after model tool-call failures, got resp=%+v err=%v", resp, err)
+	}
+	if badCalls.Load() != 3 {
+		t.Fatalf("expected 1 initial + 2 regeneration attempts on the failing endpoint, got %d", badCalls.Load())
+	}
+
+	// A genuine malformed client request (400 without tool_use_failed) must still fail fast.
+	var plainCalls atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		plainCalls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"invalid model"}}`))
+	}))
+	defer plain.Close()
+	c2 := llm.NewHTTPClient(config.LLMConfig{Endpoints: []config.LLMEndpointConfig{
+		{Name: "plain", Protocol: "openai", BaseURL: plain.URL, Model: "m1"},
+		{Name: "good", Protocol: "openai", BaseURL: good.URL, Model: "m2"},
+	}}, nil)
+	if _, err := c2.Chat(context.Background(), llm.ChatRequest{Messages: []llm.Message{{Role: llm.RoleUser, Content: "hi"}}}); err == nil {
+		t.Fatal("expected plain 400 to fail without failover")
+	}
+	if plainCalls.Load() != 1 {
+		t.Fatalf("expected plain 400 to be attempted once, got %d", plainCalls.Load())
+	}
+}
