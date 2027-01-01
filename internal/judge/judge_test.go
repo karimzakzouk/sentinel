@@ -26,6 +26,10 @@ func setupBuggyGoRepo(t *testing.T) string {
 	write("go.mod", "module example.com/coupon\n\ngo 1.24\n")
 	write("coupon.go", "package coupon\n\nfunc Apply(code *string) int {\n\treturn len(*code)\n}\n")
 	write("coupon_test.go", "package coupon\n\nimport \"testing\"\n\nfunc TestApplyValid(t *testing.T) {\n\ts := \"SAVE10\"\n\tif Apply(&s) != 6 {\n\t\tt.Fatalf(\"want 6\")\n\t}\n}\n")
+	if err := os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(".github", "workflows", "ci.yml"), "name: CI\njobs:\n  test:\n    steps:\n      - run: go test -v ./...\n")
 
 	run := func(args ...string) {
 		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)

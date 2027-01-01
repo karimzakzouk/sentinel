@@ -5,7 +5,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/karimzakzouk/sentinel/plugins/toolchains"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -24,8 +23,7 @@ type Config struct {
 	FixPipeline    FixPipelineConfig   `yaml:"fix_pipeline,omitempty" json:"fix_pipeline,omitempty"`
 	MCPServers     []MCPServerConfig   `yaml:"mcp_servers,omitempty" json:"mcp_servers,omitempty"`
 	AdapterDirs    []string                         `yaml:"adapter_dirs,omitempty" json:"adapter_dirs,omitempty"`
-	Toolchains     []toolchains.ToolchainDefinition `yaml:"toolchains,omitempty" json:"toolchains,omitempty"`
-	ToolchainDirs  []string                         `yaml:"toolchain_dirs,omitempty" json:"toolchain_dirs,omitempty"`
+	PinnedRecipes  map[string]PinnedRecipeConfig `yaml:"pinned_recipes,omitempty" json:"pinned_recipes,omitempty"`
 	ServiceRepoMap map[string]RepoRef  `yaml:"service_repo_map,omitempty" json:"service_repo_map,omitempty"`
 	Probes         []ProbeTargetConfig `yaml:"probes,omitempty" json:"probes,omitempty"`
 }
@@ -226,6 +224,16 @@ type ProbeTargetConfig struct {
 	Interval       time.Duration `yaml:"interval,omitempty" json:"interval,omitempty"`
 	ErrorThreshold float64       `yaml:"error_threshold,omitempty" json:"error_threshold,omitempty"`
 	WindowSize     int           `yaml:"window_size,omitempty" json:"window_size,omitempty"`
+}
+
+type PinnedRecipeConfig struct {
+	SetupCommands [][]string        `yaml:"setup_commands,omitempty" json:"setup_commands,omitempty"`
+	TestCommand   []string          `yaml:"test_command" json:"test_command"`
+	ListCommand   []string          `yaml:"list_command,omitempty" json:"list_command,omitempty"`
+	SandboxImage  string            `yaml:"sandbox_image,omitempty" json:"sandbox_image,omitempty"`
+	Env           map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
+	TestFileGlobs []string          `yaml:"test_file_globs,omitempty" json:"test_file_globs,omitempty"`
+	SkipPatterns  []string          `yaml:"skip_patterns,omitempty" json:"skip_patterns,omitempty"`
 }
 
 type RepoRef struct {

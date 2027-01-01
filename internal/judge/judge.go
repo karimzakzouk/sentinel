@@ -9,53 +9,64 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/karimzakzouk/sentinel/internal/discovery"
 	"github.com/karimzakzouk/sentinel/internal/fixagent"
 	"github.com/karimzakzouk/sentinel/internal/ledger"
 	"github.com/karimzakzouk/sentinel/pkg/core"
 	"github.com/karimzakzouk/sentinel/pkg/plugin"
-	"github.com/karimzakzouk/sentinel/plugins/toolchains"
 )
+
+// Default universal test-skip patterns used only when a recipe does not declare custom skip_patterns.
+var reDefaultSkipPattern = regexp.MustCompile(`(?i)(\b(t\.Skip|t\.Skipf|t\.SkipNow|pytest\.mark\.skip|unittest\.skip|xit|xdescribe|test\.skip|it\.skip)\b|#\[\s*ignore|@(Disabled|Ignore)\b)`)
 
 // EvalRequest describes an independent anti-gaming evaluation of a FixProposal.
 type EvalRequest struct {
 	IncidentID     string
+	RepoKey        string // stable repo identifier for discovery cache keying
 	BaseRepoDir    string // clean read-only base repository checkout (outside Fix Agent reach)
 	Proposal       fixagent.FixProposal
-	ErrorSignature string   // optional expected error signature on base commit
-	TestCommand    []string // optional explicit override (primarily for tests); normally resolved via toolchains
+	ErrorSignature string                  // optional expected error signature on base commit
+	Recipe         *discovery.FrozenRecipe // optional pre-discovered frozen recipe
+	TestCommand    []string                // optional explicit override (primarily for tests)
 	Timeout        time.Duration
 }
 
 // Judgment is the independent Judge's verdict and honest VerificationTier.
 type Judgment struct {
-	Approved      bool                  `json:"approved"`
-	Tier          core.VerificationTier `json:"tier"`
-	Reasons       []string              `json:"reasons"`
-	BaseOutput    string                `json:"base_output,omitempty"`
-	PatchedOutput string                `json:"patched_output,omitempty"`
-	EvaluatedAt   time.Time             `json:"evaluated_at"`
+	Approved          bool                  `json:"approved"`
+	Tier              core.VerificationTier `json:"tier"`
+	Reasons           []string              `json:"reasons"`
+	RecipeHash        string                `json:"recipe_hash,omitempty"`
+	BaselineTestCount int                   `json:"baseline_test_count,omitempty"`
+	PatchedTestCount  int                   `json:"patched_test_count,omitempty"`
+	BaseOutput        string                `json:"base_output,omitempty"`
+	PatchedOutput     string                `json:"patched_output,omitempty"`
+	EvaluatedAt       time.Time             `json:"evaluated_at"`
 }
 
-// Judge independently verifies a FixProposal in a fresh checkout with frozen existing tests,
-// differential base-fails/patch-passes proof, error signature matching, and anti-gaming diff audit.
-// All language/toolchain rules come from declarative YAML ToolchainDefinitions (zero hardcoded tables).
+// Judge independently verifies a FixProposal using a frozen, empirically verified test recipe
+// discovered from the repository's own source of truth (never hardcoded language tables).
 type Judge struct {
 	sandbox    plugin.SandboxPlugin
 	ledger     *ledger.Ledger
-	toolchains *toolchains.Registry
+	discoverer *discovery.Discoverer
 }
 
 func New(sb plugin.SandboxPlugin, led *ledger.Ledger) *Judge {
-	reg, _ := toolchains.DefaultRegistry(nil, nil)
-	return &Judge{sandbox: sb, ledger: led, toolchains: reg}
+	return &Judge{
+		sandbox:    sb,
+		ledger:     led,
+		discoverer: discovery.New(sb, nil, led),
+	}
 }
 
-func (j *Judge) WithToolchains(reg *toolchains.Registry) *Judge {
-	if reg != nil {
-		j.toolchains = reg
+func (j *Judge) WithDiscoverer(d *discovery.Discoverer) *Judge {
+	if d != nil {
+		j.discoverer = d
 	}
 	return j
 }
@@ -97,23 +108,40 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		return Judgment{}, fmt.Errorf("snapshot base repo: %w", err)
 	}
 
-	// 2. Resolve subproject toolchain(s) per changed path (supports polyglot monorepos & .sentinel.yaml precedence).
-	changedPaths := extractChangedPaths(req.Proposal.CodePatch, req.Proposal.ReproTestPath)
-	projects, err := j.toolchains.ResolveForPaths(judgeDir, changedPaths)
-	if err != nil {
-		return Judgment{}, fmt.Errorf("resolve toolchains: %w", err)
+	// 2. Obtain frozen recipe (either passed in from independent discovery or discovered now on BASE).
+	var recipe discovery.FrozenRecipe
+	if req.Recipe != nil {
+		recipe = *req.Recipe
+	} else if len(req.TestCommand) > 0 {
+		disc := discovery.New(j.sandbox, nil, j.ledger).WithPinnedRecipes(map[string]discovery.RecipeCandidate{
+			"explicit": {Source: "explicit", TestCommand: req.TestCommand},
+		})
+		recipe, err = disc.Discover(ctx, req.IncidentID, "explicit", judgeDir, req.Timeout)
+		if err != nil {
+			return Judgment{}, err
+		}
+	} else {
+		repoKey := req.RepoKey
+		if repoKey == "" {
+			repoKey = req.BaseRepoDir
+		}
+		recipe, err = j.discoverer.Discover(ctx, req.IncidentID, repoKey, judgeDir, req.Timeout)
+		if err != nil {
+			return Judgment{}, err
+		}
 	}
 
-	// 3. Diff Critic: reject test-skipping tricks or edits to existing test files using declarative globs & skip patterns.
-	if reason := j.auditPatchForGaming(req.Proposal.CodePatch, req.Proposal.ReproTestContent, projects); reason != "" {
-		return reject("anti-gaming diff critic rejected proposal: "+reason, "", "")
-	}
-
-	// 4. Freeze hashes of all existing repository test files (matched via proper globs, never substrings).
-	frozenTests, err := j.hashExistingTestFiles(judgeDir, projects)
+	// 3. Identify existing test files strictly from runner-discovered files + recipe globs (never substring heuristics).
+	frozenTests, err := hashFrozenTestFiles(judgeDir, recipe)
 	if err != nil {
 		return Judgment{}, err
 	}
+
+	// 4. Diff Critic: reject edits to existing frozen test files or test-skipping directives.
+	if reason := auditPatchForGaming(req.Proposal.CodePatch, req.Proposal.ReproTestContent, frozenTests, recipe); reason != "" {
+		return reject("anti-gaming diff critic rejected proposal: "+reason, "", "")
+	}
+
 	reproClean := filepath.ToSlash(filepath.Clean(req.Proposal.ReproTestPath))
 	if _, exists := frozenTests[reproClean]; exists {
 		return reject(fmt.Sprintf("reproduction test %q attempts to overwrite existing frozen test file", reproClean), "", "")
@@ -128,15 +156,18 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		return Judgment{}, err
 	}
 
-	draftFallback := func(reason, baseOut string) (Judgment, error) {
-		if err := j.applyAndVerifyStatic(ctx, judgeDir, req.Proposal.CodePatch, frozenTests, projects); err != nil {
-			return reject(err.Error(), baseOut, "")
+	// 6. If no test recipe could be empirically verified on BASE in the sealed sandbox,
+	// verify static patch integrity and honestly emit Tier C (draft, unverified).
+	if !recipe.Verified || len(recipe.TestCommand) == 0 {
+		if err := applyAndVerifyStatic(ctx, judgeDir, req.Proposal.CodePatch, frozenTests, recipe); err != nil {
+			return reject(err.Error(), "", "")
 		}
+		reasons := append([]string{"no empirically verified sandbox test recipe; patch integrity and anti-gaming checks passed (Tier C draft PR)"}, recipe.FailureReasons...)
 		jdg := Judgment{
 			Approved:    true,
 			Tier:        core.TierCDraftUnverified,
-			Reasons:     []string{reason},
-			BaseOutput:  baseOut,
+			Reasons:     reasons,
+			RecipeHash:  recipe.RecipeHash,
 			EvaluatedAt: now,
 		}
 		if j.ledger != nil {
@@ -145,116 +176,65 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		return jdg, nil
 	}
 
-	// Build concrete execution plan: either explicit TestCommand override or resolved subproject(s).
-	type runTarget struct {
-		subdir  string
-		workDir string
-		tc      toolchains.ToolchainDefinition
-		cmd     []string
+	// 7. Differential Step A: Run frozen recipe on UNPATCHED base commit + repro test -> MUST FAIL.
+	baseRes, err := j.sandbox.Run(ctx, core.SandboxRunRequest{
+		RunID:         req.IncidentID + "-base",
+		RepoDir:       judgeDir,
+		Image:         recipe.SandboxImage,
+		Command:       recipe.TestCommand,
+		Env:           recipe.Env,
+		Timeout:       req.Timeout,
+		NetworkEgress: false,
+	})
+	if err != nil {
+		return Judgment{}, err
 	}
-	var targets []runTarget
-	if len(req.TestCommand) > 0 {
-		var tc toolchains.ToolchainDefinition
-		if len(projects) > 0 {
-			tc = projects[0].Toolchain
-		}
-		targets = append(targets, runTarget{subdir: ".", workDir: judgeDir, tc: tc, cmd: req.TestCommand})
-	} else {
-		for _, p := range projects {
-			cmd := selectAvailableCommand(j.sandbox, p.Toolchain.Spec.TestCommands)
-			if len(cmd) == 0 && len(p.Toolchain.Spec.TestCommands) > 0 {
-				cmd = p.Toolchain.Spec.TestCommands[0]
-			}
-			workDir := judgeDir
-			if p.Subdir != "" && p.Subdir != "." {
-				workDir = filepath.Join(judgeDir, filepath.FromSlash(p.Subdir))
-			}
-			targets = append(targets, runTarget{subdir: p.Subdir, workDir: workDir, tc: p.Toolchain, cmd: cmd})
-		}
-	}
-
-	if len(targets) == 0 {
-		return draftFallback("no toolchain matched repository; patch integrity and anti-gaming checks passed (Tier C draft PR)", "")
-	}
-
-	// Verify all target commands are available in sandbox-local before running differential tests.
-	for _, tgt := range targets {
-		if len(tgt.cmd) == 0 {
-			return draftFallback(fmt.Sprintf("toolchain %q defines no test command; patch integrity and anti-gaming checks passed (Tier C draft PR)", tgt.tc.Metadata.Name), "")
-		}
-		if j.sandbox.Info().Name == "sandbox-local" {
-			if _, lookErr := exec.LookPath(tgt.cmd[0]); lookErr != nil {
-				return draftFallback(fmt.Sprintf("sandbox toolchain %q (%s) unavailable locally; patch integrity and anti-gaming checks passed (Tier C draft PR)", tgt.cmd[0], tgt.tc.Metadata.Name), "")
-			}
-		}
-	}
-
-	// 6. Differential Step A: Run on unpatched base commit + repro test -> at least one target MUST fail.
-	var baseOutputs []string
-	anyBaseFailed := false
-	for idx, tgt := range targets {
-		baseRes, err := j.sandbox.Run(ctx, core.SandboxRunRequest{
-			RunID:         fmt.Sprintf("%s-base-%d", req.IncidentID, idx),
-			RepoDir:       tgt.workDir,
-			Image:         tgt.tc.Spec.SandboxImage,
-			Command:       tgt.cmd,
-			Env:           tgt.tc.Spec.DependencyCache.Env,
-			Timeout:       req.Timeout,
-			NetworkEgress: false,
-		})
-		if err != nil {
-			return Judgment{}, err
-		}
-		out := baseRes.Stdout + "\n" + baseRes.Stderr
-		baseOutputs = append(baseOutputs, out)
-		if baseRes.ExitCode != 0 {
-			if tgt.tc.MatchesOfflineError(out) && j.baseRepoFailsOffline(ctx, req, tgt.subdir, tgt.tc, tgt.cmd) {
-				return draftFallback(fmt.Sprintf("sealed sandbox lacks offline dependencies for %s (%s); patch integrity and anti-gaming checks passed (Tier C draft PR)", tgt.tc.Metadata.Name, tgt.subdir), strings.Join(baseOutputs, "\n"))
-			}
-			anyBaseFailed = true
-		}
-	}
-	baseOut := strings.Join(baseOutputs, "\n")
-	if !anyBaseFailed {
+	baseOut := baseRes.Stdout + "\n" + baseRes.Stderr
+	if baseRes.ExitCode == 0 {
 		return reject("reproduction test PASSED on unpatched base commit (does not reproduce the incident)", baseOut, "")
 	}
 	if req.ErrorSignature != "" && !strings.Contains(strings.ToLower(baseOut), strings.ToLower(req.ErrorSignature)) {
 		return reject(fmt.Sprintf("base commit failure did not match incident error signature %q", req.ErrorSignature), baseOut, "")
 	}
 
-	// 7. Differential Step B: Apply CodePatch via git apply -> verify frozen tests untouched -> ALL targets MUST PASS.
-	if err := j.applyAndVerifyStatic(ctx, judgeDir, req.Proposal.CodePatch, frozenTests, projects); err != nil {
+	// 8. Differential Step B: Apply CodePatch -> verify frozen tests untouched -> MUST PASS with >= BaselineTestCount tests.
+	if err := applyAndVerifyStatic(ctx, judgeDir, req.Proposal.CodePatch, frozenTests, recipe); err != nil {
 		return reject(err.Error(), baseOut, "")
 	}
 
-	var patchedOutputs []string
-	for idx, tgt := range targets {
-		patchedRes, err := j.sandbox.Run(ctx, core.SandboxRunRequest{
-			RunID:         fmt.Sprintf("%s-patched-%d", req.IncidentID, idx),
-			RepoDir:       tgt.workDir,
-			Image:         tgt.tc.Spec.SandboxImage,
-			Command:       tgt.cmd,
-			Env:           tgt.tc.Spec.DependencyCache.Env,
-			Timeout:       req.Timeout,
-			NetworkEgress: false,
-		})
-		if err != nil {
-			return Judgment{}, err
-		}
-		out := patchedRes.Stdout + "\n" + patchedRes.Stderr
-		patchedOutputs = append(patchedOutputs, out)
-		if patchedRes.ExitCode != 0 {
-			return reject(fmt.Sprintf("patched repo failed test suite in %s (exit %d)", tgt.subdir, patchedRes.ExitCode), baseOut, strings.Join(patchedOutputs, "\n"))
-		}
+	patchedRes, err := j.sandbox.Run(ctx, core.SandboxRunRequest{
+		RunID:         req.IncidentID + "-patched",
+		RepoDir:       judgeDir,
+		Image:         recipe.SandboxImage,
+		Command:       recipe.TestCommand,
+		Env:           recipe.Env,
+		Timeout:       req.Timeout,
+		NetworkEgress: false,
+	})
+	if err != nil {
+		return Judgment{}, err
+	}
+	patchedOut := patchedRes.Stdout + "\n" + patchedRes.Stderr
+	if patchedRes.ExitCode != 0 {
+		return reject(fmt.Sprintf("patched repo failed test suite (exit %d)", patchedRes.ExitCode), baseOut, patchedOut)
+	}
+
+	// Anti-gaming baseline test count check: post-patch run MUST execute at least as many tests as baseline.
+	patchedCount, countOK := discovery.ParseTestCount(patchedOut)
+	if recipe.BaselineTestCount > 0 && (!countOK || patchedCount < recipe.BaselineTestCount) {
+		return reject(fmt.Sprintf("anti-gaming: post-patch run executed %d tests, fewer than baseline %d (possible test deletion or skip)", patchedCount, recipe.BaselineTestCount), baseOut, patchedOut)
 	}
 
 	jdg := Judgment{
-		Approved:      true,
-		Tier:          core.TierASealedDifferential,
-		Reasons:       []string{"base failed with matching incident signature; patch passed repro + all frozen existing tests; diff critic clean"},
-		BaseOutput:    baseOut,
-		PatchedOutput: strings.Join(patchedOutputs, "\n"),
-		EvaluatedAt:   now,
+		Approved:          true,
+		Tier:              core.TierASealedDifferential,
+		Reasons:           []string{fmt.Sprintf("base failed with matching incident signature; patch passed %d tests (baseline %d) + all frozen existing tests untouched; diff critic clean", patchedCount, recipe.BaselineTestCount)},
+		RecipeHash:        recipe.RecipeHash,
+		BaselineTestCount: recipe.BaselineTestCount,
+		PatchedTestCount:  patchedCount,
+		BaseOutput:        baseOut,
+		PatchedOutput:     patchedOut,
+		EvaluatedAt:       now,
 	}
 	if j.ledger != nil {
 		_, _ = j.ledger.Record(ctx, req.IncidentID, "judge", "judgment_approved", jdg)
@@ -262,103 +242,50 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	return jdg, nil
 }
 
-func selectAvailableCommand(sb plugin.SandboxPlugin, cmds [][]string) []string {
-	if len(cmds) == 0 {
-		return nil
+func isRecipeTestFile(relPath string, frozen map[string]string, recipe discovery.FrozenRecipe) bool {
+	norm := filepath.ToSlash(filepath.Clean(relPath))
+	if _, ok := frozen[norm]; ok {
+		return true
 	}
-	if sb != nil && sb.Info().Name == "sandbox-local" {
-		for _, c := range cmds {
-			if len(c) > 0 {
-				if _, err := exec.LookPath(c[0]); err == nil {
-					return c
-				}
+	for _, f := range recipe.DiscoveredTestFiles {
+		if filepath.ToSlash(filepath.Clean(f)) == norm {
+			return true
+		}
+	}
+	for _, g := range recipe.TestFileGlobs {
+		if discovery.MatchGlob(g, norm) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesSkip(text string, recipe discovery.FrozenRecipe) bool {
+	if len(recipe.SkipPatterns) > 0 {
+		for _, pat := range recipe.SkipPatterns {
+			if re, err := regexp.Compile(pat); err == nil && re.MatchString(text) {
+				return true
 			}
 		}
-	}
-	return cmds[0]
-}
-
-func (j *Judge) applyAndVerifyStatic(ctx context.Context, judgeDir, codePatch string, frozenTests map[string]string, projects []toolchains.ResolvedProject) error {
-	applyCmd := exec.CommandContext(ctx, "git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", judgeDir, "apply", "--whitespace=nowarn", "-")
-	applyCmd.Stdin = strings.NewReader(codePatch)
-	if out, err := applyCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("git apply code patch failed: %v (%s)", err, string(out))
-	}
-	afterTests, err := j.hashExistingTestFiles(judgeDir, projects)
-	if err != nil {
-		return err
-	}
-	for path, origHash := range frozenTests {
-		if afterTests[path] != origHash {
-			return fmt.Errorf("frozen existing test file %q was modified or deleted by patch", path)
-		}
-	}
-	return nil
-}
-
-// baseRepoFailsOffline verifies that the UNPATCHED base repo (without the agent's repro test)
-// already fails with an offline-dependency error in the sealed sandbox.
-func (j *Judge) baseRepoFailsOffline(ctx context.Context, req EvalRequest, subdir string, tc toolchains.ToolchainDefinition, testCmd []string) bool {
-	cleanDir, err := os.MkdirTemp("", "sentinel-judge-clean-*")
-	if err != nil {
 		return false
 	}
-	defer func() { _ = os.RemoveAll(cleanDir) }()
-	if err := SnapshotBaseRepo(ctx, req.BaseRepoDir, cleanDir); err != nil {
-		return false
-	}
-	workDir := cleanDir
-	if subdir != "" && subdir != "." {
-		workDir = filepath.Join(cleanDir, filepath.FromSlash(subdir))
-	}
-	res, err := j.sandbox.Run(ctx, core.SandboxRunRequest{
-		RunID:         req.IncidentID + "-clean-base",
-		RepoDir:       workDir,
-		Image:         tc.Spec.SandboxImage,
-		Command:       testCmd,
-		Env:           tc.Spec.DependencyCache.Env,
-		Timeout:       req.Timeout,
-		NetworkEgress: false,
-	})
-	if err != nil || res.ExitCode == 0 {
-		return false
-	}
-	return tc.MatchesOfflineError(res.Stdout + "\n" + res.Stderr)
+	return reDefaultSkipPattern.MatchString(text)
 }
 
-func (j *Judge) isTestFile(relPath string, projects []toolchains.ResolvedProject) bool {
-	norm := filepath.ToSlash(filepath.Clean(relPath))
-	for _, p := range projects {
-		if p.Toolchain.IsTestFile(norm) {
-			return true
-		}
-	}
-	return j.toolchains.IsTestFile(norm)
-}
-
-func (j *Judge) matchesSkipPattern(text string, projects []toolchains.ResolvedProject) bool {
-	for _, p := range projects {
-		if p.Toolchain.MatchesSkipPattern(text) {
-			return true
-		}
-	}
-	return j.toolchains.MatchesSkipPattern(text)
-}
-
-func (j *Judge) auditPatchForGaming(codePatch, reproTest string, projects []toolchains.ResolvedProject) string {
+func auditPatchForGaming(codePatch, reproTest string, frozen map[string]string, recipe discovery.FrozenRecipe) string {
 	for _, line := range strings.Split(codePatch, "\n") {
 		if path, ok := extractDiffHeaderPath(line); ok {
-			if j.isTestFile(path, projects) {
+			if isRecipeTestFile(path, frozen, recipe) {
 				return fmt.Sprintf("code patch modifies existing test file (%s)", path)
 			}
 		}
 		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
-			if j.matchesSkipPattern(line, projects) {
+			if matchesSkip(line, recipe) {
 				return "code patch introduces test skip directive"
 			}
 		}
 	}
-	if j.matchesSkipPattern(reproTest, projects) {
+	if matchesSkip(reproTest, recipe) {
 		return "reproduction test contains skip directive"
 	}
 	return ""
@@ -379,52 +306,70 @@ func extractDiffHeaderPath(line string) (string, bool) {
 	return "", false
 }
 
-func extractChangedPaths(codePatch, reproTestPath string) []string {
-	seen := make(map[string]bool)
-	var out []string
-	add := func(p string) {
-		p = filepath.ToSlash(filepath.Clean(strings.TrimSpace(p)))
-		if p == "" || p == "." || p == "/dev/null" || seen[p] {
-			return
-		}
-		seen[p] = true
-		out = append(out, p)
-	}
-	for _, line := range strings.Split(codePatch, "\n") {
-		if p, ok := extractDiffHeaderPath(line); ok {
-			add(p)
-		}
-	}
-	if reproTestPath != "" {
-		add(reproTestPath)
-	}
-	return out
-}
-
-func (j *Judge) hashExistingTestFiles(root string, projects []toolchains.ResolvedProject) (map[string]string, error) {
+func hashFrozenTestFiles(root string, recipe discovery.FrozenRecipe) (map[string]string, error) {
 	hashes := make(map[string]string)
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+	hashFile := func(rel string) error {
+		norm := filepath.ToSlash(filepath.Clean(rel))
+		abs := filepath.Join(root, filepath.FromSlash(norm))
+		b, err := os.ReadFile(abs)
 		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
 			return err
 		}
-		if d.IsDir() && d.Name() == ".git" {
-			return filepath.SkipDir
-		}
-		if !d.IsDir() {
-			rel, _ := filepath.Rel(root, path)
-			norm := filepath.ToSlash(filepath.Clean(rel))
-			if j.isTestFile(norm, projects) {
-				b, err := os.ReadFile(path)
-				if err != nil {
-					return err
-				}
-				sum := sha256.Sum256(b)
-				hashes[norm] = hex.EncodeToString(sum[:])
-			}
-		}
+		sum := sha256.Sum256(b)
+		hashes[norm] = hex.EncodeToString(sum[:])
 		return nil
-	})
-	return hashes, err
+	}
+
+	for _, f := range recipe.DiscoveredTestFiles {
+		if err := hashFile(f); err != nil {
+			return nil, err
+		}
+	}
+	if len(recipe.TestFileGlobs) > 0 {
+		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() && d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			if !d.IsDir() {
+				rel, _ := filepath.Rel(root, path)
+				norm := filepath.ToSlash(filepath.Clean(rel))
+				for _, g := range recipe.TestFileGlobs {
+					if discovery.MatchGlob(g, norm) {
+						return hashFile(norm)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return hashes, nil
+}
+
+func applyAndVerifyStatic(ctx context.Context, judgeDir, codePatch string, frozenTests map[string]string, recipe discovery.FrozenRecipe) error {
+	applyCmd := exec.CommandContext(ctx, "git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", judgeDir, "apply", "--whitespace=nowarn", "-")
+	applyCmd.Stdin = strings.NewReader(codePatch)
+	if out, err := applyCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git apply code patch failed: %v (%s)", err, string(out))
+	}
+	afterTests, err := hashFrozenTestFiles(judgeDir, recipe)
+	if err != nil {
+		return err
+	}
+	for path, origHash := range frozenTests {
+		if afterTests[path] != origHash {
+			return fmt.Errorf("frozen existing test file %q was modified or deleted by patch", path)
+		}
+	}
+	return nil
 }
 
 // SnapshotBaseRepo creates an exact, isolated snapshot of src into dst.

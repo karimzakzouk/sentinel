@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/karimzakzouk/sentinel/internal/graph"
 	"github.com/karimzakzouk/sentinel/internal/investigate"
 	"github.com/karimzakzouk/sentinel/internal/ledger"
+	"github.com/karimzakzouk/sentinel/internal/llm"
 	"github.com/karimzakzouk/sentinel/internal/notify"
 	"github.com/karimzakzouk/sentinel/internal/policy"
 	"github.com/karimzakzouk/sentinel/internal/store"
@@ -254,11 +256,24 @@ func (e *Engine) HandleSignal(ctx context.Context, s core.Signal, logsText strin
 
 	invRes, err := e.investigator.Investigate(ctx, inc.ID, *det, logsText, newPodsOnly)
 	if err != nil {
-		inc.State = core.IncidentEscalated
-		inc.UpdatedAt = time.Now().UTC()
-		_ = e.store.SaveIncident(ctx, inc)
-		e.clearActive(rootID, inc.ID)
-		return &inc, err
+		var exhausted *llm.AllEndpointsExhaustedError
+		if errors.As(err, &exhausted) && e.fixPipeline != nil && e.triggerFixWithoutMitigation {
+			// Quota exhausted during investigation: preserve the incident and hand off to FixPipeline
+			// so durable deferred quota retry schedules cleanly instead of silently dropping it.
+			invRes = core.InvestigationResult{
+				Summary:         det.Summary,
+				RootCauseDefect: det.Summary,
+				Confidence:      0,
+				Evidence:        []string{det.Summary, err.Error()},
+				CompletedAt:     time.Now().UTC(),
+			}
+		} else {
+			inc.State = core.IncidentEscalated
+			inc.UpdatedAt = time.Now().UTC()
+			_ = e.store.SaveIncident(ctx, inc)
+			e.clearActive(rootID, inc.ID)
+			return &inc, err
+		}
 	}
 	inc.Investigation = &invRes
 

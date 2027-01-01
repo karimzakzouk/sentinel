@@ -85,13 +85,9 @@ data:
       driver: {{ ((.Values.sandbox).driver | default "local") | quote }}
       image: {{ ((.Values.sandbox).image | default "") | quote }}
       api_enabled: {{ ((.Values.sandbox).apiEnabled | default false) }}
-    {{- if .Values.toolchains }}
-    toolchains:
-{{ toYaml .Values.toolchains | indent 6 }}
-    {{- end }}
-    {{- if .Values.toolchainDirs }}
-    toolchain_dirs:
-{{ toYaml .Values.toolchainDirs | indent 6 }}
+    {{- if .Values.pinnedRecipes }}
+    pinned_recipes:
+{{ toYaml .Values.pinnedRecipes | indent 6 }}
     {{- end }}
     {{- if .Values.fixPipeline }}
     fix_pipeline:

@@ -127,9 +127,8 @@ sandbox:
   driver: local   # local | k8s
   image: ""       # default image for k8s sandbox pods
   apiEnabled: false
-# Declarative YAML toolchain overrides/extensions (added on top of embedded default bundle).
-toolchains: []
-toolchainDirs: []
+# Optional per-repo pinned test recipes (overrides automatic test discovery when set).
+pinnedRecipes: {}
 
 fixPipeline:
   triggerWithoutMitigation: true

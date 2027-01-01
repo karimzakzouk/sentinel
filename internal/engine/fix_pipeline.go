@@ -289,6 +289,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 
 			jdg, jErr := fp.judge.Evaluate(ctx, judge.EvalRequest{
 				IncidentID:     inc.ID,
+				RepoKey:        src.RepoURL,
 				BaseRepoDir:    baseDir,
 				Proposal:       prop,
 				ErrorSignature: errSig,

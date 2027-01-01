@@ -33,7 +33,7 @@ import (
 	k8splugin "github.com/karimzakzouk/sentinel/plugins/kubernetes"
 	"github.com/karimzakzouk/sentinel/plugins/prober"
 	"github.com/karimzakzouk/sentinel/plugins/sandbox"
-	"github.com/karimzakzouk/sentinel/plugins/toolchains"
+	"github.com/karimzakzouk/sentinel/internal/discovery"
 	"github.com/spf13/cobra"
 	"k8s.io/client-go/dynamic"
 	k8s "k8s.io/client-go/kubernetes"
@@ -224,11 +224,21 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	if llmProv != nil {
 		res := resolver.New(cfg.ServiceRepoMap)
 		fa := fixagent.New(llmProv, led, cfg.LLM.MaxSteps)
-		tcReg, tcErr := toolchains.DefaultRegistry(cfg.Toolchains, cfg.ToolchainDirs)
-		if tcErr != nil {
-			return fmt.Errorf("load toolchains: %w", tcErr)
+		pins := make(map[string]discovery.RecipeCandidate, len(cfg.PinnedRecipes))
+		for k, p := range cfg.PinnedRecipes {
+			pins[k] = discovery.RecipeCandidate{
+				Source:        "cluster_override",
+				SetupCommands: p.SetupCommands,
+				TestCommand:   p.TestCommand,
+				ListCommand:   p.ListCommand,
+				SandboxImage:  p.SandboxImage,
+				Env:           p.Env,
+				TestFileGlobs: p.TestFileGlobs,
+				SkipPatterns:  p.SkipPatterns,
+			}
 		}
-		jdg := judge.New(sbx, led).WithToolchains(tcReg)
+		disc := discovery.New(sbx, llmProv, led).WithPinnedRecipes(pins)
+		jdg := judge.New(sbx, led).WithDiscoverer(disc)
 		var fg forge.Client
 		if cfg.Forge.TokenEnv != "" && os.Getenv(cfg.Forge.TokenEnv) != "" {
 			fg = forge.NewHTTPClient(cfg.Forge)
