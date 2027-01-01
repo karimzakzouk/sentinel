@@ -487,7 +487,7 @@ func extractErrorTypesAndFamilies(text string) ([]string, []string) {
 	}
 
 	low := strings.ToLower(text)
-	if strings.Contains(low, "panicked at") || strings.Contains(low, "panic:") {
+	if strings.Contains(low, "panicked at") || strings.Contains(low, "panic:") || strings.Contains(low, "panic serving") || strings.Contains(low, "panic in ") {
 		addUnique(&types, "panic")
 	}
 	if strings.Contains(low, "timed out") || strings.Contains(low, "timeout") || strings.Contains(low, "deadline exceeded") || strings.Contains(low, "readtimeout") {
