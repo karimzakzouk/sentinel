@@ -1,0 +1,31 @@
+apiVersion: sentinel.io/v1alpha1
+kind: ToolchainDefinition
+metadata:
+  name: node
+spec:
+  priority: 85
+  markers:
+    - package.json
+  test_commands:
+    - ["npm", "test"]
+  test_file_globs:
+    - "**/*.test.ts"
+    - "**/*.test.tsx"
+    - "**/*.test.js"
+    - "**/*.test.jsx"
+    - "**/*.spec.ts"
+    - "**/*.spec.tsx"
+    - "**/*.spec.js"
+    - "**/*.spec.jsx"
+    - "**/__tests__/**"
+  skip_patterns:
+    - '(?i)\b(xit|xdescribe|test\.skip|it\.skip|describe\.skip)\s*\('
+  sandbox_image: "node:22-alpine"
+  dependency_cache:
+    env:
+      NPM_CONFIG_CACHE: "/tmp/npm-cache"
+    offline_error_patterns:
+      - "cannot find module"
+      - "enotfound"
+      - "eai_again"
+      - "network is unreachable"

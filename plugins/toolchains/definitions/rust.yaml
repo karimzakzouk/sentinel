@@ -1,0 +1,24 @@
+apiVersion: sentinel.io/v1alpha1
+kind: ToolchainDefinition
+metadata:
+  name: rust
+spec:
+  priority: 95
+  markers:
+    - Cargo.toml
+  test_commands:
+    - ["cargo", "test"]
+  test_file_globs:
+    - "**/tests/**/*.rs"
+    - "**/*_test.rs"
+  skip_patterns:
+    - '(?i)#\[\s*ignore'
+  sandbox_image: "rust:1.85-alpine"
+  dependency_cache:
+    env:
+      CARGO_HOME: "/tmp/cargo"
+    offline_error_patterns:
+      - "could not resolve host"
+      - "failed to get"
+      - "no such host"
+      - "network is unreachable"

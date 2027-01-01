@@ -29,6 +29,9 @@ detection:
   logScanInterval: ""
   logErrorThreshold: 0
   logExcludeNamespaces: []
+  logErrorPatterns: []
+  crashWaitingReasons: []
+  crashIgnoreExitCodes: []
 
 verification:
   shortHorizon: 10m
@@ -124,7 +127,9 @@ sandbox:
   driver: local   # local | k8s
   image: ""       # default image for k8s sandbox pods
   apiEnabled: false
-  testCommands: {}
+# Declarative YAML toolchain overrides/extensions (added on top of embedded default bundle).
+toolchains: []
+toolchainDirs: []
 
 fixPipeline:
   triggerWithoutMitigation: true

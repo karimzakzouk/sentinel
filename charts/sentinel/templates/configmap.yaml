@@ -29,6 +29,18 @@ data:
       log_exclude_namespaces:
 {{ toYaml .Values.detection.logExcludeNamespaces | indent 8 }}
       {{- end }}
+      {{- if .Values.detection.logErrorPatterns }}
+      log_error_patterns:
+{{ toYaml .Values.detection.logErrorPatterns | indent 8 }}
+      {{- end }}
+      {{- if .Values.detection.crashWaitingReasons }}
+      crash_waiting_reasons:
+{{ toYaml .Values.detection.crashWaitingReasons | indent 8 }}
+      {{- end }}
+      {{- if .Values.detection.crashIgnoreExitCodes }}
+      crash_ignore_exit_codes:
+{{ toYaml .Values.detection.crashIgnoreExitCodes | indent 8 }}
+      {{- end }}
     verification:
       short_horizon: {{ .Values.verification.shortHorizon }}
       long_horizon: {{ .Values.verification.longHorizon }}
@@ -73,10 +85,14 @@ data:
       driver: {{ ((.Values.sandbox).driver | default "local") | quote }}
       image: {{ ((.Values.sandbox).image | default "") | quote }}
       api_enabled: {{ ((.Values.sandbox).apiEnabled | default false) }}
-      {{- if ((.Values.sandbox).testCommands) }}
-      test_commands:
-{{ toYaml .Values.sandbox.testCommands | indent 8 }}
-      {{- end }}
+    {{- if .Values.toolchains }}
+    toolchains:
+{{ toYaml .Values.toolchains | indent 6 }}
+    {{- end }}
+    {{- if .Values.toolchainDirs }}
+    toolchain_dirs:
+{{ toYaml .Values.toolchainDirs | indent 6 }}
+    {{- end }}
     {{- if .Values.fixPipeline }}
     fix_pipeline:
       {{- if hasKey .Values.fixPipeline "triggerWithoutMitigation" }}

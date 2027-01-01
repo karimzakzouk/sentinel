@@ -1,0 +1,27 @@
+apiVersion: sentinel.io/v1alpha1
+kind: ToolchainDefinition
+metadata:
+  name: ruby
+spec:
+  priority: 75
+  markers:
+    - Gemfile
+  test_commands:
+    - ["bundle", "exec", "rspec"]
+    - ["bundle", "exec", "rake", "test"]
+  test_file_globs:
+    - "**/spec/**/*_spec.rb"
+    - "**/*_spec.rb"
+    - "**/test/**/*_test.rb"
+    - "**/*_test.rb"
+  skip_patterns:
+    - '(?i)\b(xit|xdescribe|skip\s*["\x27]|pending\s*["\x27])'
+  sandbox_image: "ruby:3.3-alpine"
+  dependency_cache:
+    env:
+      BUNDLE_PATH: "/tmp/bundle"
+    offline_error_patterns:
+      - "cannot load such file"
+      - "could not find"
+      - "socketerror"
+      - "network is unreachable"

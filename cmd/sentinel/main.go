@@ -33,6 +33,7 @@ import (
 	k8splugin "github.com/karimzakzouk/sentinel/plugins/kubernetes"
 	"github.com/karimzakzouk/sentinel/plugins/prober"
 	"github.com/karimzakzouk/sentinel/plugins/sandbox"
+	"github.com/karimzakzouk/sentinel/plugins/toolchains"
 	"github.com/spf13/cobra"
 	"k8s.io/client-go/dynamic"
 	k8s "k8s.io/client-go/kubernetes"
@@ -223,7 +224,11 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	if llmProv != nil {
 		res := resolver.New(cfg.ServiceRepoMap)
 		fa := fixagent.New(llmProv, led, cfg.LLM.MaxSteps)
-		jdg := judge.New(sbx, led)
+		tcReg, tcErr := toolchains.DefaultRegistry(cfg.Toolchains, cfg.ToolchainDirs)
+		if tcErr != nil {
+			return fmt.Errorf("load toolchains: %w", tcErr)
+		}
+		jdg := judge.New(sbx, led).WithToolchains(tcReg)
 		var fg forge.Client
 		if cfg.Forge.TokenEnv != "" && os.Getenv(cfg.Forge.TokenEnv) != "" {
 			fg = forge.NewHTTPClient(cfg.Forge)
@@ -236,7 +241,6 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 			WithEndpointReporter(llmHTTP).
 			WithDailyCap(llmDailyCap).
 			WithDeferredRetry(cfg.LLM.DeferredRetry).
-			WithTestCommands(cfg.Sandbox.TestCommands).
 			WithMaxConcurrent(maxConc))
 	}
 
@@ -251,7 +255,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 
 	if restErr == nil {
 		if kc, err := k8s.NewForConfig(restCfg); err == nil {
-			kp := k8splugin.New(kc, namespace)
+			kp := k8splugin.New(kc, namespace).WithDetectionConfig(cfg.Detection)
 			if err := reg.Register(kp); err != nil {
 				return err
 			}

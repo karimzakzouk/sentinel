@@ -5,6 +5,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/karimzakzouk/sentinel/plugins/toolchains"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -22,7 +23,9 @@ type Config struct {
 	Sandbox        SandboxConfig       `yaml:"sandbox" json:"sandbox"`
 	FixPipeline    FixPipelineConfig   `yaml:"fix_pipeline,omitempty" json:"fix_pipeline,omitempty"`
 	MCPServers     []MCPServerConfig   `yaml:"mcp_servers,omitempty" json:"mcp_servers,omitempty"`
-	AdapterDirs    []string            `yaml:"adapter_dirs,omitempty" json:"adapter_dirs,omitempty"`
+	AdapterDirs    []string                         `yaml:"adapter_dirs,omitempty" json:"adapter_dirs,omitempty"`
+	Toolchains     []toolchains.ToolchainDefinition `yaml:"toolchains,omitempty" json:"toolchains,omitempty"`
+	ToolchainDirs  []string                         `yaml:"toolchain_dirs,omitempty" json:"toolchain_dirs,omitempty"`
 	ServiceRepoMap map[string]RepoRef  `yaml:"service_repo_map,omitempty" json:"service_repo_map,omitempty"`
 	Probes         []ProbeTargetConfig `yaml:"probes,omitempty" json:"probes,omitempty"`
 }
@@ -159,6 +162,9 @@ type DetectionConfig struct {
 	LogScanInterval      time.Duration `yaml:"log_scan_interval,omitempty" json:"log_scan_interval,omitempty"`
 	LogErrorThreshold    int           `yaml:"log_error_threshold,omitempty" json:"log_error_threshold,omitempty"`
 	LogExcludeNamespaces []string      `yaml:"log_exclude_namespaces,omitempty" json:"log_exclude_namespaces,omitempty"`
+	LogErrorPatterns     []string      `yaml:"log_error_patterns,omitempty" json:"log_error_patterns,omitempty"`
+	CrashWaitingReasons  []string      `yaml:"crash_waiting_reasons,omitempty" json:"crash_waiting_reasons,omitempty"`
+	CrashIgnoreExitCodes []int         `yaml:"crash_ignore_exit_codes,omitempty" json:"crash_ignore_exit_codes,omitempty"`
 }
 
 type VerificationConfig struct {
@@ -189,8 +195,6 @@ type SandboxConfig struct {
 	// APIEnabled exposes POST /api/v1/sandbox/runs, which executes a command through the
 	// configured sandbox driver. Disabled by default because it runs caller-supplied commands.
 	APIEnabled bool `yaml:"api_enabled,omitempty" json:"api_enabled,omitempty"`
-	// TestCommands maps repository marker filenames (e.g. "go.mod", "pyproject.toml") to test commands.
-	TestCommands map[string][]string `yaml:"test_commands,omitempty" json:"test_commands,omitempty"`
 }
 
 type FixPipelineConfig struct {

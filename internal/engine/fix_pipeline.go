@@ -42,7 +42,6 @@ type FixPipeline struct {
 	maxTries         int
 	ds               *deferredRuntime
 	endpointReporter interface{ LastUsed() (string, string) }
-	testCommands     map[string][]string
 	sem              chan struct{}
 }
 
@@ -83,11 +82,6 @@ func (fp *FixPipeline) WithDailyCap(d *llm.DailyCap) *FixPipeline {
 
 func (fp *FixPipeline) WithEndpointReporter(r interface{ LastUsed() (string, string) }) *FixPipeline {
 	fp.endpointReporter = r
-	return fp
-}
-
-func (fp *FixPipeline) WithTestCommands(cmds map[string][]string) *FixPipeline {
-	fp.testCommands = cmds
 	return fp
 }
 
@@ -298,7 +292,6 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				BaseRepoDir:    baseDir,
 				Proposal:       prop,
 				ErrorSignature: errSig,
-				TestCommand:    judge.ResolveTestCommand(baseDir, fp.testCommands),
 				Timeout:        2 * time.Minute,
 			})
 			if jErr != nil {

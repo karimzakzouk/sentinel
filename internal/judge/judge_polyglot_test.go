@@ -13,24 +13,7 @@ import (
 	"github.com/karimzakzouk/sentinel/plugins/sandbox"
 )
 
-func TestResolveTestCommand(t *testing.T) {
-	dir := t.TempDir()
-	if cmd := ResolveTestCommand(dir, nil); len(cmd) != 0 {
-		t.Fatalf("empty dir should return nil, got %v", cmd)
-	}
-	_ = os.WriteFile(filepath.Join(dir, "Cargo.toml"), []byte("[package]\nname=\"a\"\n"), 0o644)
-	cmd := ResolveTestCommand(dir, nil)
-	if len(cmd) != 2 || cmd[0] != "cargo" {
-		t.Fatalf("expected cargo test, got %v", cmd)
-	}
-	// Config override wins
-	override := ResolveTestCommand(dir, map[string][]string{"Cargo.toml": {"cargo", "nextest", "run"}})
-	if len(override) != 3 || override[1] != "nextest" {
-		t.Fatalf("expected override, got %v", override)
-	}
-}
-
-func TestJudge_TierCFallbackWhenToolchainUnavailable(t *testing.T) {
+func TestJudge_TierCFallbackAndAntiGamingWithYAMLToolchains(t *testing.T) {
 	repo := t.TempDir()
 	run := func(args ...string) {
 		t.Helper()
@@ -41,13 +24,15 @@ func TestJudge_TierCFallbackWhenToolchainUnavailable(t *testing.T) {
 		}
 	}
 	run("init")
-	_ = os.WriteFile(filepath.Join(repo, "app.py"), []byte("def f():\n    return 1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "pyproject.toml"), []byte("[project]\nname=\"svc\"\n"), 0o644)
+	// Intentionally name production file with "test_" substring ("latest_handler.py") to prove glob matching doesn't false-positive.
+	_ = os.WriteFile(filepath.Join(repo, "latest_handler.py"), []byte("def f():\n    return 1\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(repo, "test_existing.py"), []byte("def test_ok():\n    assert True\n"), 0o644)
 	run("add", "-A")
 	run("commit", "-m", "init")
 
 	j := New(sandbox.NewLocal(), nil)
-	patch := "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return 2\n"
+	patch := "diff --git a/latest_handler.py b/latest_handler.py\n--- a/latest_handler.py\n+++ b/latest_handler.py\n@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return 2\n"
 
 	jdg, err := j.Evaluate(context.Background(), EvalRequest{
 		IncidentID:  "inc-tierc",
@@ -68,7 +53,7 @@ func TestJudge_TierCFallbackWhenToolchainUnavailable(t *testing.T) {
 		t.Fatalf("expected Tier C approval, got approved=%v tier=%s reasons=%v", jdg.Approved, jdg.Tier, jdg.Reasons)
 	}
 
-	// Anti-gaming still rejects tampering with existing test files even in Tier C fallback
+	// Anti-gaming rejects tampering with existing test files even in Tier C fallback
 	badPatch := "diff --git a/test_existing.py b/test_existing.py\n--- a/test_existing.py\n+++ b/test_existing.py\n@@ -1,2 +1,2 @@\n def test_ok():\n-    assert True\n+    assert 1 == 1\n"
 	badJdg, err := j.Evaluate(context.Background(), EvalRequest{
 		IncidentID:  "inc-tierc-bad",
@@ -86,6 +71,26 @@ func TestJudge_TierCFallbackWhenToolchainUnavailable(t *testing.T) {
 		t.Fatalf("Evaluate bad error: %v", err)
 	}
 	if badJdg.Approved {
-		t.Fatalf("expected anti-gaming rejection even in Tier C fallback")
+		t.Fatalf("expected anti-gaming rejection for modifying test_existing.py")
+	}
+
+	// Anti-gaming rejects skip directive defined in python.yaml
+	skipJdg, err := j.Evaluate(context.Background(), EvalRequest{
+		IncidentID:  "inc-tierc-skip",
+		BaseRepoDir: repo,
+		Proposal: fixagent.FixProposal{
+			Summary:          "skip repro",
+			CodePatch:        patch,
+			ReproTestPath:    "test_repro_inc.py",
+			ReproTestContent: "@pytest.mark.skip\ndef test_repro():\n    assert True\n",
+		},
+		TestCommand: []string{"nonexistent-toolchain-xyz-12345", "test"},
+		Timeout:     30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Evaluate skip error: %v", err)
+	}
+	if skipJdg.Approved {
+		t.Fatalf("expected anti-gaming rejection for pytest.mark.skip")
 	}
 }

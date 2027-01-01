@@ -1,0 +1,29 @@
+apiVersion: sentinel.io/v1alpha1
+kind: ToolchainDefinition
+metadata:
+  name: java
+spec:
+  priority: 80
+  markers:
+    - pom.xml
+    - build.gradle
+    - build.gradle.kts
+  test_commands:
+    - ["mvn", "-B", "test"]
+    - ["./gradlew", "test"]
+  test_file_globs:
+    - "**/src/test/**/*.java"
+    - "**/*Test.java"
+    - "**/*Tests.java"
+    - "**/*IT.java"
+  skip_patterns:
+    - '(?i)@(Disabled|Ignore)\b'
+  sandbox_image: "maven:3.9-eclipse-temurin-21-alpine"
+  dependency_cache:
+    env:
+      MAVEN_OPTS: "-Dmaven.repo.local=/tmp/m2"
+    offline_error_patterns:
+      - "unknownhostexception"
+      - "could not resolve dependencies"
+      - "non-resolvable parent pom"
+      - "network is unreachable"

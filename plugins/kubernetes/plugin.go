@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/karimzakzouk/sentinel/internal/config"
 	"github.com/karimzakzouk/sentinel/internal/logs"
 	"github.com/karimzakzouk/sentinel/internal/redact"
 	"github.com/karimzakzouk/sentinel/pkg/core"
@@ -46,8 +47,11 @@ type Plugin struct {
 	depSpecHash  map[string]string // ns/name -> pod template env/config/annotations hash
 	depRevs      map[string]string // ns/name -> current deployment revision
 	rsRevs       map[string]string // ns/name -> replicaset revision
-	podRestarts  map[string]int32  // ns/pod/container -> last seen restart count
-	stopCh       chan struct{}
+	podRestarts          map[string]int32  // ns/pod/container -> last seen restart count
+	crashWaitingReasons  map[string]bool   // config-driven waiting reasons (default CrashLoopBackOff/ImagePullBackOff/ErrImagePull)
+	crashIgnoreExitCodes map[int32]bool    // config-driven exit codes to ignore (default [0])
+	logErrorRegexes      []*regexp.Regexp  // config-driven error log patterns
+	stopCh               chan struct{}
 }
 
 func New(client k8s.Interface, namespace string) *Plugin {
@@ -62,8 +66,52 @@ func New(client k8s.Interface, namespace string) *Plugin {
 		depSpecHash:  make(map[string]string),
 		depRevs:      make(map[string]string),
 		rsRevs:       make(map[string]string),
-		podRestarts:  make(map[string]int32),
+		podRestarts: make(map[string]int32),
+		crashWaitingReasons: map[string]bool{
+			"CrashLoopBackOff": true,
+			"ImagePullBackOff": true,
+			"ErrImagePull":     true,
+		},
+		crashIgnoreExitCodes: map[int32]bool{0: true},
+		logErrorRegexes:      []*regexp.Regexp{reLogErrorLine},
 	}
+}
+
+// WithDetectionConfig overrides default crash waiting reasons, ignored exit codes,
+// and log error patterns from config.DetectionConfig (keeping sensible defaults when empty).
+func (p *Plugin) WithDetectionConfig(cfg config.DetectionConfig) *Plugin {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(cfg.CrashWaitingReasons) > 0 {
+		m := make(map[string]bool, len(cfg.CrashWaitingReasons))
+		for _, r := range cfg.CrashWaitingReasons {
+			if s := strings.TrimSpace(r); s != "" {
+				m[s] = true
+			}
+		}
+		if len(m) > 0 {
+			p.crashWaitingReasons = m
+		}
+	}
+	if len(cfg.CrashIgnoreExitCodes) > 0 {
+		m := make(map[int32]bool, len(cfg.CrashIgnoreExitCodes))
+		for _, code := range cfg.CrashIgnoreExitCodes {
+			m[int32(code)] = true
+		}
+		p.crashIgnoreExitCodes = m
+	}
+	if len(cfg.LogErrorPatterns) > 0 {
+		var compiled []*regexp.Regexp
+		for _, pat := range cfg.LogErrorPatterns {
+			if re, err := regexp.Compile(pat); err == nil {
+				compiled = append(compiled, re)
+			}
+		}
+		if len(compiled) > 0 {
+			p.logErrorRegexes = compiled
+		}
+	}
+	return p
 }
 
 func (p *Plugin) Info() plugin.PluginInfo {
@@ -320,7 +368,10 @@ func (p *Plugin) handlePod(ctx context.Context, sink plugin.EventSink, pod *core
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.State.Waiting != nil {
 			reason := cs.State.Waiting.Reason
-			if reason == "CrashLoopBackOff" || reason == "ImagePullBackOff" || reason == "ErrImagePull" {
+			p.mu.Lock()
+			isCrashReason := p.crashWaitingReasons[reason]
+			p.mu.Unlock()
+			if isCrashReason {
 				_ = sink.EmitSignal(ctx, core.Signal{
 					ID:       uuid.NewString(),
 					EntityID: id,
@@ -374,7 +425,10 @@ func (p *Plugin) handlePod(ctx context.Context, sink plugin.EventSink, pod *core
 		if lastTerm == nil {
 			lastTerm = cs.State.Terminated
 		}
-		if cs.RestartCount > prevRestarts && lastTerm != nil && lastTerm.ExitCode != 0 && lastTerm.Reason != "OOMKilled" {
+		p.mu.Lock()
+		ignoredExit := lastTerm != nil && p.crashIgnoreExitCodes[lastTerm.ExitCode]
+		p.mu.Unlock()
+		if cs.RestartCount > prevRestarts && lastTerm != nil && !ignoredExit && lastTerm.Reason != "OOMKilled" {
 			labels := map[string]string{"container": cs.Name, "namespace": pod.Namespace}
 			if p.isPodNewRevision(pod) {
 				labels["new_revision"] = "true"
@@ -1083,7 +1137,7 @@ func (p *Plugin) scanPodLogsOnce(ctx context.Context, sink plugin.EventSink, sin
 			if trimmed == "" {
 				continue
 			}
-			if reLogErrorLine.MatchString(trimmed) {
+			if p.matchesLogError(trimmed) {
 				errCount++
 				if sample == "" {
 					sample = trimmed
@@ -1117,4 +1171,17 @@ func (p *Plugin) scanPodLogsOnce(ctx context.Context, sink plugin.EventSink, sin
 			ObservedAt: now,
 		})
 	}
+}
+
+
+func (p *Plugin) matchesLogError(line string) bool {
+	p.mu.Lock()
+	res := p.logErrorRegexes
+	p.mu.Unlock()
+	for _, re := range res {
+		if re.MatchString(line) {
+			return true
+		}
+	}
+	return false
 }
