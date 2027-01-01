@@ -314,6 +314,9 @@ func (d *Discoverer) Discover(ctx context.Context, incidentID, repoKey, baseRepo
 		if len(cand.TestCommand) == 0 {
 			continue
 		}
+		// Freeze the command in a form whose output reports how many tests ran, so the
+		// baseline count and the judge's anti-gaming check see the same observable output.
+		cand.TestCommand = ObservableTestCommand(cand.TestCommand)
 		verified, count, discoveredFiles, reason := d.verifyCandidate(ctx, fmt.Sprintf("%s-disc-%d", incidentID, idx), baseRepoDir, cand, timeout)
 		if verified {
 			recipe := FrozenRecipe{
@@ -837,7 +840,68 @@ func loadRepoOverride(repoDir string) (RepoOverride, bool) {
 
 // ParseTestCount extracts the number of executed tests from common test-runner outputs.
 // Returns (count, true) when a parseable test execution summary/lines are found, or (0, false) otherwise.
+// ObservableTestCommand returns an equivalent test command whose output reports individual test
+// results. `go test` without -v prints only per-package "ok" lines, so the number of executed tests
+// cannot be observed; adding -json makes it emit one event per test (and works the same on the
+// baseline and patched runs because the rewritten command is what gets frozen in the recipe).
+// Commands that already request verbose or JSON output, and non-`go test` commands, are unchanged.
+func ObservableTestCommand(cmd []string) []string {
+	if len(cmd) < 2 {
+		return cmd
+	}
+	bin := cmd[0]
+	if i := strings.LastIndex(bin, "/"); i >= 0 {
+		bin = bin[i+1:]
+	}
+	if bin != "go" || cmd[1] != "test" {
+		return cmd
+	}
+	for _, a := range cmd[2:] {
+		if a == "--" {
+			break
+		}
+		switch a {
+		case "-json", "--json", "-v", "--v", "-json=true", "--json=true", "-v=true", "--v=true":
+			return cmd
+		}
+	}
+	out := make([]string, 0, len(cmd)+1)
+	out = append(out, cmd[0], cmd[1], "-json")
+	out = append(out, cmd[2:]...)
+	return out
+}
+
+// parseGoTestJSONCount counts tests reported by `go test -json` (top-level and subtests, pass or fail).
+func parseGoTestJSONCount(out string) (int, bool) {
+	count := 0
+	seen := false
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var ev struct {
+			Action string `json:"Action"`
+			Test   string `json:"Test"`
+		}
+		if err := json.Unmarshal([]byte(line), &ev); err != nil || ev.Action == "" {
+			continue
+		}
+		seen = true
+		if ev.Test != "" && (ev.Action == "pass" || ev.Action == "fail") {
+			count++
+		}
+	}
+	if seen && count > 0 {
+		return count, true
+	}
+	return 0, false
+}
+
 func ParseTestCount(out string) (int, bool) {
+	if n, ok := parseGoTestJSONCount(out); ok {
+		return n, true
+	}
 	// 1. Go verbose test lines: "--- PASS: TestFoo" / "--- FAIL: TestBar"
 	goMatches := reGoTestResult.FindAllString(out, -1)
 	if len(goMatches) > 0 {
@@ -1019,7 +1083,6 @@ func matchSegments(pSegs, tSegs []string) bool {
 	}
 	return len(tSegs) == 0
 }
-
 
 func parseGoListTestFiles(repoDir, out string) []string {
 	absRoot, _ := filepath.Abs(repoDir)
