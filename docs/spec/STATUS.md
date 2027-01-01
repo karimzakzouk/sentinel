@@ -94,4 +94,4 @@ Sentinel is built into a container image, `kind load`ed, and installed with a **
 - Helm values: `llm.deferredRetry.maxAge`, `pollInterval`, `retryTimeout`, `fallbackDelay`, and `supersedingChangeKinds`.
 - The live CI test keeps its four-minute wait and fails immediately, reporting the quota state, if the next retry falls after that deadline.
 - A rejected `submit_fix` returns the exact validation error to the model with the corresponding tool call ID. History compaction now preserves the latest rejection verbatim; a regression test covers a missing `repro_test_path` followed by a successful correction.
-- CI: pending.
+- CI #34 ([4c73d83](https://github.com/karimzakzouk/sentinel/actions/runs/53086770797)): unit, Postgres, component, and true black-box jobs passed. The live LLM job failed because all endpoints were on daily quotas; Sentinel recorded a durable wait for the earliest cooldown, and the test stopped after 19 seconds without waiting for the reset.
