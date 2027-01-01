@@ -8,6 +8,9 @@ spec:
   selector:
     app.kubernetes.io/name: sentinel
     app.kubernetes.io/instance: {{ .Release.Name }}
+    # Only the controller pods serve HTTP. Other chart workloads (e.g. the eBPF agent DaemonSet)
+    # share name/instance labels but expose no 'http' port, so select on the component label too.
+    app.kubernetes.io/component: controller
   ports:
     - name: http
       port: {{ .Values.service.port }}

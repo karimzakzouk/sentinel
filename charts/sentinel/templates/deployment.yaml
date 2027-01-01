@@ -21,6 +21,7 @@ spec:
       labels:
         app.kubernetes.io/name: sentinel
         app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: controller
     spec:
       serviceAccountName: {{ .Release.Name }}-sentinel
       securityContext:
