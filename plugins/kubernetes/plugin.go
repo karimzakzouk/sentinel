@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +46,7 @@ type Plugin struct {
 	depSpecHash  map[string]string // ns/name -> pod template env/config/annotations hash
 	depRevs      map[string]string // ns/name -> current deployment revision
 	rsRevs       map[string]string // ns/name -> replicaset revision
+	podRestarts  map[string]int32  // ns/pod/container -> last seen restart count
 	stopCh       chan struct{}
 }
 
@@ -60,6 +62,7 @@ func New(client k8s.Interface, namespace string) *Plugin {
 		depSpecHash:  make(map[string]string),
 		depRevs:      make(map[string]string),
 		rsRevs:       make(map[string]string),
+		podRestarts:  make(map[string]int32),
 	}
 }
 
@@ -354,6 +357,36 @@ func (p *Plugin) handlePod(ctx context.Context, sink plugin.EventSink, pod *core
 				Severity:   core.SeverityCritical,
 				Value:      float64(max(cs.RestartCount, 1)),
 				Message:    fmt.Sprintf("container %s OOMKilled (exit %d)", cs.Name, oomTerm.ExitCode),
+				Labels:     labels,
+				ObservedAt: now,
+			})
+		}
+
+		// Detect non-OOM container crashes / unexpected terminations (segfault, liveness kill, fatal abort).
+		rKey := pod.Namespace + "/" + pod.Name + "/" + cs.Name
+		p.mu.Lock()
+		prevRestarts := p.podRestarts[rKey]
+		if cs.RestartCount > prevRestarts {
+			p.podRestarts[rKey] = cs.RestartCount
+		}
+		p.mu.Unlock()
+		lastTerm := cs.LastTerminationState.Terminated
+		if lastTerm == nil {
+			lastTerm = cs.State.Terminated
+		}
+		if cs.RestartCount > prevRestarts && lastTerm != nil && lastTerm.ExitCode != 0 && lastTerm.Reason != "OOMKilled" {
+			labels := map[string]string{"container": cs.Name, "namespace": pod.Namespace}
+			if p.isPodNewRevision(pod) {
+				labels["new_revision"] = "true"
+			}
+			_ = sink.EmitSignal(ctx, core.Signal{
+				ID:         uuid.NewString(),
+				EntityID:   id,
+				Kind:       core.SignalHardFailure,
+				Name:       "ContainerCrash",
+				Severity:   core.SeverityCritical,
+				Value:      float64(cs.RestartCount),
+				Message:    fmt.Sprintf("container %s terminated (reason=%s exit=%d restarts=%d)", cs.Name, lastTerm.Reason, lastTerm.ExitCode, cs.RestartCount),
 				Labels:     labels,
 				ObservedAt: now,
 			})
@@ -931,13 +964,157 @@ func (p *Plugin) FetchDeploymentLogs(ctx context.Context, entityID core.EntityID
 	var out []string
 	for i := range pods.Items {
 		pod := pods.Items[i]
+		hasRestart := false
+		for _, cs := range pod.Status.ContainerStatuses {
+			if cs.RestartCount > 0 {
+				hasRestart = true
+				break
+			}
+		}
+		if hasRestart {
+			if prevTxt, _, pErr := p.readPodLogsOpts(ctx, ns, pod.Name, "", 80, 0, true); pErr == nil && strings.TrimSpace(prevTxt) != "" {
+				out = append(out, fmt.Sprintf("--- pod/%s (previous) ---\n%s", pod.Name, prevTxt))
+			}
+		}
 		txt, _, lErr := p.ReadPodLogs(ctx, ns, pod.Name, "", 80)
 		if lErr == nil && strings.TrimSpace(txt) != "" {
 			out = append(out, fmt.Sprintf("--- pod/%s ---\n%s", pod.Name, txt))
 		}
-		if len(out) >= 2 {
+		if len(out) >= 3 {
 			break
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+func (p *Plugin) readPodLogsOpts(ctx context.Context, namespace, pod, container string, tailLines, sinceSeconds int64, previous bool) (string, []logs.TemplateResult, error) {
+	opts := &corev1.PodLogOptions{Container: container, Previous: previous}
+	if tailLines > 0 {
+		opts.TailLines = &tailLines
+	}
+	if sinceSeconds > 0 {
+		opts.SinceSeconds = &sinceSeconds
+	}
+	stream, err := p.client.CoreV1().Pods(namespace).GetLogs(pod, opts).Stream(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = stream.Close() }()
+	b, err := io.ReadAll(io.LimitReader(stream, 64*1024))
+	if err != nil {
+		return "", nil, err
+	}
+	clean := redact.Text(string(b))
+	var templates []logs.TemplateResult
+	for _, line := range strings.Split(clean, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		templates = append(templates, p.drain.Add(line))
+	}
+	return clean, templates, nil
+}
+
+var reLogErrorLine = regexp.MustCompile(`(?i)(\b(ERROR|FATAL|CRITICAL|PANIC)\b|Exception:|Traceback \(most recent|Segmentation fault|NoMethodError|NullPointerException|FATAL ERROR|panic:|unhandled rejection|HTTP/1\.[01]" 5\d\d|\bstatus[=:]\s*5\d\d\b)`)
+
+// StartLogScanner periodically scans running pod logs across watched namespaces, mines Drain
+// templates on error lines, and emits SignalLogError signals so Sentinel detects runtime errors
+// even when containers remain Running.
+func (p *Plugin) StartLogScanner(ctx context.Context, sink plugin.EventSink, interval time.Duration, excludeNamespaces []string) {
+	if interval <= 0 {
+		return
+	}
+	excluded := map[string]bool{
+		"kube-system":     true,
+		"kube-public":     true,
+		"kube-node-lease": true,
+		"sentinel":        true,
+		"sentinel-system": true,
+		"argocd":          true,
+		"flux-system":     true,
+		"calico-system":   true,
+		"tigera-operator": true,
+	}
+	for _, ns := range excludeNamespaces {
+		if s := strings.TrimSpace(ns); s != "" {
+			excluded[s] = true
+		}
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		sinceSec := int64(interval.Seconds()) + 5
+		if sinceSec < 10 {
+			sinceSec = 10
+		}
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				p.scanPodLogsOnce(ctx, sink, sinceSec, excluded)
+			}
+		}
+	}()
+}
+
+func (p *Plugin) scanPodLogsOnce(ctx context.Context, sink plugin.EventSink, sinceSec int64, excluded map[string]bool) {
+	pods, err := p.client.CoreV1().Pods(p.namespace).List(ctx, metav1.ListOptions{FieldSelector: "status.phase=Running"})
+	if err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	for i := range pods.Items {
+		pod := pods.Items[i]
+		if excluded[pod.Namespace] {
+			continue
+		}
+		scanCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		txt, _, lErr := p.readPodLogsOpts(scanCtx, pod.Namespace, pod.Name, "", 200, sinceSec, false)
+		cancel()
+		if lErr != nil || strings.TrimSpace(txt) == "" {
+			continue
+		}
+		errCount := 0
+		var sample string
+		var tpl logs.TemplateResult
+		for _, line := range strings.Split(txt, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
+			}
+			if reLogErrorLine.MatchString(trimmed) {
+				errCount++
+				if sample == "" {
+					sample = trimmed
+					if len(sample) > 200 {
+						sample = sample[:200]
+					}
+					tpl = p.drain.Add(trimmed)
+				}
+			}
+		}
+		if errCount == 0 {
+			continue
+		}
+		labels := map[string]string{
+			"namespace":       pod.Namespace,
+			"is_new_template": strconv.FormatBool(tpl.IsNew),
+		}
+		if p.isPodNewRevision(&pod) {
+			labels["new_revision"] = "true"
+		}
+		_ = sink.EmitSignal(ctx, core.Signal{
+			ID:         uuid.NewString(),
+			EntityID:   EntityID(pod.Namespace, "pod", pod.Name),
+			Kind:       core.SignalLogError,
+			Name:       "pod_log_errors",
+			Severity:   core.SeverityWarning,
+			Value:      float64(errCount),
+			Message:    sample,
+			TemplateID: tpl.ID,
+			Labels:     labels,
+			ObservedAt: now,
+		})
+	}
 }

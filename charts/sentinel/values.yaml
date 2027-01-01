@@ -25,6 +25,10 @@ storage:
 detection:
   enabled: true
   rolloutRecency: 30m
+  incidentCooldown: 15s
+  logScanInterval: ""
+  logErrorThreshold: 0
+  logExcludeNamespaces: []
 
 verification:
   shortHorizon: 10m
@@ -120,3 +124,9 @@ sandbox:
   driver: local   # local | k8s
   image: ""       # default image for k8s sandbox pods
   apiEnabled: false
+  testCommands: {}
+
+fixPipeline:
+  triggerWithoutMitigation: true
+  maxConcurrent: 2
+  runTimeout: 10m

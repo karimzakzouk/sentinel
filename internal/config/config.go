@@ -20,6 +20,7 @@ type Config struct {
 	Forge          ForgeConfig         `yaml:"forge" json:"forge"`
 	Notify         NotifyConfig        `yaml:"notify" json:"notify"`
 	Sandbox        SandboxConfig       `yaml:"sandbox" json:"sandbox"`
+	FixPipeline    FixPipelineConfig   `yaml:"fix_pipeline,omitempty" json:"fix_pipeline,omitempty"`
 	MCPServers     []MCPServerConfig   `yaml:"mcp_servers,omitempty" json:"mcp_servers,omitempty"`
 	AdapterDirs    []string            `yaml:"adapter_dirs,omitempty" json:"adapter_dirs,omitempty"`
 	ServiceRepoMap map[string]RepoRef  `yaml:"service_repo_map,omitempty" json:"service_repo_map,omitempty"`
@@ -149,11 +150,15 @@ func containsPath(s, sub string) bool {
 }
 
 type DetectionConfig struct {
-	Enabled         bool          `yaml:"enabled" json:"enabled"`
-	WarmupDuration  time.Duration `yaml:"warmup_duration" json:"warmup_duration"`
-	MinBaselineHits int           `yaml:"min_baseline_hits" json:"min_baseline_hits"`
-	ZScoreThreshold float64       `yaml:"z_score_threshold" json:"z_score_threshold"`
-	RolloutRecency  time.Duration `yaml:"rollout_recency" json:"rollout_recency"`
+	Enabled              bool          `yaml:"enabled" json:"enabled"`
+	WarmupDuration       time.Duration `yaml:"warmup_duration" json:"warmup_duration"`
+	MinBaselineHits      int           `yaml:"min_baseline_hits" json:"min_baseline_hits"`
+	ZScoreThreshold      float64       `yaml:"z_score_threshold" json:"z_score_threshold"`
+	RolloutRecency       time.Duration `yaml:"rollout_recency" json:"rollout_recency"`
+	IncidentCooldown     time.Duration `yaml:"incident_cooldown,omitempty" json:"incident_cooldown,omitempty"`
+	LogScanInterval      time.Duration `yaml:"log_scan_interval,omitempty" json:"log_scan_interval,omitempty"`
+	LogErrorThreshold    int           `yaml:"log_error_threshold,omitempty" json:"log_error_threshold,omitempty"`
+	LogExcludeNamespaces []string      `yaml:"log_exclude_namespaces,omitempty" json:"log_exclude_namespaces,omitempty"`
 }
 
 type VerificationConfig struct {
@@ -184,6 +189,23 @@ type SandboxConfig struct {
 	// APIEnabled exposes POST /api/v1/sandbox/runs, which executes a command through the
 	// configured sandbox driver. Disabled by default because it runs caller-supplied commands.
 	APIEnabled bool `yaml:"api_enabled,omitempty" json:"api_enabled,omitempty"`
+	// TestCommands maps repository marker filenames (e.g. "go.mod", "pyproject.toml") to test commands.
+	TestCommands map[string][]string `yaml:"test_commands,omitempty" json:"test_commands,omitempty"`
+}
+
+type FixPipelineConfig struct {
+	// TriggerWithoutMitigation allows the fix pipeline to open a PR even when no cluster mitigation
+	// ran (e.g. observe mode or latent defects with no previous healthy revision). Defaults to true.
+	TriggerWithoutMitigation *bool         `yaml:"trigger_without_mitigation,omitempty" json:"trigger_without_mitigation,omitempty"`
+	MaxConcurrent            int           `yaml:"max_concurrent,omitempty" json:"max_concurrent,omitempty"`
+	RunTimeout               time.Duration `yaml:"run_timeout,omitempty" json:"run_timeout,omitempty"`
+}
+
+func (c FixPipelineConfig) ShouldTriggerWithoutMitigation() bool {
+	if c.TriggerWithoutMitigation == nil {
+		return true
+	}
+	return *c.TriggerWithoutMitigation
 }
 
 type MCPServerConfig struct {

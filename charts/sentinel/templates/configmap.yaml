@@ -16,6 +16,19 @@ data:
     detection:
       enabled: {{ .Values.detection.enabled }}
       rollout_recency: {{ .Values.detection.rolloutRecency }}
+      {{- if .Values.detection.incidentCooldown }}
+      incident_cooldown: {{ .Values.detection.incidentCooldown | quote }}
+      {{- end }}
+      {{- if .Values.detection.logScanInterval }}
+      log_scan_interval: {{ .Values.detection.logScanInterval | quote }}
+      {{- end }}
+      {{- if .Values.detection.logErrorThreshold }}
+      log_error_threshold: {{ .Values.detection.logErrorThreshold }}
+      {{- end }}
+      {{- if .Values.detection.logExcludeNamespaces }}
+      log_exclude_namespaces:
+{{ toYaml .Values.detection.logExcludeNamespaces | indent 8 }}
+      {{- end }}
     verification:
       short_horizon: {{ .Values.verification.shortHorizon }}
       long_horizon: {{ .Values.verification.longHorizon }}
@@ -60,6 +73,22 @@ data:
       driver: {{ ((.Values.sandbox).driver | default "local") | quote }}
       image: {{ ((.Values.sandbox).image | default "") | quote }}
       api_enabled: {{ ((.Values.sandbox).apiEnabled | default false) }}
+      {{- if ((.Values.sandbox).testCommands) }}
+      test_commands:
+{{ toYaml .Values.sandbox.testCommands | indent 8 }}
+      {{- end }}
+    {{- if .Values.fixPipeline }}
+    fix_pipeline:
+      {{- if hasKey .Values.fixPipeline "triggerWithoutMitigation" }}
+      trigger_without_mitigation: {{ .Values.fixPipeline.triggerWithoutMitigation }}
+      {{- end }}
+      {{- if .Values.fixPipeline.maxConcurrent }}
+      max_concurrent: {{ .Values.fixPipeline.maxConcurrent }}
+      {{- end }}
+      {{- if .Values.fixPipeline.runTimeout }}
+      run_timeout: {{ .Values.fixPipeline.runTimeout | quote }}
+      {{- end }}
+    {{- end }}
     forge:
       provider: {{ .Values.forge.provider }}
       base_url: {{ .Values.forge.baseURL | quote }}

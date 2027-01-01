@@ -42,6 +42,8 @@ type FixPipeline struct {
 	maxTries         int
 	ds               *deferredRuntime
 	endpointReporter interface{ LastUsed() (string, string) }
+	testCommands     map[string][]string
+	sem              chan struct{}
 }
 
 func NewFixPipeline(
@@ -81,6 +83,18 @@ func (fp *FixPipeline) WithDailyCap(d *llm.DailyCap) *FixPipeline {
 
 func (fp *FixPipeline) WithEndpointReporter(r interface{ LastUsed() (string, string) }) *FixPipeline {
 	fp.endpointReporter = r
+	return fp
+}
+
+func (fp *FixPipeline) WithTestCommands(cmds map[string][]string) *FixPipeline {
+	fp.testCommands = cmds
+	return fp
+}
+
+func (fp *FixPipeline) WithMaxConcurrent(n int) *FixPipeline {
+	if n > 0 {
+		fp.sem = make(chan struct{}, n)
+	}
 	return fp
 }
 
@@ -176,6 +190,16 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 		}
 	}
 
+	if fp.sem != nil {
+		select {
+		case fp.sem <- struct{}{}:
+			defer func() { <-fp.sem }()
+		case <-ctx.Done():
+			x.detail = "cancelled while waiting for fix concurrency slot"
+			return
+		}
+	}
+
 	baseDir, err := os.MkdirTemp("", "sentinel-base-*")
 	if err != nil {
 		log.Printf("fix-pipeline[%s]: mkdir base: %v", inc.ID, err)
@@ -183,7 +207,11 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 	}
 	defer func() { _ = os.RemoveAll(baseDir) }()
 
-	if err := gitCloneAndCheckout(ctx, src.RepoURL, src.Commit, baseDir); err != nil {
+	cloneToken := ""
+	if fp.forgeCfg.TokenEnv != "" {
+		cloneToken = os.Getenv(fp.forgeCfg.TokenEnv)
+	}
+	if err := gitCloneAndCheckout(ctx, src.RepoURL, src.Commit, baseDir, cloneToken); err != nil {
 		log.Printf("fix-pipeline[%s]: clone failed: %v", inc.ID, err)
 		x.detail = fmt.Sprintf("clone failed: %v", err)
 		if fp.ledger != nil {
@@ -270,7 +298,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				BaseRepoDir:    baseDir,
 				Proposal:       prop,
 				ErrorSignature: errSig,
-				TestCommand:    []string{"go", "test", "-v", "./..."},
+				TestCommand:    judge.ResolveTestCommand(baseDir, fp.testCommands),
 				Timeout:        2 * time.Minute,
 			})
 			if jErr != nil {
@@ -452,12 +480,19 @@ func parseGitHubOwnerRepo(repoURL string) (string, string, error) {
 	return parts[len(parts)-2], parts[len(parts)-1], nil
 }
 
-func gitCloneAndCheckout(ctx context.Context, repoURL, commit, destDir string) error {
+func gitCloneAndCheckout(ctx context.Context, repoURL, commit, destDir, token string) error {
 	cloneURL := repoURL
-	if (strings.HasPrefix(cloneURL, "https://") || strings.HasPrefix(cloneURL, "http://")) && !strings.HasSuffix(cloneURL, ".git") {
+	isHTTP := strings.HasPrefix(cloneURL, "https://") || strings.HasPrefix(cloneURL, "http://")
+	if isHTTP && !strings.HasSuffix(cloneURL, ".git") {
 		cloneURL += ".git"
 	}
-	cmd := exec.CommandContext(ctx, "git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "clone", cloneURL, destDir)
+	args := []string{"-c", "gc.auto=0", "-c", "maintenance.auto=false"}
+	if token != "" && isHTTP {
+		b64 := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+		args = append(args, "-c", "http.extraHeader=Authorization: Basic "+b64)
+	}
+	args = append(args, "clone", cloneURL, destDir)
+	cmd := exec.CommandContext(ctx, "git", args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git clone: %w (%s)", err, string(out))
 	}

@@ -212,9 +212,14 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	not := notify.FromConfig(cfg.Notify)
 	eng := engine.New(st, led, g, det, inv, act, ver, not).
 		WithVerificationConfig(cfg.Verification).
+		WithTriggerFixWithoutMitigation(cfg.FixPipeline.ShouldTriggerWithoutMitigation()).
+		WithFixTimeout(cfg.FixPipeline.RunTimeout).
 		WithSnapshotCollector(engine.SnapshotCollectorFunc(func(vCtx context.Context, entityID core.EntityID) verify.Snapshot {
 			return prob.CollectSnapshot(vCtx, g, entityID)
 		}))
+	if cfg.Detection.IncidentCooldown > 0 {
+		eng.WithCooldown(cfg.Detection.IncidentCooldown)
+	}
 	if llmProv != nil {
 		res := resolver.New(cfg.ServiceRepoMap)
 		fa := fixagent.New(llmProv, led, cfg.LLM.MaxSteps)
@@ -223,14 +228,25 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 		if cfg.Forge.TokenEnv != "" && os.Getenv(cfg.Forge.TokenEnv) != "" {
 			fg = forge.NewHTTPClient(cfg.Forge)
 		}
-		eng.WithFixPipeline(engine.NewFixPipeline(res, fa, jdg, fg, cfg.Forge, st, led, not, llmBudget).WithEndpointReporter(llmHTTP).WithDailyCap(llmDailyCap).WithDeferredRetry(cfg.LLM.DeferredRetry))
+		maxConc := cfg.FixPipeline.MaxConcurrent
+		if maxConc <= 0 {
+			maxConc = 2
+		}
+		eng.WithFixPipeline(engine.NewFixPipeline(res, fa, jdg, fg, cfg.Forge, st, led, not, llmBudget).
+			WithEndpointReporter(llmHTTP).
+			WithDailyCap(llmDailyCap).
+			WithDeferredRetry(cfg.LLM.DeferredRetry).
+			WithTestCommands(cfg.Sandbox.TestCommands).
+			WithMaxConcurrent(maxConc))
 	}
 
 	g.OnSignal(func(sCtx context.Context, s core.Signal) {
 		newRev := s.Labels["new_revision"] == "true"
-		if _, err := eng.HandleSignal(sCtx, s, "", newRev); err != nil {
-			log.Printf("signal handling error for %s: %v", s.EntityID, err)
-		}
+		go func(sig core.Signal, nr bool) {
+			if _, err := eng.HandleSignal(ctx, sig, "", nr); err != nil {
+				log.Printf("signal handling error for %s: %v", sig.EntityID, err)
+			}
+		}(s, newRev)
 	})
 
 	if restErr == nil {
@@ -245,6 +261,10 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 			eng.WithLogFetcher(engine.LogFetcherFunc(func(lCtx context.Context, entityID core.EntityID) string {
 				return kp.FetchDeploymentLogs(lCtx, entityID)
 			}))
+			if cfg.Detection.LogScanInterval > 0 {
+				kp.StartLogScanner(ctx, g, cfg.Detection.LogScanInterval, cfg.Detection.LogExcludeNamespaces)
+				log.Printf("kubernetes log scanner active (interval=%s, threshold=%d)", cfg.Detection.LogScanInterval, cfg.Detection.LogErrorThreshold)
+			}
 			log.Printf("kubernetes plugin active (namespace=%q)", namespace)
 			if cfg.Policy.WatchCRDs && dynClient != nil {
 				_ = k8splugin.StartPolicyWatcher(ctx, dynClient, namespace, polEng)

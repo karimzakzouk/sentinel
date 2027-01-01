@@ -118,8 +118,35 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 
 	testCmd := req.TestCommand
 	if len(testCmd) == 0 {
-		testCmd = []string{"go", "test", "-v", "./..."}
+		testCmd = ResolveTestCommand(judgeDir, nil)
 	}
+
+	draftFallback := func(reason, baseOut string) (Judgment, error) {
+		if err := applyAndVerifyStatic(ctx, judgeDir, req.Proposal.CodePatch, frozenTests); err != nil {
+			return reject(err.Error(), baseOut, "")
+		}
+		jdg := Judgment{
+			Approved:    true,
+			Tier:        core.TierCDraftUnverified,
+			Reasons:     []string{reason},
+			BaseOutput:  baseOut,
+			EvaluatedAt: now,
+		}
+		if j.ledger != nil {
+			_, _ = j.ledger.Record(ctx, req.IncidentID, "judge", "judgment_approved_tier_c", jdg)
+		}
+		return jdg, nil
+	}
+
+	if len(testCmd) == 0 {
+		return draftFallback("no test runner detected for repository; patch integrity and anti-gaming checks passed (Tier C draft PR)", "")
+	}
+	if j.sandbox.Info().Name == "sandbox-local" {
+		if _, lookErr := exec.LookPath(testCmd[0]); lookErr != nil {
+			return draftFallback(fmt.Sprintf("sandbox toolchain %q unavailable locally; patch integrity and anti-gaming checks passed (Tier C draft PR)", testCmd[0]), "")
+		}
+	}
+
 	baseRes, err := j.sandbox.Run(ctx, core.SandboxRunRequest{
 		RunID:         req.IncidentID + "-base",
 		RepoDir:       judgeDir,
@@ -134,25 +161,16 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	if baseRes.ExitCode == 0 {
 		return reject("reproduction test PASSED on unpatched base commit (does not reproduce the incident)", baseOut, "")
 	}
+	if looksLikeOfflineDependencyError(baseOut) && j.baseRepoFailsOffline(ctx, req, testCmd) {
+		return draftFallback("sealed sandbox lacks offline dependencies to execute repository tests; patch integrity and anti-gaming checks passed (Tier C draft PR)", baseOut)
+	}
 	if req.ErrorSignature != "" && !strings.Contains(strings.ToLower(baseOut), strings.ToLower(req.ErrorSignature)) {
 		return reject(fmt.Sprintf("base commit failure did not match incident error signature %q", req.ErrorSignature), baseOut, "")
 	}
 
 	// 5. Differential Step B: Apply CodePatch via git apply -> verify frozen tests untouched -> MUST PASS.
-	applyCmd := exec.CommandContext(ctx, "git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", judgeDir, "apply", "--whitespace=nowarn", "-")
-	applyCmd.Stdin = strings.NewReader(req.Proposal.CodePatch)
-	if out, err := applyCmd.CombinedOutput(); err != nil {
-		return reject(fmt.Sprintf("git apply code patch failed: %v (%s)", err, string(out)), baseOut, "")
-	}
-
-	afterTests, err := hashExistingTestFiles(judgeDir)
-	if err != nil {
-		return Judgment{}, err
-	}
-	for path, origHash := range frozenTests {
-		if afterTests[path] != origHash {
-			return reject(fmt.Sprintf("frozen existing test file %q was modified or deleted by patch", path), baseOut, "")
-		}
+	if err := applyAndVerifyStatic(ctx, judgeDir, req.Proposal.CodePatch, frozenTests); err != nil {
+		return reject(err.Error(), baseOut, "")
 	}
 
 	patchedRes, err := j.sandbox.Run(ctx, core.SandboxRunRequest{
@@ -204,14 +222,126 @@ func auditPatchForGaming(codePatch, reproTest string) string {
 	return ""
 }
 
+// ResolveTestCommand determines the test command for a repository from optional config overrides
+// and standard language/build-system marker files. Returns nil if no runner is recognized.
+func ResolveTestCommand(repoDir string, overrides map[string][]string) []string {
+	for marker, cmd := range overrides {
+		if len(cmd) == 0 {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(repoDir, marker)); err == nil {
+			out := make([]string, len(cmd))
+			copy(out, cmd)
+			return out
+		}
+	}
+	defaults := []struct {
+		marker string
+		cmd    []string
+	}{
+		{"go.mod", []string{"go", "test", "-v", "./..."}},
+		{"Cargo.toml", []string{"cargo", "test"}},
+		{"package.json", []string{"npm", "test"}},
+		{"pyproject.toml", []string{"pytest", "-v"}},
+		{"pytest.ini", []string{"pytest", "-v"}},
+		{"requirements.txt", []string{"pytest", "-v"}},
+		{"pom.xml", []string{"mvn", "-B", "test"}},
+		{"build.gradle", []string{"./gradlew", "test"}},
+		{"build.gradle.kts", []string{"./gradlew", "test"}},
+		{"Gemfile", []string{"bundle", "exec", "rspec"}},
+		{"CMakeLists.txt", []string{"ctest", "--output-on-failure"}},
+	}
+	for _, d := range defaults {
+		if _, err := os.Stat(filepath.Join(repoDir, d.marker)); err == nil {
+			return d.cmd
+		}
+	}
+	return nil
+}
+
+func applyAndVerifyStatic(ctx context.Context, judgeDir, codePatch string, frozenTests map[string]string) error {
+	applyCmd := exec.CommandContext(ctx, "git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", judgeDir, "apply", "--whitespace=nowarn", "-")
+	applyCmd.Stdin = strings.NewReader(codePatch)
+	if out, err := applyCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git apply code patch failed: %v (%s)", err, string(out))
+	}
+	afterTests, err := hashExistingTestFiles(judgeDir)
+	if err != nil {
+		return err
+	}
+	for path, origHash := range frozenTests {
+		if afterTests[path] != origHash {
+			return fmt.Errorf("frozen existing test file %q was modified or deleted by patch", path)
+		}
+	}
+	return nil
+}
+
+func looksLikeOfflineDependencyError(out string) bool {
+	lower := strings.ToLower(out)
+	for _, pat := range []string{
+		"proxy.golang.org",
+		"no such host",
+		"dial tcp",
+		"could not resolve host",
+		"temporary failure in name resolution",
+		"enotfound",
+		"modulenotfounderror",
+		"cannot find module",
+		"cannot load",
+		"network is unreachable",
+	} {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// baseRepoFailsOffline checks whether the UNPATCHED base repo (without the agent's repro test)
+// already fails due to missing offline dependencies in the sealed sandbox.
+func (j *Judge) baseRepoFailsOffline(ctx context.Context, req EvalRequest, testCmd []string) bool {
+	cleanDir, err := os.MkdirTemp("", "sentinel-judge-clean-*")
+	if err != nil {
+		return false
+	}
+	defer func() { _ = os.RemoveAll(cleanDir) }()
+	if err := SnapshotBaseRepo(ctx, req.BaseRepoDir, cleanDir); err != nil {
+		return false
+	}
+	res, err := j.sandbox.Run(ctx, core.SandboxRunRequest{
+		RunID:         req.IncidentID + "-clean-base",
+		RepoDir:       cleanDir,
+		Command:       testCmd,
+		Timeout:       req.Timeout,
+		NetworkEgress: false,
+	})
+	if err != nil || res.ExitCode == 0 {
+		return false
+	}
+	return looksLikeOfflineDependencyError(res.Stdout + "\n" + res.Stderr)
+}
+
 func isTestFile(path string) bool {
-	lower := strings.ToLower(path)
+	lower := strings.ToLower(filepath.ToSlash(path))
 	return strings.Contains(lower, "_test.go") ||
 		strings.Contains(lower, ".test.ts") ||
 		strings.Contains(lower, ".test.js") ||
 		strings.Contains(lower, ".spec.ts") ||
 		strings.Contains(lower, ".spec.js") ||
-		strings.Contains(lower, "test_") && strings.Contains(lower, ".py")
+		strings.Contains(lower, "__tests__/") ||
+		(strings.Contains(lower, "test_") && strings.Contains(lower, ".py")) ||
+		strings.Contains(lower, "_test.py") ||
+		strings.Contains(lower, "_test.rs") ||
+		(strings.Contains(lower, "/tests/") && strings.HasSuffix(lower, ".rs")) ||
+		strings.HasSuffix(lower, "test.java") ||
+		strings.HasSuffix(lower, "tests.java") ||
+		strings.Contains(lower, "src/test/") ||
+		strings.Contains(lower, "_spec.rb") ||
+		strings.Contains(lower, "_test.rb") ||
+		strings.Contains(lower, "_test.cpp") ||
+		strings.Contains(lower, "_test.cc") ||
+		(strings.Contains(lower, "test_") && (strings.HasSuffix(lower, ".cpp") || strings.HasSuffix(lower, ".cc")))
 }
 
 func hashExistingTestFiles(root string) (map[string]string, error) {

@@ -60,10 +60,12 @@ type Engine struct {
 	verifier     *verify.Verifier
 	notifier     notify.Notifier
 
-	snapshots   SnapshotCollector
-	logFetcher  LogFetcher
-	fixPipeline *FixPipeline
-	verCfg      config.VerificationConfig
+	snapshots                   SnapshotCollector
+	logFetcher                  LogFetcher
+	fixPipeline                 *FixPipeline
+	verCfg                      config.VerificationConfig
+	triggerFixWithoutMitigation bool
+	fixTimeout                  time.Duration
 
 	mu           sync.Mutex
 	activeByRoot map[core.EntityID]string    // root entity -> active incident ID
@@ -100,9 +102,11 @@ func New(st store.Store, led *ledger.Ledger, g *graph.Graph, det *detect.Detecto
 		resolvedAt:   make(map[core.EntityID]time.Time),
 		outcomes:     make(map[string]actor.ExecutionOutcome),
 		requests:     make(map[string]core.ActionRequest),
-		buggyCtx:     make(map[string]buggyContext),
-		cooldown:     15 * time.Second,
-		stopCh:       make(chan struct{}),
+		buggyCtx:                    make(map[string]buggyContext),
+		cooldown:                    15 * time.Second,
+		triggerFixWithoutMitigation: true,
+		fixTimeout:                  10 * time.Minute,
+		stopCh:                      make(chan struct{}),
 	}
 }
 
@@ -149,6 +153,18 @@ func (e *Engine) WithVerificationConfig(cfg config.VerificationConfig) *Engine {
 
 func (e *Engine) WithCooldown(d time.Duration) *Engine {
 	e.cooldown = d
+	return e
+}
+
+func (e *Engine) WithTriggerFixWithoutMitigation(v bool) *Engine {
+	e.triggerFixWithoutMitigation = v
+	return e
+}
+
+func (e *Engine) WithFixTimeout(d time.Duration) *Engine {
+	if d > 0 {
+		e.fixTimeout = d
+	}
 	return e
 }
 
@@ -307,6 +323,16 @@ func (e *Engine) HandleSignal(ctx context.Context, s core.Signal, logsText strin
 		e.startVerificationLoop(ctx, inc.ID, rootID, verifyTarget)
 	} else if inc.State == core.IncidentVerifyingShort {
 		e.clearActive(rootID, inc.ID)
+	} else if e.fixPipeline != nil && e.triggerFixWithoutMitigation && inc.Investigation != nil {
+		e.mu.Lock()
+		e.activeByRoot[rootID] = inc.ID
+		bc := e.buggyCtx[inc.ID]
+		e.mu.Unlock()
+		e.launchFixPipeline(ctx, inc, rootID, bc)
+	} else {
+		e.mu.Lock()
+		e.resolvedAt[rootID] = time.Now().UTC()
+		e.mu.Unlock()
 	}
 	return &inc, nil
 }
@@ -400,25 +426,42 @@ func (e *Engine) finishVerification(parentCtx context.Context, incidentID string
 		Summary:    rep.Reason,
 	})
 
-	if rep.Passed && e.fixPipeline != nil {
+	if e.fixPipeline != nil && (rep.Passed || e.triggerFixWithoutMitigation) {
 		e.mu.Lock()
+		e.activeByRoot[rootID] = inc.ID
 		bc := e.buggyCtx[incidentID]
 		e.mu.Unlock()
-		e.wg.Add(1)
-		go func(incCopy core.Incident, bCtx buggyContext) {
-			defer e.wg.Done()
-			fpCtx, fpCancel := context.WithTimeout(context.WithoutCancel(parentCtx), 5*time.Minute)
-			defer fpCancel()
-			go func() {
-				select {
-				case <-e.stopCh:
-					fpCancel()
-				case <-fpCtx.Done():
-				}
-			}()
-			e.fixPipeline.Run(fpCtx, incCopy, bCtx.entity, bCtx.image, bCtx.logs)
-		}(inc, bc)
+		e.launchFixPipeline(parentCtx, inc, rootID, bc)
 	}
+}
+
+func (e *Engine) launchFixPipeline(parentCtx context.Context, inc core.Incident, rootID core.EntityID, bc buggyContext) {
+	timeout := e.fixTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	e.wg.Add(1)
+	go func(incCopy core.Incident, bCtx buggyContext) {
+		defer e.wg.Done()
+		defer func() {
+			e.mu.Lock()
+			e.resolvedAt[rootID] = time.Now().UTC()
+			if e.activeByRoot[rootID] == incCopy.ID {
+				delete(e.activeByRoot, rootID)
+			}
+			e.mu.Unlock()
+		}()
+		fpCtx, fpCancel := context.WithTimeout(context.WithoutCancel(parentCtx), timeout)
+		defer fpCancel()
+		go func() {
+			select {
+			case <-e.stopCh:
+				fpCancel()
+			case <-fpCtx.Done():
+			}
+		}()
+		e.fixPipeline.Run(fpCtx, incCopy, bCtx.entity, bCtx.image, bCtx.logs)
+	}(inc, bc)
 }
 
 func (e *Engine) clearActive(rootID core.EntityID, incidentID string) {

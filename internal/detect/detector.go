@@ -92,6 +92,18 @@ func (d *Detector) Evaluate(ctx context.Context, s core.Signal) (*Detection, err
 		}, nil
 	}
 
+	// 2b. Sustained error logs exceeding configured threshold (detects latent bugs without requiring a recent rollout).
+	if s.Kind == core.SignalLogError && d.cfg.LogErrorThreshold > 0 && s.Value >= float64(d.cfg.LogErrorThreshold) {
+		return &Detection{
+			EntityID:      s.EntityID,
+			Kind:          "sustained_log_errors",
+			Signal:        s,
+			RecentChanges: recentChanges,
+			Summary:       fmt.Sprintf("sustained error logs on %s (%d errors): %s", s.EntityID, int(s.Value), s.Message),
+			DetectedAt:    now,
+		}, nil
+	}
+
 	// 3. Seasonal Gamma-Poisson baseline (per entity, signal key, hour of day).
 	if d.store == nil {
 		return nil, nil
