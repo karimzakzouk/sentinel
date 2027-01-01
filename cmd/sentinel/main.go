@@ -26,6 +26,7 @@ import (
 	"github.com/karimzakzouk/sentinel/internal/notify"
 	"github.com/karimzakzouk/sentinel/internal/policy"
 	"github.com/karimzakzouk/sentinel/internal/resolver"
+	"github.com/karimzakzouk/sentinel/internal/status"
 	"github.com/karimzakzouk/sentinel/internal/store"
 	"github.com/karimzakzouk/sentinel/internal/verify"
 	"github.com/karimzakzouk/sentinel/pkg/core"
@@ -337,8 +338,9 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	eng.StartDeferredFixes(ctx)
 
 	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           api.New(st, led, g, reg, eng, api.SandboxAPI{Enabled: cfg.Sandbox.APIEnabled, Driver: sbx}),
+		Addr: cfg.ListenAddr,
+		Handler: api.New(st, led, g, reg, eng, api.SandboxAPI{Enabled: cfg.Sandbox.APIEnabled, Driver: sbx}).
+			WithStatusReport(func() any { return status.Build(cfg) }),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
@@ -351,6 +353,9 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	}()
 
 	log.Printf("sentinel %s listening on %s (mode=%s, storage=%s)", version, cfg.ListenAddr, ps.DefaultMode, cfg.Storage.Driver)
+	for _, line := range status.Build(cfg).Lines() {
+		log.Print(line)
+	}
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return err
 	}

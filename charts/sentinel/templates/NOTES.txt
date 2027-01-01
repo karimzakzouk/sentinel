@@ -1,0 +1,18 @@
+Sentinel {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }} (mode: {{ .Values.policy.defaultMode }}).
+
+1. Wait for it to be ready:
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ .Release.Name }}-sentinel
+
+2. Open the dashboard and API:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }}-sentinel 8080:{{ .Values.service.port }}
+  # dashboard:  http://localhost:8080/
+  # incidents:  http://localhost:8080/api/v1/incidents
+  # what is on: http://localhost:8080/api/v1/status
+
+3. Or use the CLI inside the pod:
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ .Release.Name }}-sentinel -- sentinel incidents
+
+4. See which optional features are on or off, and how to enable them:
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ .Release.Name }}-sentinel | grep feature
+
+Sentinel watches every namespace and changes nothing in observe mode.

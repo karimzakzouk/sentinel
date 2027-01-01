@@ -203,10 +203,25 @@ func (e *Engine) HandleSignal(ctx context.Context, s core.Signal, logsText strin
 			_ = e.store.SaveIncident(ctx, existing)
 			return &existing, nil
 		}
-	} else if t, ok := e.resolvedAt[rootID]; ok && e.cooldown > 0 && time.Since(t) < e.cooldown {
-		e.mu.Unlock()
-		return nil, nil
 	} else {
+		e.mu.Unlock()
+		// activeByRoot is in memory only. After a restart, or after an incident was
+		// escalated/left open in observe mode, the same ongoing failure must join the
+		// incident that is still unresolved instead of opening a duplicate.
+		if existing, ok := e.findUnresolvedIncident(ctx, rootID, det.EntityID); ok {
+			existing.Signals = append(existing.Signals, s)
+			existing.UpdatedAt = time.Now().UTC()
+			_ = e.store.SaveIncident(ctx, existing)
+			e.mu.Lock()
+			e.activeByRoot[rootID] = existing.ID
+			e.mu.Unlock()
+			return &existing, nil
+		}
+		e.mu.Lock()
+		if t, ok := e.resolvedAt[rootID]; ok && e.cooldown > 0 && time.Since(t) < e.cooldown {
+			e.mu.Unlock()
+			return nil, nil
+		}
 		e.mu.Unlock()
 	}
 
@@ -477,6 +492,39 @@ func (e *Engine) launchFixPipeline(parentCtx context.Context, inc core.Incident,
 		}()
 		e.fixPipeline.Run(fpCtx, incCopy, bCtx.entity, bCtx.image, bCtx.logs)
 	}(inc, bc)
+}
+
+// findUnresolvedIncident returns the most recently updated unresolved incident for the
+// same workload. The incident's entity is the workload root as the graph knew it when
+// the incident was opened; right after a restart the owner chain may not be rebuilt yet,
+// so the same pod can resolve to a different root (e.g. its ReplicaSet). The incident is
+// therefore also matched when it already holds a signal from the same entity or from an
+// entity under the same root.
+func (e *Engine) findUnresolvedIncident(ctx context.Context, rootID, signalEntity core.EntityID) (core.Incident, bool) {
+	list, err := e.store.ListIncidents(ctx, 500)
+	if err != nil {
+		return core.Incident{}, false
+	}
+	root := func(id core.EntityID) core.EntityID {
+		if e.graph == nil {
+			return id
+		}
+		return e.graph.RootOwner(id)
+	}
+	for _, inc := range list {
+		if inc.State == core.IncidentResolved {
+			continue
+		}
+		if inc.EntityID == rootID || root(inc.EntityID) == rootID {
+			return inc, true
+		}
+		for _, prev := range inc.Signals {
+			if prev.EntityID == signalEntity || root(prev.EntityID) == rootID {
+				return inc, true
+			}
+		}
+	}
+	return core.Incident{}, false
 }
 
 func (e *Engine) clearActive(rootID core.EntityID, incidentID string) {

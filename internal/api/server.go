@@ -50,6 +50,7 @@ type Server struct {
 	mux            *http.ServeMux
 	sandbox        SandboxAPI
 	policySnapshot func() policy.PolicySet
+	statusReport   func() any
 }
 
 // SandboxAPI configures the optional sandbox execution endpoint.
@@ -65,6 +66,7 @@ func New(st store.Store, led *ledger.Ledger, g *graph.Graph, reg *plugin.Registr
 	}
 	s.mux.HandleFunc("GET /", s.handleUI)
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/status", s.handleStatus)
 	s.mux.HandleFunc("GET /api/v1/incidents", s.handleListIncidents)
 	s.mux.HandleFunc("GET /api/v1/incidents/{id}", s.handleGetIncident)
 	s.mux.HandleFunc("POST /api/v1/incidents/{id}/approve", s.handleApproveIncident)
@@ -79,6 +81,20 @@ func New(st store.Store, led *ledger.Ledger, g *graph.Graph, reg *plugin.Registr
 	s.mux.HandleFunc("POST /api/v1/sandbox/runs", s.handleSandboxRun)
 	s.mux.HandleFunc("GET /api/v1/policy/suggestions", s.handlePolicySuggestions)
 	return s
+}
+
+// WithStatusReport attaches the capability report served at GET /api/v1/status.
+func (s *Server) WithStatusReport(fn func() any) *Server {
+	s.statusReport = fn
+	return s
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	if s.statusReport == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "unknown"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.statusReport())
 }
 
 // WithPolicySnapshot attaches a reader for the active PolicySet so suggestions omit already-configured rules.

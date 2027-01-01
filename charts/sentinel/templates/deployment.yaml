@@ -5,6 +5,13 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  {{- if and .Values.storage.pvc.enabled (eq .Values.storage.driver "sqlite") }}
+  # SQLite lives on a ReadWriteOnce volume: a rolling update would start the new pod
+  # before the old one releases the volume (and on single-node local volumes it can
+  # never attach). Recreate stops the old pod first.
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: sentinel
@@ -36,6 +43,11 @@ spec:
               path: /healthz
               port: http
           {{- $secrets := list }}
+          {{- range ((.Values.secrets).envFrom | default list) }}
+            {{- if not (has . $secrets) }}
+              {{- $secrets = append $secrets . }}
+            {{- end }}
+          {{- end }}
           {{- if .Values.llm.apiKeySecretName }}
             {{- $secrets = append $secrets .Values.llm.apiKeySecretName }}
           {{- end }}

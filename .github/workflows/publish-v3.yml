@@ -1,0 +1,168 @@
+# Publish Sentinel v3 for strangers: multi-arch image + OCI Helm chart on GHCR,
+# then prove the documented one-command install works on a fresh cluster using
+# ONLY the published artifacts (no local build, no kind load, no extra values).
+name: Publish v3 artifacts & fresh-install test
+
+on:
+  push:
+    branches: [v3]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-v3
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/karimzakzouk/sentinel
+  CHART_REPO: oci://ghcr.io/karimzakzouk/charts
+  VERSION_TAG: 3.0.0-alpha
+
+jobs:
+  publish:
+    name: Publish image and OCI chart to GHCR
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      image_tag: ${{ steps.tags.outputs.sha_tag }}
+      chart_version: ${{ steps.chart.outputs.chart_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: tags
+        run: echo "sha_tag=sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION_TAG }}
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: azure/setup-helm@v4
+      - name: Package chart pinned to this commit's image
+        id: chart
+        run: |
+          cv="3.0.${GITHUB_RUN_NUMBER}"
+          echo "chart_version=$cv" >> "$GITHUB_OUTPUT"
+          mkdir -p dist
+          helm package charts/sentinel -d dist --version "$cv" --app-version "$VERSION_TAG"
+          tar tzf "dist/sentinel-$cv.tgz" | grep crds/
+      - name: Push chart to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u ${{ github.actor }} --password-stdin
+          cv="${{ steps.chart.outputs.chart_version }}"
+          # pin image tag inside the packaged chart to the immutable commit image
+          mkdir -p dist/unpacked && tar xzf "dist/sentinel-$cv.tgz" -C dist/unpacked
+          sed -i "s/^  tag: .*/  tag: sha-${GITHUB_SHA}/" dist/unpacked/sentinel/values.yaml
+          grep -n '^  tag:' dist/unpacked/sentinel/values.yaml
+          rm "dist/sentinel-$cv.tgz"
+          helm package dist/unpacked/sentinel -d dist --version "$cv" --app-version "$VERSION_TAG"
+          helm push "dist/sentinel-$cv.tgz" "$CHART_REPO"
+
+  fresh-install:
+    name: Fresh install (published artifacts only)
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: sentinel-fresh
+      - uses: azure/setup-helm@v4
+      - name: Check published artifacts are anonymously pullable
+        run: |
+          fail=0
+          for repo in karimzakzouk/sentinel; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "https://ghcr.io/token?scope=repository:${repo}:pull")
+            tok=$(curl -s "https://ghcr.io/token?scope=repository:${repo}:pull" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+            if [ -z "$tok" ]; then
+              echo "::error::ghcr.io/${repo} is not anonymously pullable (token endpoint HTTP $code). Make the package public: github.com/users/karimzakzouk/packages/container/sentinel -> Package settings -> Change visibility -> Public."
+              fail=1
+            else
+              echo "ghcr.io/${repo}: anonymous pull OK"
+            fi
+          done
+          exit $fail
+      - name: Install with the single documented command (no extra flags)
+        run: |
+          # No docker build, no kind load, no --set, no values file.
+          sudo docker exec sentinel-fresh-control-plane crictl images || true
+          date -u +%T.%N | tee /tmp/t_start
+          helm install sentinel oci://ghcr.io/karimzakzouk/charts/sentinel -n sentinel --create-namespace | tee /tmp/helm-out.txt
+          cv="${{ needs.publish.outputs.chart_version }}"
+          helm list -n sentinel
+          got=$(helm list -n sentinel -o json | python3 -c "import sys,json; print(json.load(sys.stdin)[0][\"chart\"])")
+          test "$got" = "sentinel-${cv}" || { echo "installed chart $got is not the one just published (sentinel-${cv})"; exit 1; }
+          if ! kubectl -n sentinel rollout status deploy/sentinel-sentinel --timeout=180s; then
+            kubectl -n sentinel get pods -o wide; kubectl -n sentinel describe pods; exit 1
+          fi
+          date -u +%T.%N | tee /tmp/t_ready
+          img=$(kubectl -n sentinel get deploy sentinel-sentinel -o jsonpath='{.spec.template.containers[0].image}')
+          echo "running image: $img"
+          test "$img" = "ghcr.io/karimzakzouk/sentinel:sha-${GITHUB_SHA}"
+          kubectl get crd sentinelpolicies.sentinel.io integrationadapters.sentinel.io
+          kubectl -n sentinel get pvc
+      - name: CLI/API reachable, discovery, feature report
+        run: |
+          kubectl -n sentinel port-forward svc/sentinel-sentinel 18080:8080 >/tmp/pf.log 2>&1 &
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:18080/healthz && break; sleep 1; done
+          curl -fsS http://127.0.0.1:18080/healthz; echo
+          curl -fsS http://127.0.0.1:18080/api/v1/status | tee /tmp/status.json | python3 -m json.tool
+          python3 - <<'PY'
+          import json
+          s=json.load(open('/tmp/status.json'))
+          assert s['mode']=='observe', s
+          feats={f['name']:f for f in s['features']}
+          assert feats['detection']['enabled'] is True
+          for n in ('llm_investigation_and_fixes','fix_pull_requests'):
+              assert feats[n]['enabled'] is False and feats[n].get('enable'), feats[n]
+          PY
+          kubectl -n sentinel logs deploy/sentinel-sentinel | tee /tmp/sentinel.log
+          grep -q 'feature OFF llm_investigation_and_fixes' /tmp/sentinel.log
+          n=$(curl -fsS http://127.0.0.1:18080/api/v1/entities | python3 -c 'import sys,json; e=json.load(sys.stdin)["entities"]; print(len(e)); import sys as s; s.stderr.write(" ".join(sorted({x["scope"] for x in e}))+"\n")')
+          echo "discovered entities: $n"
+          test "$n" -gt 5
+          curl -fsS http://127.0.0.1:18080/api/v1/entities | python3 -c 'import sys,json; e=json.load(sys.stdin)["entities"]; ids=[x["id"] for x in e]; assert any("deployment/coredns" in i for i in ids), ids'
+          kubectl -n sentinel exec deploy/sentinel-sentinel -- sentinel incidents
+      - name: Inject a crash and measure time to detection
+        run: |
+          kubectl create namespace shop
+          t0=$(date +%s.%N)
+          kubectl -n shop create deployment checkout --image=busybox:1.36 -- sh -c 'echo starting checkout; echo "fatal: cannot connect to payments db" >&2; exit 1'
+          found=""
+          for i in $(seq 1 120); do
+            if curl -fsS http://127.0.0.1:18080/api/v1/incidents | python3 -c 'import sys,json; incs=json.load(sys.stdin)["incidents"]; sys.exit(0 if any(i["entity_id"]=="k8s://shop/deployment/checkout" for i in incs) else 1)'; then
+              found=1; break
+            fi
+            sleep 2
+          done
+          t1=$(date +%s.%N)
+          kubectl -n shop get pods
+          if [ -z "$found" ]; then
+            echo "::error::crash was not detected within 240s"
+            kubectl -n sentinel logs deploy/sentinel-sentinel --tail=200
+            exit 1
+          fi
+          printf 'time from broken app deploy to detection: %.1fs\n' "$(echo "$t1 - $t0" | bc)"
+          curl -fsS http://127.0.0.1:18080/api/v1/incidents | python3 -m json.tool | head -60
+          kubectl -n sentinel exec deploy/sentinel-sentinel -- sentinel incidents
+          sleep 60
+          count=$(curl -fsS http://127.0.0.1:18080/api/v1/incidents | python3 -c 'import sys,json; print(sum(1 for i in json.load(sys.stdin)["incidents"] if i["entity_id"]=="k8s://shop/deployment/checkout"))')
+          echo "incidents for the one crashing deployment after ~2 more minutes: $count"
+          test "$count" -eq 1
+          kubectl -n sentinel logs deploy/sentinel-sentinel | tail -30

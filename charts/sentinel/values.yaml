@@ -1,5 +1,7 @@
 image:
   repository: ghcr.io/karimzakzouk/sentinel
+  # Published by .github/workflows/publish-v3.yml. Moving tag for the v3 pre-release;
+  # the published OCI chart pins this to the exact commit image (sha-<commit>) at publish time.
   tag: 3.0.0-alpha
   pullPolicy: IfNotPresent
 
@@ -167,3 +169,9 @@ fixPipeline:
   triggerWithoutMitigation: true
   maxConcurrent: 2
   runTimeout: 10m
+
+# Optional Kubernetes Secrets whose keys are exposed to Sentinel as environment
+# variables (LLM API keys, git forge token, Slack webhook). Keys are the env var
+# names Sentinel reads, e.g. OPENAI_API_KEY, GROQ_API_KEY, GITHUB_TOKEN.
+secrets:
+  envFrom: []
