@@ -267,7 +267,73 @@ func discoverImplicatedFiles(absWS string, repoFiles []string, frozenTests map[s
 			}
 		}
 	}
+
+	// Fallback for incidents whose signals carry no file:line or stack trace (e.g. eBPF 502s,
+	// bare container crashes, or generic timeout logs): inline up to maxImplicated core
+	// non-test source files matching incident tokens (route/handler/service) or the smallest
+	// source files in the repo so the repro agent starts with real code instead of spending
+	// its entire step budget calling read_file one by one.
+	if len(out) == 0 {
+		for _, f := range selectFallbackSourceFiles(absWS, repoFiles, frozenTests, evidence, maxImplicated) {
+			add(f, 0)
+		}
+	}
 	return out
+}
+
+func selectFallbackSourceFiles(absWS string, repoFiles []string, frozenTests map[string]bool, evidence string, limit int) []string {
+	type cand struct {
+		path  string
+		score int
+		size  int64
+	}
+	evLow := strings.ToLower(evidence)
+	var cands []cand
+	for _, f := range repoFiles {
+		if frozenTests[f] || !isLikelySourceFile(f) {
+			continue
+		}
+		low := strings.ToLower(f)
+		if strings.Contains(low, "test") || strings.Contains(low, "spec") || strings.Contains(low, "mock") {
+			continue
+		}
+		fi, err := os.Stat(filepath.Join(absWS, filepath.FromSlash(f)))
+		if err != nil || fi.IsDir() || fi.Size() == 0 || fi.Size() > 64*1024 {
+			continue
+		}
+		score := 0
+		base := strings.TrimSuffix(filepath.Base(low), filepath.Ext(low))
+		if len(base) >= 3 && strings.Contains(evLow, base) {
+			score += 5
+		}
+		if strings.HasPrefix(low, "src/") || strings.HasPrefix(low, "app/") || strings.HasPrefix(low, "internal/") || strings.HasPrefix(low, "pkg/") {
+			score += 2
+		}
+		if base == "main" || base == "server" || base == "index" {
+			score += 1
+		}
+		cands = append(cands, cand{path: f, score: score, size: fi.Size()})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].score != cands[j].score {
+			return cands[i].score > cands[j].score
+		}
+		return cands[i].size < cands[j].size
+	})
+	var out []string
+	for i := 0; i < len(cands) && i < limit; i++ {
+		out = append(out, cands[i].path)
+	}
+	return out
+}
+
+func isLikelySourceFile(p string) bool {
+	switch strings.ToLower(filepath.Ext(p)) {
+	case ".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".cpp", ".cc", ".cxx", ".c", ".hpp", ".h":
+		return true
+	default:
+		return false
+	}
 }
 
 func selectSampleTestFiles(frozenList []string, implicatedDirs map[string]bool, limit int) []string {

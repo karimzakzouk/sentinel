@@ -1,0 +1,399 @@
+package failureid
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+)
+
+// CorrespondenceResult is the mechanical, evidence-backed verdict on whether a
+// reproduction test's base-commit failure corresponds to the incident.
+type CorrespondenceResult struct {
+	Matched      bool     `json:"matched"`
+	Confidence   string   `json:"confidence"` // "high" | "medium" | "none"
+	MatchedFacts []string `json:"matched_facts,omitempty"`
+	MissingFacts []string `json:"missing_facts,omitempty"`
+	RejectedAs   string   `json:"rejected_as,omitempty"` // "compile_or_setup_error" | "unrelated_failure" | "empty_output"
+	Reason       string   `json:"reason"`
+}
+
+// LLMCorrespondenceProposal is an optional proposal returned when structured
+// extraction is ambiguous; acceptance still requires mechanical evidence checks.
+type LLMCorrespondenceProposal struct {
+	Corresponds  bool   `json:"corresponds"`
+	ReproQuote   string `json:"repro_quote"`
+	IncidentFact string `json:"incident_fact"`
+	Rationale    string `json:"rationale"`
+}
+
+var genericTokens = map[string]bool{
+	"error": true, "errors": true, "failed": true, "failure": true, "exception": true,
+	"test": true, "tests": true, "assert": true, "assertion": true, "line": true,
+	"file": true, "expected": true, "actual": true, "true": true, "false": true,
+	"with": true, "from": true, "that": true, "this": true, "into": true, "for": true,
+	"the": true, "and": true, "not": true, "was": true, "are": true, "has": true,
+}
+
+// Match mechanically compares an incident's FailureIdentity against a repro test's
+// OutputIdentity. A compile/setup failure or an unrelated runtime failure is rejected.
+func Match(incident FailureIdentity, repro OutputIdentity) CorrespondenceResult {
+	if strings.TrimSpace(repro.RawOutput) == "" {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "empty_output",
+			Reason:     "reproduction test produced empty output on base commit",
+		}
+	}
+
+	// Gate 1: Reject compile / syntax / import / setup errors unless the incident itself had that error type.
+	if repro.IsCompileOrSetupError && !incidentAllowsCompileError(incident, repro) {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "compile_or_setup_error",
+			Reason:     fmt.Sprintf("reproduction test failed to compile/load (%s) rather than reproducing the runtime incident", repro.CompileReason),
+		}
+	}
+
+	var matched []string
+	var missing []string
+
+	// Axis 1: Exact ErrorTypes overlap & canonical failure family overlap.
+	exactTypeMatches := overlapLower(incident.ErrorTypes, repro.ErrorTypes, func(t string) bool {
+		low := strings.ToLower(t)
+		return low != "panic" && !strings.HasPrefix(low, "http_")
+	})
+	for _, m := range exactTypeMatches {
+		matched = append(matched, "error_type:"+m)
+	}
+	familyMatches := overlapLower(incident.Families, repro.Families, nil)
+	for _, f := range familyMatches {
+		matched = append(matched, "family:"+f)
+	}
+	bothPanic := containsLower(incident.ErrorTypes, "panic") && containsLower(repro.ErrorTypes, "panic")
+	if bothPanic {
+		matched = append(matched, "error_type:panic")
+	}
+
+	// Axis 2: Project-owned stack frames / file:line overlap.
+	frameMatches := matchProjectFrames(incident.ProjectFrames, repro.ProjectFrames, repro.AllFrames, repro.RawOutput)
+	for _, fm := range frameMatches {
+		matched = append(matched, fm)
+	}
+
+	// Axis 3: Message essence overlap.
+	essenceMatches := matchEssence(incident.MessageEssence, repro.MessageEssence, repro.RawOutput)
+	for _, em := range essenceMatches {
+		matched = append(matched, "essence:"+em)
+	}
+
+	// Axis 4: HTTP golden-signal match (for eBPF/probe incidents without log stack traces).
+	httpMatched := false
+	if incident.HTTPStatus >= 400 && repro.HTTPStatus == incident.HTTPStatus {
+		matched = append(matched, fmt.Sprintf("http_status:%d", incident.HTTPStatus))
+		httpMatched = true
+	}
+	routeMatched := false
+	if incident.HTTPRoute != "" {
+		routePath := incident.HTTPRoute
+		if parts := strings.Fields(routePath); len(parts) == 2 {
+			routePath = parts[1]
+		}
+		if routePath != "" && strings.Contains(repro.RawOutput, routePath) {
+			matched = append(matched, "http_route:"+routePath)
+			routeMatched = true
+		}
+	}
+
+	if len(incident.ErrorTypes) > 0 && len(exactTypeMatches) == 0 && len(familyMatches) == 0 && !bothPanic {
+		missing = append(missing, "error_types:"+strings.Join(incident.ErrorTypes, ","))
+	}
+	if len(incident.ProjectFrames) > 0 && len(frameMatches) == 0 {
+		var fs []string
+		for _, fr := range incident.ProjectFrames {
+			if fr.Line > 0 {
+				fs = append(fs, fmt.Sprintf("%s:%d", fr.File, fr.Line))
+			} else {
+				fs = append(fs, fr.File)
+			}
+		}
+		missing = append(missing, "project_frames:"+strings.Join(fs, ","))
+	}
+	if len(incident.MessageEssence) > 0 && len(essenceMatches) == 0 {
+		missing = append(missing, "essence:"+incident.MessageEssence[0])
+	}
+
+	// Case A: Non-ambiguous incident with structured facts.
+	if !incident.Ambiguous {
+		if len(exactTypeMatches) > 0 {
+			return CorrespondenceResult{
+				Matched:      true,
+				Confidence:   "high",
+				MatchedFacts: matched,
+				Reason:       fmt.Sprintf("repro matched incident error type(s): %s", strings.Join(matched, ", ")),
+			}
+		}
+		if len(familyMatches) > 0 {
+			return CorrespondenceResult{
+				Matched:      true,
+				Confidence:   "high",
+				MatchedFacts: matched,
+				Reason:       fmt.Sprintf("repro matched incident failure family: %s", strings.Join(matched, ", ")),
+			}
+		}
+		if len(frameMatches) > 0 && (bothPanic || len(essenceMatches) > 0) {
+			return CorrespondenceResult{
+				Matched:      true,
+				Confidence:   "high",
+				MatchedFacts: matched,
+				Reason:       fmt.Sprintf("repro matched project frame and failure evidence: %s", strings.Join(matched, ", ")),
+			}
+		}
+		hasUnmatchedTypedException := len(incident.ErrorTypes) > 0 && len(exactTypeMatches) == 0 && !bothPanic && !onlyGenericOrHTTP(incident.ErrorTypes)
+		if len(essenceMatches) > 0 && !hasUnmatchedTypedException {
+			return CorrespondenceResult{
+				Matched:      true,
+				Confidence:   "medium",
+				MatchedFacts: matched,
+				Reason:       fmt.Sprintf("repro matched incident diagnostic essence: %s", strings.Join(matched, ", ")),
+			}
+		}
+		return CorrespondenceResult{
+			Matched:      false,
+			Confidence:   "none",
+			MatchedFacts: matched,
+			MissingFacts: missing,
+			RejectedAs:   "unrelated_failure",
+			Reason:       fmt.Sprintf("repro failure did not match incident facts (missing: %s; repro saw: %s)", strings.Join(missing, "; "), repro.FailureIdentity.Summary()),
+		}
+	}
+
+	// Case B: Ambiguous incident (e.g. eBPF-only HTTP 502 with no pod logs, or bare crash exit code).
+	if len(exactTypeMatches) > 0 || len(familyMatches) > 0 || len(frameMatches) > 0 || len(essenceMatches) > 0 {
+		return CorrespondenceResult{
+			Matched:      true,
+			Confidence:   "medium",
+			MatchedFacts: matched,
+			Reason:       fmt.Sprintf("repro matched available incident facts: %s", strings.Join(matched, ", ")),
+		}
+	}
+	if httpMatched || (routeMatched && hasTestAssertionFailure(repro.RawOutput)) {
+		return CorrespondenceResult{
+			Matched:      true,
+			Confidence:   "medium",
+			MatchedFacts: matched,
+			Reason:       fmt.Sprintf("repro matched HTTP golden-signal incident facts: %s", strings.Join(matched, ", ")),
+		}
+	}
+
+	return CorrespondenceResult{
+		Matched:      false,
+		Confidence:   "none",
+		MatchedFacts: matched,
+		MissingFacts: missing,
+		RejectedAs:   "unrelated_failure",
+		Reason:       fmt.Sprintf("repro failure did not match ambiguous incident facts (incident: %s; repro saw: %s)", incident.Summary(), repro.FailureIdentity.Summary()),
+	}
+}
+
+// VerifyLLMProposal mechanically validates an LLM's proposed correspondence for an
+// ambiguous incident. Acceptance is strictly evidence-backed.
+func VerifyLLMProposal(prop LLMCorrespondenceProposal, incidentEvidence string, repro OutputIdentity) CorrespondenceResult {
+	if !prop.Corresponds {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "unrelated_failure",
+			Reason:     "correspondence check rejected: " + strings.TrimSpace(prop.Rationale),
+		}
+	}
+	if repro.IsCompileOrSetupError {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "compile_or_setup_error",
+			Reason:     "reproduction test failed to compile/load: " + repro.CompileReason,
+		}
+	}
+	rq := strings.TrimSpace(prop.ReproQuote)
+	inf := strings.TrimSpace(prop.IncidentFact)
+	if len(rq) < 8 || !strings.Contains(strings.ToLower(repro.RawOutput), strings.ToLower(rq)) {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "unrelated_failure",
+			Reason:     "proposed repro quote not grounded verbatim in sandbox test output",
+		}
+	}
+	if len(inf) < 4 || !strings.Contains(strings.ToLower(incidentEvidence), strings.ToLower(inf)) {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "unrelated_failure",
+			Reason:     "proposed incident fact not grounded verbatim in incident evidence",
+		}
+	}
+	if !hasTestAssertionFailure(repro.RawOutput) {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "unrelated_failure",
+			Reason:     "repro output does not show an executed test failure",
+		}
+	}
+	return CorrespondenceResult{
+		Matched:      true,
+		Confidence:   "medium",
+		MatchedFacts: []string{"grounded_quote:" + truncateStr(rq, 80), "incident_fact:" + truncateStr(inf, 80)},
+		Reason:       "evidence-backed correspondence verified: " + truncateStr(strings.TrimSpace(prop.Rationale), 160),
+	}
+}
+
+func incidentAllowsCompileError(inc FailureIdentity, repro OutputIdentity) bool {
+	if len(inc.ErrorTypes) == 0 {
+		return false
+	}
+	lowReason := strings.ToLower(repro.CompileReason)
+	for _, et := range inc.ErrorTypes {
+		if strings.Contains(lowReason, strings.ToLower(et)) {
+			return true
+		}
+	}
+	return false
+}
+
+func onlyGenericOrHTTP(types []string) bool {
+	for _, t := range types {
+		low := strings.ToLower(t)
+		if low != "panic" && !strings.HasPrefix(low, "http_") {
+			return false
+		}
+	}
+	return true
+}
+
+func overlapLower(a, b []string, filter func(string) bool) []string {
+	bSet := make(map[string]bool, len(b))
+	for _, x := range b {
+		bSet[strings.ToLower(x)] = true
+	}
+	var out []string
+	for _, x := range a {
+		if filter != nil && !filter(x) {
+			continue
+		}
+		if bSet[strings.ToLower(x)] {
+			addUnique(&out, x)
+		}
+	}
+	return out
+}
+
+func containsLower(list []string, target string) bool {
+	t := strings.ToLower(target)
+	for _, x := range list {
+		if strings.ToLower(x) == t {
+			return true
+		}
+	}
+	return false
+}
+
+func matchProjectFrames(incFrames, reproProjFrames, reproAllFrames []StackFrame, rawOut string) []string {
+	var out []string
+	reproFrames := reproProjFrames
+	if len(reproFrames) == 0 {
+		reproFrames = reproAllFrames
+	}
+	for _, ifr := range incFrames {
+		matched := false
+		for _, rfr := range reproFrames {
+			if sameFile(ifr.File, rfr.File) {
+				if ifr.Line > 0 && rfr.Line > 0 && math.Abs(float64(ifr.Line-rfr.Line)) <= 10 {
+					addUnique(&out, fmt.Sprintf("frame:%s:%d", ifr.File, ifr.Line))
+				} else {
+					addUnique(&out, "file:"+ifr.File)
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched && ifr.File != "" && strings.Contains(rawOut, ifr.File) {
+			addUnique(&out, "file:"+ifr.File)
+		}
+	}
+	return out
+}
+
+func sameFile(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	return strings.HasSuffix(b, "/"+a) || strings.HasSuffix(a, "/"+b)
+}
+
+func matchEssence(incEss, reproEss []string, rawOut string) []string {
+	var out []string
+	lowOut := strings.ToLower(rawOut)
+	for _, ie := range incEss {
+		if len(ie) < 6 {
+			continue
+		}
+		if len(ie) >= 8 && strings.Contains(lowOut, ie) {
+			addUnique(&out, ie)
+			continue
+		}
+		iToks := significantTokens(ie)
+		if len(iToks) < 2 {
+			continue
+		}
+		for _, re := range reproEss {
+			rToks := significantTokens(re)
+			if len(rToks) == 0 {
+				continue
+			}
+			shared := 0
+			for tok := range iToks {
+				if rToks[tok] {
+					shared++
+				}
+			}
+			if shared >= 2 && float64(shared)/float64(len(iToks)) >= 0.6 {
+				addUnique(&out, ie)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func significantTokens(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, f := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_')
+	}) {
+		if len(f) < 3 || genericTokens[f] {
+			continue
+		}
+		if _, err := strconv.Atoi(f); err == nil {
+			continue
+		}
+		out[f] = true
+	}
+	return out
+}
+
+func hasTestAssertionFailure(out string) bool {
+	low := strings.ToLower(out)
+	for _, marker := range []string{"--- fail:", "fail	", "failed", "assertionerror", "assertion failed", "failures:", "expected ", "got ", "!= ", "panic:"} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}

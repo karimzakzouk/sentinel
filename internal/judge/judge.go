@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/karimzakzouk/sentinel/internal/discovery"
+	"github.com/karimzakzouk/sentinel/internal/failureid"
 	"github.com/karimzakzouk/sentinel/internal/fixagent"
 	"github.com/karimzakzouk/sentinel/internal/ledger"
+	"github.com/karimzakzouk/sentinel/internal/llm"
 	"github.com/karimzakzouk/sentinel/pkg/core"
 	"github.com/karimzakzouk/sentinel/pkg/plugin"
 )
@@ -25,14 +27,16 @@ var reDefaultSkipPattern = regexp.MustCompile(`(?i)(\b(t\.Skip|t\.Skipf|t\.SkipN
 
 // EvalRequest describes an independent anti-gaming evaluation of a FixProposal.
 type EvalRequest struct {
-	IncidentID     string
-	RepoKey        string // stable repo identifier for discovery cache keying
-	BaseRepoDir    string // clean read-only base repository checkout (outside Fix Agent reach)
-	Proposal       fixagent.FixProposal
-	ErrorSignature string                  // optional expected error signature on base commit
-	Recipe         *discovery.FrozenRecipe // optional pre-discovered frozen recipe
-	TestCommand    []string                // optional explicit override (primarily for tests)
-	Timeout        time.Duration
+	IncidentID       string
+	RepoKey          string // stable repo identifier for discovery cache keying
+	BaseRepoDir      string // clean read-only base repository checkout (outside Fix Agent reach)
+	Proposal         fixagent.FixProposal
+	ErrorSignature   string                     // optional expected error signature on base commit
+	FailureIdentity  *failureid.FailureIdentity // structured incident failure facts (preferred over raw ErrorSignature)
+	IncidentEvidence string                     // bounded raw incident evidence for ambiguous correspondence grounding
+	Recipe           *discovery.FrozenRecipe    // optional pre-discovered frozen recipe
+	TestCommand      []string                   // optional explicit override (primarily for tests)
+	Timeout          time.Duration
 	// LastGoodRevision is the last known good revision from change tracking, when available.
 	// A reproduction test that fails there is asserting the broken behavior rather than healthy behavior.
 	LastGoodRevision string
@@ -40,15 +44,16 @@ type EvalRequest struct {
 
 // Judgment is the independent Judge's verdict and honest VerificationTier.
 type Judgment struct {
-	Approved          bool                  `json:"approved"`
-	Tier              core.VerificationTier `json:"tier"`
-	Reasons           []string              `json:"reasons"`
-	RecipeHash        string                `json:"recipe_hash,omitempty"`
-	BaselineTestCount int                   `json:"baseline_test_count,omitempty"`
-	PatchedTestCount  int                   `json:"patched_test_count,omitempty"`
-	BaseOutput        string                `json:"base_output,omitempty"`
-	PatchedOutput     string                `json:"patched_output,omitempty"`
-	EvaluatedAt       time.Time             `json:"evaluated_at"`
+	Approved          bool                     `json:"approved"`
+	Tier              core.VerificationTier    `json:"tier"`
+	Reasons           []string                 `json:"reasons"`
+	RecipeHash        string                   `json:"recipe_hash,omitempty"`
+	BaselineTestCount int                      `json:"baseline_test_count,omitempty"`
+	PatchedTestCount  int                      `json:"patched_test_count,omitempty"`
+	BaseOutput        string                   `json:"base_output,omitempty"`
+	BaseReproAttempt  *core.ReproAttemptRecord `json:"base_repro_attempt,omitempty"`
+	PatchedOutput     string                   `json:"patched_output,omitempty"`
+	EvaluatedAt       time.Time                `json:"evaluated_at"`
 }
 
 // Judge independently verifies a FixProposal using a frozen, empirically verified test recipe
@@ -57,6 +62,7 @@ type Judge struct {
 	sandbox    plugin.SandboxPlugin
 	ledger     *ledger.Ledger
 	discoverer *discovery.Discoverer
+	llm        llm.Provider
 }
 
 func New(sb plugin.SandboxPlugin, led *ledger.Ledger) *Judge {
@@ -71,6 +77,11 @@ func (j *Judge) WithDiscoverer(d *discovery.Discoverer) *Judge {
 	if d != nil {
 		j.discoverer = d
 	}
+	return j
+}
+
+func (j *Judge) WithLLM(prov llm.Provider) *Judge {
+	j.llm = prov
 	return j
 }
 
@@ -270,11 +281,55 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		return Judgment{}, err
 	}
 	baseOut := baseRes.Stdout + "\n" + baseRes.Stderr
-	if baseRes.ExitCode == 0 {
-		return reject("reproduction test PASSED on unpatched base commit (does not reproduce the incident)", baseOut, "")
+	baseAttempt := &core.ReproAttemptRecord{
+		Phase:        "judge_base",
+		TestPath:     reproClean,
+		TestSource:   failureid.BoundSource(req.Proposal.ReproTestContent, failureid.MaxPersistedSourceBytes),
+		Command:      append([]string(nil), recipe.TestCommand...),
+		SandboxImage: recipe.SandboxImage,
+		ExitCode:     baseRes.ExitCode,
+		Output:       failureid.BoundOutput(baseOut, failureid.MaxPersistedOutputBytes),
+		RecordedAt:   now,
 	}
-	if req.ErrorSignature != "" && !SignatureMatchesOutput(baseOut, req.ErrorSignature) {
-		return reject(fmt.Sprintf("base commit failure did not match incident error signature %q", req.ErrorSignature), baseOut, "")
+	if baseRes.ExitCode == 0 {
+		baseAttempt.Accepted = false
+		baseAttempt.RejectedAs = "passed_on_base"
+		baseAttempt.FailureReason = "reproduction test PASSED on unpatched base commit (does not reproduce the incident)"
+		jdg, _ := reject(fmt.Sprintf("%s [exit=0, cmd=%q]", baseAttempt.FailureReason, strings.Join(recipe.TestCommand, " ")), baseOut, "")
+		jdg.BaseReproAttempt = baseAttempt
+		return jdg, nil
+	}
+	if req.FailureIdentity != nil {
+		repoFiles := failureid.ListRepoFiles(judgeDir)
+		outID := failureid.ExtractFromOutput(baseOut, repoFiles)
+		corr := failureid.Match(*req.FailureIdentity, outID)
+		if !corr.Matched && req.FailureIdentity.Ambiguous && !outID.IsCompileOrSetupError && j.llm != nil {
+			if llmCorr, cErr := failureid.ProposeCorrespondence(ctx, j.llm, *req.FailureIdentity, req.IncidentEvidence, outID); cErr == nil {
+				corr = llmCorr
+			}
+		}
+		baseAttempt.Accepted = corr.Matched
+		baseAttempt.MatchedFacts = corr.MatchedFacts
+		baseAttempt.MissingFacts = corr.MissingFacts
+		baseAttempt.RejectedAs = corr.RejectedAs
+		if !corr.Matched {
+			baseAttempt.FailureReason = corr.Reason
+			reason := fmt.Sprintf("base commit failure did not correspond to incident: %s [exit=%d, cmd=%q, output=%q]",
+				corr.Reason, baseRes.ExitCode, strings.Join(recipe.TestCommand, " "), failureid.BoundOutput(strings.TrimSpace(baseOut), 600))
+			jdg, _ := reject(reason, baseOut, "")
+			jdg.BaseReproAttempt = baseAttempt
+			return jdg, nil
+		}
+	} else if req.ErrorSignature != "" && !SignatureMatchesOutput(baseOut, req.ErrorSignature) {
+		baseAttempt.Accepted = false
+		baseAttempt.RejectedAs = "signature_mismatch"
+		baseAttempt.FailureReason = fmt.Sprintf("base commit failure did not match incident error signature %q", req.ErrorSignature)
+		jdg, _ := reject(fmt.Sprintf("%s [exit=%d, cmd=%q, output=%q]",
+			baseAttempt.FailureReason, baseRes.ExitCode, strings.Join(recipe.TestCommand, " "), failureid.BoundOutput(strings.TrimSpace(baseOut), 600)), baseOut, "")
+		jdg.BaseReproAttempt = baseAttempt
+		return jdg, nil
+	} else {
+		baseAttempt.Accepted = true
 	}
 
 	// When change tracking identified a last known good revision, the reproduction
@@ -351,6 +406,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		BaselineTestCount: recipe.BaselineTestCount,
 		PatchedTestCount:  patchedCount,
 		BaseOutput:        baseOut,
+		BaseReproAttempt:  baseAttempt,
 		PatchedOutput:     patchedOut,
 		EvaluatedAt:       now,
 	}
@@ -639,4 +695,10 @@ func relocateMisplacedRepro(judgeDir string, prop fixagent.FixProposal) {
 		_ = os.MkdirAll(filepath.Dir(resolvedAbs), 0o755)
 		_ = os.WriteFile(resolvedAbs, []byte(prop.ReproTestContent), 0o644)
 	}
+}
+
+// ProposeCorrespondence delegates ambiguous incident-to-repro correspondence to the
+// Judge's configured LLM provider, with mechanical evidence validation.
+func (j *Judge) ProposeCorrespondence(ctx context.Context, inc failureid.FailureIdentity, incidentEvidence string, repro failureid.OutputIdentity) (failureid.CorrespondenceResult, error) {
+	return failureid.ProposeCorrespondence(ctx, j.llm, inc, incidentEvidence, repro)
 }

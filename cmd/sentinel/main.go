@@ -254,7 +254,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 			}
 		}
 		disc := discovery.New(sbx, llmProv, led).WithPinnedRecipes(pins)
-		jdg := judge.New(sbx, led).WithDiscoverer(disc)
+		jdg := judge.New(sbx, led).WithDiscoverer(disc).WithLLM(llmProv)
 		var fg forge.Client
 		if cfg.Forge.TokenEnv != "" && os.Getenv(cfg.Forge.TokenEnv) != "" {
 			fg = forge.NewHTTPClient(cfg.Forge)

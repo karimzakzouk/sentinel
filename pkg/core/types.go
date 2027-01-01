@@ -218,6 +218,26 @@ type VerificationSummary struct {
 	VerifiedAt   time.Time `json:"verified_at"`
 }
 
+// ReproAttemptRecord captures size-bounded evidence from a single reproduction test execution
+// (either during FixAgent's Phase 1 repro loop or Judge's differential base verification).
+type ReproAttemptRecord struct {
+	Attempt       int       `json:"attempt"`
+	Step          int       `json:"step,omitempty"`
+	Phase         string    `json:"phase"` // "fixagent_repro" | "judge_base"
+	TestPath      string    `json:"test_path,omitempty"`
+	TestSource    string    `json:"test_source,omitempty"`
+	Command       []string  `json:"command,omitempty"`
+	SandboxImage  string    `json:"sandbox_image,omitempty"`
+	ExitCode      int       `json:"exit_code"`
+	Output        string    `json:"output,omitempty"`
+	Accepted      bool      `json:"accepted"`
+	FailureReason string    `json:"failure_reason,omitempty"`
+	MatchedFacts  []string  `json:"matched_facts,omitempty"`
+	MissingFacts  []string  `json:"missing_facts,omitempty"`
+	RejectedAs    string    `json:"rejected_as,omitempty"`
+	RecordedAt    time.Time `json:"recorded_at"`
+}
+
 type Incident struct {
 	ID                   string               `json:"id"`
 	EntityID             EntityID             `json:"entity_id"`
@@ -237,6 +257,7 @@ type Incident struct {
 	FixNextRetryAt       *time.Time           `json:"fix_next_retry_at,omitempty"`
 	FixDeferralExpiresAt *time.Time           `json:"fix_deferral_expires_at,omitempty"`
 	FixNotRequired       bool                 `json:"fix_not_required,omitempty"`
+	ReproAttempts        []ReproAttemptRecord `json:"repro_attempts,omitempty"`
 	OpenedAt             time.Time            `json:"opened_at"`
 	UpdatedAt            time.Time            `json:"updated_at"`
 }

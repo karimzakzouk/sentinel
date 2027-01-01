@@ -13,6 +13,7 @@ import (
 
 	"github.com/karimzakzouk/sentinel/internal/config"
 	"github.com/karimzakzouk/sentinel/internal/discovery"
+	"github.com/karimzakzouk/sentinel/internal/failureid"
 	"github.com/karimzakzouk/sentinel/internal/fixagent"
 	"github.com/karimzakzouk/sentinel/internal/forge"
 	"github.com/karimzakzouk/sentinel/internal/judge"
@@ -240,6 +241,9 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 	}
 
 	errSig := extractErrorSignature(inc, errorLogs)
+	repoFiles := failureid.ListRepoFiles(baseDir)
+	failID := failureid.ExtractFromIncident(inc, errorLogs, repoFiles)
+	incEvidence := buildIncidentEvidenceText(inc, errorLogs)
 	rootCause := inc.Title
 	if inc.Investigation != nil && inc.Investigation.RootCauseDefect != "" {
 		rootCause = inc.Investigation.RootCauseDefect
@@ -334,6 +338,22 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				fixReq.SkipPatterns = recCopy.SkipPatterns
 				fixReq.SignatureMatcher = judge.SignatureMatchesOutput
 				fixReq.ReproPathResolver = judge.ResolveReproTestPath
+				fixReq.Attempt = attempt
+				fixReq.SandboxImage = recCopy.SandboxImage
+				fixReq.FailureIdentity = &failID
+				fixReq.OnReproAttempt = func(rec core.ReproAttemptRecord) {
+					fp.recordReproAttempt(context.WithoutCancel(ctx), inc.ID, rec)
+				}
+				fixReq.CorrespondenceCheck = func(cCtx context.Context, out string) failureid.CorrespondenceResult {
+					outID := failureid.ExtractFromOutput(out, repoFiles)
+					corr := failureid.Match(failID, outID)
+					if !corr.Matched && failID.Ambiguous && !outID.IsCompileOrSetupError {
+						if llmCorr, cErr := fp.judge.ProposeCorrespondence(cCtx, failID, incEvidence, outID); cErr == nil {
+							corr = llmCorr
+						}
+					}
+					return corr
+				}
 				var runSeq int
 				fixReq.TestRunner = func(rCtx context.Context, wsDir string) (fixagent.TestRunResult, error) {
 					runSeq++
@@ -370,6 +390,8 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				BaseRepoDir:      baseDir,
 				Proposal:         prop,
 				ErrorSignature:   errSig,
+				FailureIdentity:  &failID,
+				IncidentEvidence: incEvidence,
 				Recipe:           frozenRecipe,
 				Timeout:          2 * time.Minute,
 				LastGoodRevision: lastGoodRev,
@@ -384,6 +406,11 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				continue
 			}
 			finalJudgment = jdg
+			if jdg.BaseReproAttempt != nil {
+				rec := *jdg.BaseReproAttempt
+				rec.Attempt = attempt
+				fp.recordReproAttempt(context.WithoutCancel(ctx), inc.ID, rec)
+			}
 			tokens, usd := 0, 0.0
 			if incidentBudget != nil {
 				tokens, usd = incidentBudget.Totals()
@@ -436,7 +463,15 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 		}
 
 		log.Printf("fix-pipeline[%s]: all %d attempts rejected by Judge; no PR opened", inc.ID, fp.maxTries)
-		x.detail = fmt.Sprintf("all %d attempts failed or were rejected by the judge", fp.maxTries)
+		failSummary := strings.TrimSpace(feedback)
+		if len(failSummary) > 300 {
+			failSummary = failSummary[:300] + "..."
+		}
+		if failSummary == "" {
+			failSummary = fmt.Sprintf("all %d attempts failed or were rejected by the judge", fp.maxTries)
+		}
+		x.detail = failSummary
+		fp.setFixState(context.WithoutCancel(ctx), inc.ID, "fix failed: "+failSummary, nil, nil)
 		return
 	}
 
@@ -548,69 +583,14 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 }
 
 func extractErrorSignature(inc core.Incident, logsText string) string {
-	// Prefer learned Drain templates captured on the incident's own triggering signals.
-	// The first template is not always the diagnostic one: a warning emitted before the
-	// failure can be recorded first. Prefer an ERROR-level template when one exists.
-	best := ""
-	bestRank := -1
 	for _, s := range inc.Signals {
-		tmpl := s.Labels["template"]
-		if tmpl == "" {
-			continue
-		}
-		sig := logs.StableSignatureFromTemplate(tmpl)
-		if sig == "" {
-			continue
-		}
-		rank := signatureTemplateRank(tmpl, s.Message)
-		if rank > bestRank {
-			best = sig
-			bestRank = rank
-		}
-	}
-	if best != "" {
-		return best
-	}
-	return logs.ExtractSignatureFromLogs(logsText)
-}
-
-func signatureTemplateRank(tmpl, message string) int {
-	level := logLevelToken(tmpl)
-	if level == "" {
-		level = logLevelToken(message)
-	}
-	switch level {
-	case "ERROR", "FATAL", "CRITICAL", "PANIC":
-		return 3
-	case "WARN", "WARNING":
-		return 1
-	default:
-		return 2
-	}
-}
-
-func logLevelToken(s string) string {
-	for _, field := range strings.Fields(s) {
-		tok := strings.Trim(strings.ToUpper(field), "[]():,")
-		switch tok {
-		case "ERROR", "FATAL", "CRITICAL", "PANIC", "WARN", "WARNING", "INFO", "DEBUG":
-			return tok
-		}
-		if i := strings.Index(tok, "/"); i > 0 {
-			head := tok[:i]
-			switch head {
-			case "ERROR", "FATAL", "CRITICAL", "WARN", "WARNING":
-				return head
+		if tmpl := s.Labels["template"]; tmpl != "" {
+			if sig := logs.StableSignatureFromTemplate(tmpl); sig != "" {
+				return sig
 			}
 		}
 	}
-	upper := strings.ToUpper(s)
-	for _, marker := range []string{"[ERROR", " ERROR/", "/ERROR]"} {
-		if strings.Contains(upper, marker) {
-			return "ERROR"
-		}
-	}
-	return ""
+	return logs.ExtractSignatureFromLogs(logsText)
 }
 
 func gitCloneAndCheckout(ctx context.Context, repoURL string, candidateCommits []string, destDir, provider, token string) error {
@@ -833,4 +813,48 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func (fp *FixPipeline) recordReproAttempt(ctx context.Context, incidentID string, rec core.ReproAttemptRecord) {
+	if fp.store != nil {
+		if latest, err := fp.store.GetIncident(ctx, incidentID); err == nil {
+			latest.ReproAttempts = append(latest.ReproAttempts, rec)
+			if len(latest.ReproAttempts) > failureid.MaxPersistedAttempts {
+				latest.ReproAttempts = latest.ReproAttempts[len(latest.ReproAttempts)-failureid.MaxPersistedAttempts:]
+			}
+			latest.UpdatedAt = time.Now().UTC()
+			_ = fp.store.SaveIncident(ctx, latest)
+		}
+	}
+	if fp.ledger != nil {
+		_, _ = fp.ledger.Record(ctx, incidentID, "fix_pipeline", "repro_attempt", map[string]any{
+			"attempt":        rec.Attempt,
+			"step":           rec.Step,
+			"phase":          rec.Phase,
+			"test_path":      rec.TestPath,
+			"command":        rec.Command,
+			"exit_code":      rec.ExitCode,
+			"accepted":       rec.Accepted,
+			"rejected_as":    rec.RejectedAs,
+			"failure_reason": rec.FailureReason,
+			"matched_facts":  rec.MatchedFacts,
+			"missing_facts":  rec.MissingFacts,
+		})
+	}
+}
+
+func buildIncidentEvidenceText(inc core.Incident, rawLogs string) string {
+	var parts []string
+	if inc.Title != "" {
+		parts = append(parts, inc.Title)
+	}
+	for _, s := range inc.Signals {
+		if s.Message != "" {
+			parts = append(parts, s.Message)
+		}
+	}
+	if strings.TrimSpace(rawLogs) != "" {
+		parts = append(parts, rawLogs)
+	}
+	return strings.Join(parts, "\n")
 }
