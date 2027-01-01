@@ -316,6 +316,7 @@ func (d *Discoverer) Discover(ctx context.Context, incidentID, repoKey, baseRepo
 		}
 	}
 
+	candidates = expandCandidatesWithVersionPins(candidates, exactVersionPins(bundle))
 	candidates = deduplicateCandidates(candidates)
 
 	var failureReasons []string

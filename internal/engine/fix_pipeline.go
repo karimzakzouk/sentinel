@@ -40,6 +40,7 @@ type FixPipeline struct {
 	budget           *llm.BudgetTracker // limits template only; each Run gets a fresh tracker
 	daily            *llm.DailyCap
 	maxTries         int
+	runTimeout       time.Duration
 	ds               *deferredRuntime
 	endpointReporter interface{ LastUsed() (string, string) }
 	sem              chan struct{}
@@ -82,6 +83,11 @@ func (fp *FixPipeline) WithDailyCap(d *llm.DailyCap) *FixPipeline {
 
 func (fp *FixPipeline) WithEndpointReporter(r interface{ LastUsed() (string, string) }) *FixPipeline {
 	fp.endpointReporter = r
+	return fp
+}
+
+func (fp *FixPipeline) WithRunTimeout(d time.Duration) *FixPipeline {
+	fp.runTimeout = d
 	return fp
 }
 
@@ -192,6 +198,12 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 			x.detail = "cancelled while waiting for fix concurrency slot"
 			return
 		}
+	}
+
+	if !x.resumed && fp.runTimeout > 0 {
+		var cancelTimeout context.CancelFunc
+		ctx, cancelTimeout = context.WithTimeout(ctx, fp.runTimeout)
+		defer cancelTimeout()
 	}
 
 	baseDir, err := os.MkdirTemp("", "sentinel-base-*")
@@ -531,15 +543,69 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 }
 
 func extractErrorSignature(inc core.Incident, logsText string) string {
-	// Prefer learned Drain template captured on the incident's own triggering signals.
+	// Prefer learned Drain templates captured on the incident's own triggering signals.
+	// The first template is not always the diagnostic one: a warning emitted before the
+	// failure can be recorded first. Prefer an ERROR-level template when one exists.
+	best := ""
+	bestRank := -1
 	for _, s := range inc.Signals {
-		if tmpl := s.Labels["template"]; tmpl != "" {
-			if sig := logs.StableSignatureFromTemplate(tmpl); sig != "" {
-				return sig
+		tmpl := s.Labels["template"]
+		if tmpl == "" {
+			continue
+		}
+		sig := logs.StableSignatureFromTemplate(tmpl)
+		if sig == "" {
+			continue
+		}
+		rank := signatureTemplateRank(tmpl, s.Message)
+		if rank > bestRank {
+			best = sig
+			bestRank = rank
+		}
+	}
+	if best != "" {
+		return best
+	}
+	return logs.ExtractSignatureFromLogs(logsText)
+}
+
+func signatureTemplateRank(tmpl, message string) int {
+	level := logLevelToken(tmpl)
+	if level == "" {
+		level = logLevelToken(message)
+	}
+	switch level {
+	case "ERROR", "FATAL", "CRITICAL", "PANIC":
+		return 3
+	case "WARN", "WARNING":
+		return 1
+	default:
+		return 2
+	}
+}
+
+func logLevelToken(s string) string {
+	for _, field := range strings.Fields(s) {
+		tok := strings.Trim(strings.ToUpper(field), "[]():,")
+		switch tok {
+		case "ERROR", "FATAL", "CRITICAL", "PANIC", "WARN", "WARNING", "INFO", "DEBUG":
+			return tok
+		}
+		if i := strings.Index(tok, "/"); i > 0 {
+			head := tok[:i]
+			switch head {
+			case "ERROR", "FATAL", "CRITICAL", "WARN", "WARNING":
+				return head
 			}
 		}
 	}
-	return logs.ExtractSignatureFromLogs(logsText)
+	upper := strings.ToUpper(s)
+	for _, marker := range []string{"[ERROR", " ERROR/", "/ERROR]"} {
+		if strings.Contains(upper, marker) {
+			return "ERROR"
+		}
+	}
+	return ""
 }
 
 func gitCloneAndCheckout(ctx context.Context, repoURL string, candidateCommits []string, destDir, provider, token string) error {

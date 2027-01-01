@@ -124,6 +124,9 @@ func (e *Engine) WithLogFetcher(f LogFetcher) *Engine {
 
 func (e *Engine) WithFixPipeline(fp *FixPipeline) *Engine {
 	e.fixPipeline = fp
+	if fp != nil {
+		fp.runTimeout = e.fixTimeout
+	}
 	if fp != nil && e.graph != nil {
 		fp.WithEntityLookup(e.graph.GetEntity)
 	}
@@ -166,6 +169,9 @@ func (e *Engine) WithTriggerFixWithoutMitigation(v bool) *Engine {
 func (e *Engine) WithFixTimeout(d time.Duration) *Engine {
 	if d > 0 {
 		e.fixTimeout = d
+		if e.fixPipeline != nil {
+			e.fixPipeline.runTimeout = d
+		}
 	}
 	return e
 }
@@ -466,10 +472,6 @@ func (e *Engine) finishVerification(parentCtx context.Context, incidentID string
 }
 
 func (e *Engine) launchFixPipeline(parentCtx context.Context, inc core.Incident, rootID core.EntityID, bc buggyContext) {
-	timeout := e.fixTimeout
-	if timeout <= 0 {
-		timeout = 10 * time.Minute
-	}
 	e.wg.Add(1)
 	go func(incCopy core.Incident, bCtx buggyContext) {
 		defer e.wg.Done()
@@ -481,7 +483,9 @@ func (e *Engine) launchFixPipeline(parentCtx context.Context, inc core.Incident,
 			}
 			e.mu.Unlock()
 		}()
-		fpCtx, fpCancel := context.WithTimeout(context.WithoutCancel(parentCtx), timeout)
+		// The run timeout starts after a concurrency slot is acquired, so time spent
+		// queued behind other fixes does not expire the incident before it starts.
+		fpCtx, fpCancel := context.WithCancel(context.WithoutCancel(parentCtx))
 		defer fpCancel()
 		go func() {
 			select {

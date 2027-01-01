@@ -173,6 +173,7 @@ func toString(v any) string {
 }
 
 var (
+	rePanicThread        = regexp.MustCompile("(?i)thread '[^']*' panicked at ([^\\r\\n]+)")
 	reStructuredErrField = regexp.MustCompile(`(?i)(?:^|\s)(?:err|error|exception|reason)=([^\r\n]+)`)
 	reRequestMetaKV      = regexp.MustCompile(`(?i)\b(?:id|req_id|request_id|trace_id|span_id|correlation_id|customer|customer_id|user|user_id|email|tid|pid|worker)=\S+`)
 )
@@ -191,6 +192,14 @@ func StableSignatureFromTemplate(tmpl string) string {
 		val = reRequestMetaKV.ReplaceAllString(val, "")
 		if sub := longestWildcardFreePhrase(val); len(sub) >= 6 {
 			return capSigLen(sub)
+		}
+	}
+	// A panic header names the runtime thread that happened to be executing. A reproduction
+	// test runs on its own test thread, so the thread name is not part of the defect.
+	// Keep the panic location, which is stable across threads.
+	if m := rePanicThread.FindStringSubmatch(tmpl); len(m) == 2 {
+		if sub := longestWildcardFreePhrase(m[1]); len(sub) >= 4 {
+			return capSigLen("panicked at " + sub)
 		}
 	}
 	// Strip request-specific metadata (customer=..., id=..., trace_id=..., pid=...) so unit tests
