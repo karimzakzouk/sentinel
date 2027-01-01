@@ -240,6 +240,9 @@ func hashExistingTestFiles(root string) (map[string]string, error) {
 func copyDir(src, dst string) error {
 	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
 			return err
 		}
 		rel, err := filepath.Rel(src, path)
@@ -252,6 +255,9 @@ func copyDir(src, dst string) error {
 		}
 		in, err := os.Open(path)
 		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
 			return err
 		}
 		defer func() { _ = in.Close() }()
