@@ -435,7 +435,7 @@ jobs:
             --set verification.minTrafficFloor=1.0 \
             --set llm.provider=openai-compatible \
             --set llm.baseURL=https://api.groq.com/openai/v1 \
-            --set llm.model=openai/gpt-oss-120b \
+            --set llm.model=qwen/qwen3.8-27b \
             --set llm.apiKeySecretName=sentinel-llm-forge \
             --set llm.apiKeySecretKey=GROQ_API_KEY \
             --set llm.maxBudgetUSD=1.0 \
