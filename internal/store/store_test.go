@@ -20,6 +20,43 @@ func runStoreContractSuite(t *testing.T, st store.Store) {
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	prefix := uuid.NewString()[:8]
 
+	// Deferred fixes: save, update, list, delete.
+	ds, ok := st.(store.DeferredFixStore)
+	if !ok {
+		t.Fatal("store does not implement DeferredFixStore")
+	}
+	deferredID := "deferred-" + prefix
+	findDeferred := func() *store.DeferredFix {
+		t.Helper()
+		jobs, err := ds.ListDeferredFixes(ctx)
+		if err != nil {
+			t.Fatalf("ListDeferredFixes: %v", err)
+		}
+		for i := range jobs {
+			if jobs[i].IncidentID == deferredID {
+				return &jobs[i]
+			}
+		}
+		return nil
+	}
+	dj := store.DeferredFix{IncidentID: deferredID, CommitSHA: "abc", NextRetryAt: now.Add(time.Hour), Notified: true}
+	if err := ds.SaveDeferredFix(ctx, dj); err != nil {
+		t.Fatalf("SaveDeferredFix: %v", err)
+	}
+	dj.Retries = 3
+	if err := ds.SaveDeferredFix(ctx, dj); err != nil {
+		t.Fatalf("update deferred fix: %v", err)
+	}
+	if got := findDeferred(); got == nil || got.Retries != 3 || got.CommitSHA != "abc" || !got.NextRetryAt.Equal(dj.NextRetryAt) || !got.Notified {
+		t.Fatalf("unexpected deferred fix: %+v", got)
+	}
+	if err := ds.DeleteDeferredFix(ctx, deferredID); err != nil {
+		t.Fatalf("DeleteDeferredFix: %v", err)
+	}
+	if got := findDeferred(); got != nil {
+		t.Fatalf("deferred fix not deleted: %+v", got)
+	}
+
 	// 1. Incident CRUD
 	incID := "inc-" + prefix
 	inc := core.Incident{

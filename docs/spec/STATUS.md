@@ -85,3 +85,13 @@ Sentinel is built into a container image, `kind load`ed, and installed with a **
 - Root cause of intermittent `TestProber_ContinuousLoopRealRPSAndSnapshot` (`ObservedTrafficRPS:0`): `scrapeRPS` returns the previous `observedRPS` when a scrape happens less than the minimum window after the last accepted sample. When user traffic arrived after a background tick that measured 0, and `CollectSnapshot` scraped ~1ms later, it reported the stale 0 even though the counter had increased. This is a prober bug, not just a test timing issue: production verification snapshots can land in the same window.
 - Fix: inside the short window, if the previous RPS is 0 and the counter grew by user requests (excluding Sentinel's own probes), report that positive rate without moving the window anchor. The earlier protection against clobbering a good measurement is kept.
 - Regression test `TestProber_SnapshotInsideShortScrapeWindowSeesNewTraffic` fails before the fix and passes after it.
+
+## Durable deferred fixes while waiting for LLM quota (2027-01-01)
+- The fixed cap of two in-memory deferred retries is removed. When every LLM endpoint is exhausted, the fix is persisted in the `deferred_fixes` table (SQLite and Postgres) for the earliest endpoint cooldown end and resumes after a process restart. Per-incident token/USD usage is carried across retries.
+- Cooldowns honor `Retry-After`, rate-limit reset headers, reset timestamps embedded in JSON error bodies, and "try again in ..." messages.
+- Retries continue until quota returns or `llm.deferred_retry.max_age` (24h default from the first deferral) is reached, ending in `fix abandoned: ...`. A deferred fix is canceled if the incident is marked as resolved without needing a code fix or a newer deploy supersedes the commit. Normal resolution by rollback does not cancel the fix, because the code fix starts after rollback.
+- API incidents, `GET /api/v1/deferred-fixes`, and `sentinel incidents` show `waiting for LLM quota until <time>`. One notification is sent when an incident starts waiting. `POST /api/v1/incidents/{id}/resolve-without-code-fix` and `sentinel incidents resolve-without-code-fix <id>` mark an incident as not needing a code fix.
+- Helm values: `llm.deferredRetry.maxAge`, `pollInterval`, `retryTimeout`, `fallbackDelay`, and `supersedingChangeKinds`.
+- The live CI test keeps its four-minute wait and fails immediately, reporting the quota state, if the next retry falls after that deadline.
+- A rejected `submit_fix` returns the exact validation error to the model with the corresponding tool call ID. History compaction now preserves the latest rejection verbatim; a regression test covers a missing `repro_test_path` followed by a successful correction.
+- CI: pending.

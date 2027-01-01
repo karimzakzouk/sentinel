@@ -75,6 +75,8 @@ type LLMConfig struct {
 	MaxInCallWait  *time.Duration `yaml:"max_in_call_wait,omitempty" json:"max_in_call_wait,omitempty"`
 	MaxInCallWaits *int           `yaml:"max_in_call_waits,omitempty" json:"max_in_call_waits,omitempty"`
 
+	DeferredRetry DeferredRetryConfig `yaml:"deferred_retry,omitempty" json:"deferred_retry,omitempty"`
+
 	// Legacy single-endpoint fields (normalized into Endpoints[0] only when Endpoints is empty).
 	Provider  string `yaml:"provider,omitempty" json:"provider,omitempty"`
 	BaseURL   string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
@@ -282,6 +284,9 @@ func Load(path string) (Config, error) {
 }
 
 func (c Config) Validate() error {
+	if err := c.LLM.DeferredRetry.Validate(); err != nil {
+		return err
+	}
 	switch c.Storage.Driver {
 	case "sqlite", "postgres":
 	default:

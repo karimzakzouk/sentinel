@@ -202,8 +202,17 @@ func compactHistory(msgs []llm.Message) []llm.Message {
 	cutoff := len(msgs) - recentWindow
 	out := make([]llm.Message, len(msgs))
 	copy(out, msgs)
+	// Keep the most recent submission rejection verbatim so the model can correct it,
+	// even when a batch of later tool calls pushes it out of the recent window.
+	latestRejection := -1
+	for i := len(msgs) - 1; i >= 2; i-- {
+		if msgs[i].Role == llm.RoleTool && strings.HasPrefix(msgs[i].Content, "error: submit_fix validation failed: ") {
+			latestRejection = i
+			break
+		}
+	}
 	for i := 2; i < cutoff; i++ {
-		if out[i].Role == llm.RoleTool && len(out[i].Content) > maxOldToolChars {
+		if i != latestRejection && out[i].Role == llm.RoleTool && len(out[i].Content) > maxOldToolChars {
 			out[i].Content = fmt.Sprintf("[compacted previous tool output: %d bytes]", len(out[i].Content))
 		}
 	}

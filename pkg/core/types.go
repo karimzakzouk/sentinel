@@ -171,27 +171,27 @@ type SandboxRunResult struct {
 type IncidentState string
 
 const (
-	IncidentOpen           IncidentState = "open"
-	IncidentInvestigating  IncidentState = "investigating"
+	IncidentOpen            IncidentState = "open"
+	IncidentInvestigating   IncidentState = "investigating"
 	IncidentAwaitingApprove IncidentState = "awaiting_approval"
-	IncidentMitigating     IncidentState = "mitigating"
-	IncidentVerifyingShort IncidentState = "verifying_short"
-	IncidentVerifyingLong  IncidentState = "verifying_long"
-	IncidentResolved       IncidentState = "resolved"
-	IncidentEscalated      IncidentState = "escalated"
-	IncidentRegressed      IncidentState = "regressed"
+	IncidentMitigating      IncidentState = "mitigating"
+	IncidentVerifyingShort  IncidentState = "verifying_short"
+	IncidentVerifyingLong   IncidentState = "verifying_long"
+	IncidentResolved        IncidentState = "resolved"
+	IncidentEscalated       IncidentState = "escalated"
+	IncidentRegressed       IncidentState = "regressed"
 )
 
 // InvestigationResult explicitly separates the triggering change from the latent root-cause defect.
 type InvestigationResult struct {
-	Summary         string          `json:"summary"`
-	TriggerChange   *Change         `json:"trigger_change,omitempty"`
-	RootCauseDefect string          `json:"root_cause_defect,omitempty"`
-	Confidence      float64         `json:"confidence"`
-	ProposedAction  *ActionRequest  `json:"proposed_action,omitempty"`
-	Evidence        []string        `json:"evidence,omitempty"`
-	FastPath        bool            `json:"fast_path"`
-	CompletedAt     time.Time       `json:"completed_at"`
+	Summary         string         `json:"summary"`
+	TriggerChange   *Change        `json:"trigger_change,omitempty"`
+	RootCauseDefect string         `json:"root_cause_defect,omitempty"`
+	Confidence      float64        `json:"confidence"`
+	ProposedAction  *ActionRequest `json:"proposed_action,omitempty"`
+	Evidence        []string       `json:"evidence,omitempty"`
+	FastPath        bool           `json:"fast_path"`
+	CompletedAt     time.Time      `json:"completed_at"`
 }
 
 type VerificationTier string
@@ -218,24 +218,26 @@ type VerificationSummary struct {
 }
 
 type Incident struct {
-	ID               string               `json:"id"`
-	EntityID         EntityID             `json:"entity_id"`
-	Scope            string               `json:"scope"`
-	State            IncidentState        `json:"state"`
-	Severity         SignalSeverity       `json:"severity"`
-	Title            string               `json:"title"`
-	Signals          []Signal             `json:"signals"`
-	Investigation    *InvestigationResult `json:"investigation,omitempty"`
-	PolicyVerdict    *PolicyVerdict       `json:"policy_verdict,omitempty"`
-	Verification     *VerificationSummary `json:"verification,omitempty"`
-	ActionResults    []ActionResult       `json:"action_results,omitempty"`
-	Checks           []CheckResult        `json:"checks,omitempty"`
-	PRURL            string               `json:"pr_url,omitempty"`
-	VerificationTier VerificationTier     `json:"verification_tier,omitempty"`
-	FixStatus        string               `json:"fix_status,omitempty"`
-	FixNextRetryAt   *time.Time           `json:"fix_next_retry_at,omitempty"`
-	OpenedAt         time.Time            `json:"opened_at"`
-	UpdatedAt        time.Time            `json:"updated_at"`
+	ID                   string               `json:"id"`
+	EntityID             EntityID             `json:"entity_id"`
+	Scope                string               `json:"scope"`
+	State                IncidentState        `json:"state"`
+	Severity             SignalSeverity       `json:"severity"`
+	Title                string               `json:"title"`
+	Signals              []Signal             `json:"signals"`
+	Investigation        *InvestigationResult `json:"investigation,omitempty"`
+	PolicyVerdict        *PolicyVerdict       `json:"policy_verdict,omitempty"`
+	Verification         *VerificationSummary `json:"verification,omitempty"`
+	ActionResults        []ActionResult       `json:"action_results,omitempty"`
+	Checks               []CheckResult        `json:"checks,omitempty"`
+	PRURL                string               `json:"pr_url,omitempty"`
+	VerificationTier     VerificationTier     `json:"verification_tier,omitempty"`
+	FixStatus            string               `json:"fix_status,omitempty"`
+	FixNextRetryAt       *time.Time           `json:"fix_next_retry_at,omitempty"`
+	FixDeferralExpiresAt *time.Time           `json:"fix_deferral_expires_at,omitempty"`
+	FixNotRequired       bool                 `json:"fix_not_required,omitempty"`
+	OpenedAt             time.Time            `json:"opened_at"`
+	UpdatedAt            time.Time            `json:"updated_at"`
 }
 
 // LedgerEntry is a tamper-evident hash-chained audit record.

@@ -87,6 +87,7 @@ func (e *AllEndpointsExhaustedError) Error() string {
 
 type BudgetTracker struct {
 	mu            sync.Mutex
+	onUsage       func()
 	maxTokens     int
 	maxUSD        float64
 	usedTokens    int
@@ -128,8 +129,29 @@ func (b *BudgetTracker) Record(u Usage) Usage {
 	b.mu.Lock()
 	b.usedTokens += u.PromptTokens + u.CompletionTokens
 	b.usedUSD += cost
+	f := b.onUsage
 	b.mu.Unlock()
+	if f != nil {
+		f()
+	}
 	return u
+}
+
+// RestoreUsage carries spend across durable deferred retries of the same incident.
+func (b *BudgetTracker) RestoreUsage(tokens int, usd float64) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.usedTokens, b.usedUSD = tokens, usd
+}
+
+// OnUsage sets a callback invoked after usage is recorded. Set it before using the tracker.
+func (b *BudgetTracker) OnUsage(f func()) {
+	if b != nil {
+		b.onUsage = f
+	}
 }
 
 func (b *BudgetTracker) Totals() (tokens int, usd float64) {
@@ -336,6 +358,10 @@ func (c *HTTPClient) chatOnce(ctx context.Context, req ChatRequest) (ChatRespons
 		}
 
 		retryAt := c.nowFn().UTC().Add(cooldown)
+		var timed *cooldownError
+		if errors.As(callErr, &timed) {
+			retryAt = timed.until
+		}
 		c.mu.Lock()
 		ep.cooldownUntil = retryAt
 		ep.lastErr = callErr.Error()
@@ -405,7 +431,8 @@ func (c *HTTPClient) callEndpoint(ctx context.Context, ep *endpointState, adapte
 		httpErr := fmt.Errorf("llm HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
-			ra := parseRetryAfter(resp.Header.Get("Retry-After"), c.nowFn().UTC())
+			observed := c.nowFn().UTC()
+			ra := rateLimitCooldown(resp.Header, raw, observed)
 			noRetry := strings.EqualFold(resp.Header.Get("X-Should-Retry"), "false")
 			if attempt < retries && !noRetry && ra == 0 {
 				select {
@@ -423,10 +450,11 @@ func (c *HTTPClient) callEndpoint(ctx context.Context, ep *endpointState, adapte
 					cd = 60 * time.Second
 				}
 			}
-			return ChatResponse{}, true, cd, httpErr
+			return ChatResponse{}, true, cd, &cooldownError{error: httpErr, until: observed.Add(cd)}
 
 		case resp.StatusCode >= 500:
-			ra := parseRetryAfter(resp.Header.Get("Retry-After"), c.nowFn().UTC())
+			observed := c.nowFn().UTC()
+			ra := rateLimitCooldown(resp.Header, raw, observed)
 			if attempt < retries && ra == 0 {
 				select {
 				case <-ctx.Done():
@@ -439,7 +467,7 @@ func (c *HTTPClient) callEndpoint(ctx context.Context, ep *endpointState, adapte
 			if cd <= 0 {
 				cd = c.defaultCooldown
 			}
-			return ChatResponse{}, true, cd, httpErr
+			return ChatResponse{}, true, cd, &cooldownError{error: httpErr, until: observed.Add(cd)}
 
 		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound:
 			return ChatResponse{}, true, 15 * time.Minute, httpErr

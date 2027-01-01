@@ -20,6 +20,7 @@ import (
 	"github.com/karimzakzouk/sentinel/internal/ledger"
 	"github.com/karimzakzouk/sentinel/internal/llm"
 	"github.com/karimzakzouk/sentinel/internal/notify"
+	"github.com/karimzakzouk/sentinel/internal/redact"
 	"github.com/karimzakzouk/sentinel/internal/resolver"
 	"github.com/karimzakzouk/sentinel/internal/store"
 	"github.com/karimzakzouk/sentinel/pkg/core"
@@ -28,19 +29,19 @@ import (
 // FixPipeline orchestrates Source Resolution -> Fix Agent -> Independent Anti-Gaming Judge -> Real Forge PR.
 // Kept generic with zero k8s.io imports.
 type FixPipeline struct {
-	resolver           *resolver.Resolver
-	agent              *fixagent.Agent
-	judge              *judge.Judge
-	forge              forge.Client
-	forgeCfg           config.ForgeConfig
-	store              store.Store
-	ledger             *ledger.Ledger
-	notifier           notify.Notifier
-	budget             *llm.BudgetTracker // limits template only; each Run gets a fresh tracker
-	daily              *llm.DailyCap
-	maxTries           int
-	maxDeferredRetries int
-	endpointReporter   interface{ LastUsed() (string, string) }
+	resolver         *resolver.Resolver
+	agent            *fixagent.Agent
+	judge            *judge.Judge
+	forge            forge.Client
+	forgeCfg         config.ForgeConfig
+	store            store.Store
+	ledger           *ledger.Ledger
+	notifier         notify.Notifier
+	budget           *llm.BudgetTracker // limits template only; each Run gets a fresh tracker
+	daily            *llm.DailyCap
+	maxTries         int
+	ds               *deferredRuntime
+	endpointReporter interface{ LastUsed() (string, string) }
 }
 
 func NewFixPipeline(
@@ -58,17 +59,17 @@ func NewFixPipeline(
 		not = notify.NoopNotifier{}
 	}
 	return &FixPipeline{
-		resolver:           res,
-		agent:              ag,
-		judge:              jdg,
-		forge:              fg,
-		forgeCfg:           fgCfg,
-		store:              st,
-		ledger:             led,
-		notifier:           not,
-		budget:             budget,
-		maxTries:           3,
-		maxDeferredRetries: 2,
+		resolver: res,
+		agent:    ag,
+		judge:    jdg,
+		forge:    fg,
+		forgeCfg: fgCfg,
+		store:    st,
+		ledger:   led,
+		notifier: not,
+		budget:   budget,
+		maxTries: 3,
+		ds:       newDeferredRuntime(),
 	}
 }
 
@@ -80,11 +81,6 @@ func (fp *FixPipeline) WithDailyCap(d *llm.DailyCap) *FixPipeline {
 
 func (fp *FixPipeline) WithEndpointReporter(r interface{ LastUsed() (string, string) }) *FixPipeline {
 	fp.endpointReporter = r
-	return fp
-}
-
-func (fp *FixPipeline) WithMaxDeferredRetries(n int) *FixPipeline {
-	fp.maxDeferredRetries = n
 	return fp
 }
 
@@ -100,6 +96,86 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 	}
 	log.Printf("fix-pipeline[%s]: resolved repo=%s commit=%s via %s", inc.ID, src.RepoURL, src.Commit, src.Method)
 
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	x := &fixExecution{
+		job: store.DeferredFix{
+			IncidentID: inc.ID,
+			Incident:   inc,
+			Entity:     buggyEntity,
+			RepoURL:    src.RepoURL,
+			CommitSHA:  src.Commit,
+			BaseBranch: src.BaseBranch,
+			BuggyImage: buggyImage,
+			ErrorLogs:  errorLogs,
+			StartedAt:  fp.now(),
+		},
+		cancel: cancel,
+	}
+	fp.ds.mu.Lock()
+	if _, running := fp.ds.active[inc.ID]; running {
+		fp.ds.mu.Unlock()
+		log.Printf("fix-pipeline[%s]: a fix is already running for this incident", inc.ID)
+		return
+	}
+	if ds, ok := fp.store.(store.DeferredFixStore); ok {
+		pending, err := ds.ListDeferredFixes(ctx)
+		if err != nil {
+			fp.ds.mu.Unlock()
+			log.Printf("fix-pipeline[%s]: check pending fixes: %v", inc.ID, err)
+			return
+		}
+		for _, d := range pending {
+			if d.IncidentID == inc.ID {
+				fp.ds.mu.Unlock()
+				log.Printf("fix-pipeline[%s]: a deferred fix is already pending for this incident", inc.ID)
+				return
+			}
+		}
+	}
+	fp.ds.active[inc.ID] = x
+	fp.ds.mu.Unlock()
+	defer func() {
+		fp.ds.mu.Lock()
+		delete(fp.ds.active, inc.ID)
+		fp.ds.mu.Unlock()
+		fp.wakeDeferred()
+	}()
+
+	if fp.store != nil {
+		fp.captureBaseline(&x.job)
+		x.job.PreviousImages = fp.previousImages(ctx, x.job)
+	}
+	fp.execute(runCtx, x, src)
+	if !x.deferred && !x.terminal {
+		var stop *deferredStop
+		if errors.As(context.Cause(runCtx), &stop) {
+			fp.recordStop(ctx, x.job, stop)
+		}
+	}
+}
+
+func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolver.ResolvedSource) {
+	inc := x.job.Incident
+	errorLogs := x.job.ErrorLogs
+	if x.resumed {
+		incCopy := inc
+		if latest, err := fp.store.GetIncident(context.WithoutCancel(ctx), inc.ID); err == nil {
+			incCopy = latest
+		}
+		inc = incCopy
+		stop, err := fp.deferredStopReason(context.WithoutCancel(ctx), x.job)
+		if err != nil {
+			x.detail = fmt.Sprintf("could not verify incident relevance: %v", err)
+			return
+		}
+		if stop != nil {
+			fp.recordStop(ctx, x.job, stop)
+			x.terminal = true
+			return
+		}
+	}
+
 	baseDir, err := os.MkdirTemp("", "sentinel-base-*")
 	if err != nil {
 		log.Printf("fix-pipeline[%s]: mkdir base: %v", inc.ID, err)
@@ -109,6 +185,7 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 
 	if err := gitCloneAndCheckout(ctx, src.RepoURL, src.Commit, baseDir); err != nil {
 		log.Printf("fix-pipeline[%s]: clone failed: %v", inc.ID, err)
+		x.detail = fmt.Sprintf("clone failed: %v", err)
 		if fp.ledger != nil {
 			_, _ = fp.ledger.Record(ctx, inc.ID, "fix_pipeline", "clone_failed", map[string]string{"error": err.Error()})
 		}
@@ -129,10 +206,15 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 	if fp.budget != nil {
 		maxTok, maxUSD := fp.budget.Limits()
 		incidentBudget = llm.NewBudgetTracker(maxTok, maxUSD)
+		incidentBudget.RestoreUsage(x.job.UsedTokens, x.job.UsedUSD)
+		x.budget = incidentBudget
+		if x.resumed {
+			incidentBudget.OnUsage(func() { fp.persistRunningBudget(ctx, x) })
+		}
 	}
 	ctx = llm.WithBudget(ctx, incidentBudget)
 
-	for deferred := 0; deferred <= fp.maxDeferredRetries; deferred++ {
+	for deferred := 0; deferred < 1; deferred++ {
 		if bErr := incidentBudget.Check(); bErr != nil {
 			fp.recordBudgetExceeded(ctx, inc, bErr)
 			return
@@ -192,6 +274,10 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 				Timeout:        2 * time.Minute,
 			})
 			if jErr != nil {
+				if errors.As(jErr, &exhaustedErr) {
+					log.Printf("fix-pipeline[%s]: all LLM endpoints exhausted during judgment: %v", inc.ID, exhaustedErr)
+					break
+				}
 				log.Printf("fix-pipeline[%s]: attempt %d judge error: %v", inc.ID, attempt, jErr)
 				feedback = "judge error: " + jErr.Error()
 				continue
@@ -231,57 +317,26 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 			break
 		}
 		if exhaustedErr != nil {
-			nextRetry := exhaustedErr.NextRetryAt.UTC()
-			statusMsg := fmt.Sprintf("fix skipped: all LLM endpoints rate-limited, next retry at %s", nextRetry.Format(time.RFC3339))
-			saveCtx := context.WithoutCancel(ctx)
-			if latest, gErr := fp.store.GetIncident(saveCtx, inc.ID); gErr == nil {
-				latest.FixStatus = statusMsg
-				latest.FixNextRetryAt = &nextRetry
-				latest.UpdatedAt = time.Now().UTC()
-				_ = fp.store.SaveIncident(saveCtx, latest)
-			}
-			if fp.ledger != nil {
-				_, _ = fp.ledger.Record(saveCtx, inc.ID, "fix_pipeline", "fix_skipped_rate_limited", map[string]any{
-					"status":        statusMsg,
-					"next_retry_at": nextRetry,
-					"reasons":       exhaustedErr.Reasons,
-					"deferred_pass": deferred,
-				})
-			}
-			_ = fp.notifier.Notify(saveCtx, notify.Event{
-				Title:      "Fix skipped: all LLM endpoints rate-limited",
-				Severity:   inc.Severity,
-				IncidentID: inc.ID,
-				EntityID:   inc.EntityID,
-				State:      inc.State,
-				Summary:    statusMsg,
-			})
-			if deferred >= fp.maxDeferredRetries {
-				log.Printf("fix-pipeline[%s]: deferred retry cap (%d) reached; %s", inc.ID, fp.maxDeferredRetries, statusMsg)
-				return
-			}
-			wait := time.Until(nextRetry)
-			if wait < 0 {
-				wait = 0
-			}
-			log.Printf("fix-pipeline[%s]: scheduling deferred retry %d/%d in %v (%s)", inc.ID, deferred+1, fp.maxDeferredRetries, wait, statusMsg)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(wait):
-				continue
-			}
+			// Sanitize the persisted copy; the current execution already used the original logs.
+			x.job.ErrorLogs = redact.Text(x.job.ErrorLogs)
+			fp.deferFix(ctx, x, exhaustedErr)
+			return
 		}
 
 		log.Printf("fix-pipeline[%s]: all %d attempts rejected by Judge; no PR opened", inc.ID, fp.maxTries)
+		x.detail = fmt.Sprintf("all %d attempts failed or were rejected by the judge", fp.maxTries)
 		return
 	}
 
 	if !finalJudgment.Approved {
 		return
 	}
+	if !fp.checkDeferredBeforePublishing(ctx, x) {
+		return
+	}
 
 	if fp.forge == nil {
+		x.detail = "approved without forge"
 		return
 	}
 	owner, repo, err := parseGitHubOwnerRepo(src.RepoURL)
@@ -346,6 +401,7 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 		latest.VerificationTier = finalJudgment.Tier
 		latest.FixStatus = "pr_opened"
 		latest.FixNextRetryAt = nil
+		latest.FixDeferralExpiresAt = nil
 		latest.UpdatedAt = time.Now().UTC()
 		_ = fp.store.SaveIncident(saveCtx, latest)
 	}
@@ -479,6 +535,8 @@ func (fp *FixPipeline) recordBudgetExceeded(ctx context.Context, inc core.Incide
 	if fp.store != nil {
 		if latest, gErr := fp.store.GetIncident(saveCtx, inc.ID); gErr == nil {
 			latest.FixStatus = statusMsg
+			latest.FixNextRetryAt = nil
+			latest.FixDeferralExpiresAt = nil
 			latest.UpdatedAt = time.Now().UTC()
 			_ = fp.store.SaveIncident(saveCtx, latest)
 		}

@@ -67,6 +67,8 @@ func New(st store.Store, led *ledger.Ledger, g *graph.Graph, reg *plugin.Registr
 	s.mux.HandleFunc("GET /api/v1/incidents/{id}", s.handleGetIncident)
 	s.mux.HandleFunc("POST /api/v1/incidents/{id}/approve", s.handleApproveIncident)
 	s.mux.HandleFunc("POST /api/v1/incidents/{id}/undo", s.handleUndoIncident)
+	s.mux.HandleFunc("POST /api/v1/incidents/{id}/resolve-without-code-fix", s.handleResolveWithoutCodeFix)
+	s.mux.HandleFunc("GET /api/v1/deferred-fixes", s.handleDeferredFixes)
 	s.mux.HandleFunc("GET /api/v1/entities", s.handleListEntities)
 	s.mux.HandleFunc("GET /api/v1/changes", s.handleListChanges)
 	s.mux.HandleFunc("GET /api/v1/actions", s.handleListActions)

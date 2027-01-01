@@ -118,7 +118,17 @@ func (e *Engine) WithLogFetcher(f LogFetcher) *Engine {
 
 func (e *Engine) WithFixPipeline(fp *FixPipeline) *Engine {
 	e.fixPipeline = fp
+	if fp != nil && e.graph != nil {
+		fp.WithEntityLookup(e.graph.GetEntity)
+	}
 	return e
+}
+
+// StartDeferredFixes starts durable deferred fix scheduling for this engine.
+func (e *Engine) StartDeferredFixes(ctx context.Context) {
+	if e.fixPipeline != nil {
+		e.fixPipeline.StartDeferredRetries(ctx)
+	}
 }
 
 func (e *Engine) WithVerificationConfig(cfg config.VerificationConfig) *Engine {
@@ -145,6 +155,9 @@ func (e *Engine) WithCooldown(d time.Duration) *Engine {
 // Close cancels any in-flight verification goroutines and waits for them to exit.
 func (e *Engine) Close() error {
 	e.stopOnce.Do(func() { close(e.stopCh) })
+	if e.fixPipeline != nil {
+		e.fixPipeline.StopDeferredRetries()
+	}
 	e.wg.Wait()
 	return nil
 }

@@ -148,13 +148,18 @@ func TestLiveFix_RealGroqLLMAndRealGitHubPR(t *testing.T) {
 					if inc.PRURL != "" {
 						goto prFound
 					}
+					// The production scheduler may wait hours for quota; this live test has its own short deadline.
+					if strings.HasPrefix(inc.FixStatus, "waiting for LLM quota until ") && inc.FixNextRetryAt != nil && inc.FixNextRetryAt.After(deadline) {
+						t.Fatalf("live fix blocked by LLM quota: %s, which is after this test's deadline %s",
+							inc.FixStatus, deadline.UTC().Format(time.RFC3339))
+					}
 				}
 			}
 		}
 		time.Sleep(3 * time.Second)
 	}
-	t.Fatalf("timed out waiting for Sentinel to open a real PR for %s; last incident state=%s ver=%+v tier=%s",
-		targetID, finalInc.State, finalInc.Verification, finalInc.VerificationTier)
+	t.Fatalf("timed out waiting for Sentinel to open a real PR for %s; last incident state=%s ver=%+v tier=%s fix_status=%q",
+		targetID, finalInc.State, finalInc.Verification, finalInc.VerificationTier, finalInc.FixStatus)
 
 prFound:
 	t.Logf("REAL PR OPENED BY SENTINEL: %s (tier=%s, incident=%s)", finalInc.PRURL, finalInc.VerificationTier, finalInc.ID)

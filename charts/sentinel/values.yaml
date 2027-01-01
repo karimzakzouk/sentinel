@@ -68,6 +68,18 @@ llm:
   # Short-cooldown in-call wait when every endpoint is cooling (e.g. TPM refill). 0 disables.
   maxInCallWait: 25s
   maxInCallWaits: 3
+  # Durable retries when every LLM endpoint is rate-limited. Retries persist until quota returns,
+  # the incident becomes irrelevant, or maxAge (measured from the first deferral) is reached.
+  deferredRetry:
+    maxAge: 24h
+    pollInterval: 10s
+    retryTimeout: 5m
+    # Used only when an exhausted error carries no future cooldown time.
+    fallbackDelay: 1m
+    supersedingChangeKinds:
+      - rollout
+      - gitops_sync
+      - deploy
 
 forge:
   provider: github

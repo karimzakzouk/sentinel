@@ -41,6 +41,21 @@ data:
       daily_max_usd: {{ .Values.llm.dailyMaxUSD | default 0 }}
       max_in_call_wait: {{ if hasKey .Values.llm "maxInCallWait" }}{{ .Values.llm.maxInCallWait | quote }}{{ else }}"25s"{{ end }}
       max_in_call_waits: {{ if hasKey .Values.llm "maxInCallWaits" }}{{ .Values.llm.maxInCallWaits }}{{ else }}3{{ end }}
+      deferred_retry:
+        max_age: {{ ((.Values.llm.deferredRetry | default dict).maxAge | default "24h") | quote }}
+        poll_interval: {{ ((.Values.llm.deferredRetry | default dict).pollInterval | default "10s") | quote }}
+        retry_timeout: {{ ((.Values.llm.deferredRetry | default dict).retryTimeout | default "5m") | quote }}
+        fallback_delay: {{ ((.Values.llm.deferredRetry | default dict).fallbackDelay | default "1m") | quote }}
+        superseding_change_kinds:
+          {{- with (.Values.llm.deferredRetry | default dict).supersedingChangeKinds }}
+          {{- range . }}
+          - {{ . | quote }}
+          {{- end }}
+          {{- else }}
+          - "rollout"
+          - "gitops_sync"
+          - "deploy"
+          {{- end }}
     sandbox:
       driver: {{ ((.Values.sandbox).driver | default "local") | quote }}
       image: {{ ((.Values.sandbox).image | default "") | quote }}

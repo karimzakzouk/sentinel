@@ -88,6 +88,10 @@ CREATE TABLE IF NOT EXISTS llm_spend (
 	usd REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_llm_spend_time ON llm_spend(spent_at);
+CREATE TABLE IF NOT EXISTS deferred_fixes (
+	incident_id TEXT PRIMARY KEY,
+	payload_json TEXT NOT NULL
+);
 `
 
 // SQLiteStore is the zero-dependency embedded SQLite Store implementation.

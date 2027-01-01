@@ -109,7 +109,7 @@ func main() {
 		Run:   func(_ *cobra.Command, _ []string) { fmt.Println("sentinel", version) },
 	}
 
-	root.AddCommand(serveCmd, verifyLedgerCmd, policyCheckCmd, versionCmd)
+	root.AddCommand(serveCmd, verifyLedgerCmd, policyCheckCmd, versionCmd, newIncidentsCommand(&cfgPath))
 	if err := root.Execute(); err != nil {
 		os.Exit(1)
 	}
@@ -223,7 +223,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 		if cfg.Forge.TokenEnv != "" && os.Getenv(cfg.Forge.TokenEnv) != "" {
 			fg = forge.NewHTTPClient(cfg.Forge)
 		}
-		eng.WithFixPipeline(engine.NewFixPipeline(res, fa, jdg, fg, cfg.Forge, st, led, not, llmBudget).WithEndpointReporter(llmHTTP).WithDailyCap(llmDailyCap))
+		eng.WithFixPipeline(engine.NewFixPipeline(res, fa, jdg, fg, cfg.Forge, st, led, not, llmBudget).WithEndpointReporter(llmHTTP).WithDailyCap(llmDailyCap).WithDeferredRetry(cfg.LLM.DeferredRetry))
 	}
 
 	g.OnSignal(func(sCtx context.Context, s core.Signal) {
@@ -258,6 +258,8 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 		prob.Start(ctx, g, cfg.Probes)
 		log.Printf("prober active with %d configured target(s)", len(cfg.Probes))
 	}
+
+	eng.StartDeferredFixes(ctx)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,

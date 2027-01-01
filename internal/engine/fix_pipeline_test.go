@@ -153,8 +153,7 @@ func TestFixPipeline_AllEndpointsExhaustedRecordsStateNotifiesAndRetries(t *test
 		"prod/demo": {RepoURL: "file://" + repoDir, BaseBranch: "main"},
 	})
 	fp := engine.NewFixPipeline(res, fixagent.New(client, led, 6), judge.New(sandbox.NewLocal(), led), nil, config.ForgeConfig{}, st, led, not, budget).
-		WithEndpointReporter(client).
-		WithMaxDeferredRetries(1)
+		WithEndpointReporter(client)
 
 	ent := core.Entity{
 		ID:    "k8s://prod/deployment/demo",
@@ -167,11 +166,26 @@ func TestFixPipeline_AllEndpointsExhaustedRecordsStateNotifiesAndRetries(t *test
 	}
 	fp.Run(ctx, inc, ent, "demo:v2", "panic: runtime error: invalid memory address or nil pointer dereference")
 
+	// The incident records the waiting state before the deferred retry runs.
+	waiting, err := st.GetIncident(ctx, inc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(waiting.FixStatus, "waiting for LLM quota until ") || waiting.FixNextRetryAt == nil {
+		t.Fatalf("expected waiting state, got status=%q next=%v", waiting.FixStatus, waiting.FixNextRetryAt)
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-time.After(time.Until(*waiting.FixNextRetryAt)):
+	}
+	fp.ProcessDeferredFixes(ctx)
+
 	// 1. Verify rate-limit notification was sent on exhaustion.
 	evs := not.Events()
 	foundNotif := false
 	for _, ev := range evs {
-		if strings.Contains(ev.Summary, "fix skipped: all LLM endpoints rate-limited, next retry at") {
+		if strings.HasPrefix(ev.Summary, "waiting for LLM quota until ") {
 			foundNotif = true
 		}
 	}
@@ -197,13 +211,13 @@ func TestFixPipeline_AllEndpointsExhaustedRecordsStateNotifiesAndRetries(t *test
 		t.Fatalf("expected ledger to record both fix_skipped_rate_limited (%v) and deferred judgment_approved (%v)", sawSkipped, sawApproved)
 	}
 
-	// 3. Verify incident recorded FixStatus + FixNextRetryAt during exhaustion.
+	// 3. The completed deferred retry clears the waiting schedule.
 	gotInc, err := st.GetIncident(ctx, inc.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(gotInc.FixStatus, "fix skipped: all LLM endpoints rate-limited, next retry at") || gotInc.FixNextRetryAt == nil {
-		t.Fatalf("expected incident FixStatus & FixNextRetryAt set, got status=%q next=%v", gotInc.FixStatus, gotInc.FixNextRetryAt)
+	if gotInc.FixStatus != "fix approved: no forge configured to open a pull request" || gotInc.FixNextRetryAt != nil {
+		t.Fatalf("expected completed deferred retry, got status=%q next=%v", gotInc.FixStatus, gotInc.FixNextRetryAt)
 	}
 }
 
