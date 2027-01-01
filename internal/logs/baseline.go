@@ -184,6 +184,9 @@ func StableSignatureFromTemplate(tmpl string) string {
 	if strings.TrimSpace(tmpl) == "" {
 		return ""
 	}
+	if diag := quotedDiagnosticSignature(tmpl); diag != "" {
+		return diag
+	}
 	// If the template carries a structured error field (e.g. "err=gaierror: ..." or "error=timed out"),
 	// prefer its wildcard-free diagnostic value over surrounding log tags or request IDs.
 	if m := reStructuredErrField.FindStringSubmatch(tmpl); len(m) == 2 {
@@ -304,4 +307,35 @@ func ExtractSignatureFromLogs(logText string) string {
 		return ""
 	}
 	return StableSignatureFromTemplate(byID[bestID].tmpl)
+}
+
+// quotedDiagnosticSignature returns a structured-log diagnostic field (msg/error/err/message)
+// when the template carries one. The longest wildcard-free chunk is often request metadata
+// (path, query fields) rather than the failure itself, which makes a correct reproduction
+// look like the wrong failure.
+func quotedDiagnosticSignature(tmpl string) string {
+	lower := strings.ToLower(tmpl)
+	best := ""
+	for _, key := range []string{"msg=\"", "error=\"", "err=\"", "message=\""} {
+		idx := strings.Index(lower, key)
+		if idx < 0 {
+			continue
+		}
+		rest := tmpl[idx:]
+		end := strings.IndexByte(rest[len(key):], '"')
+		if end < 0 {
+			continue
+		}
+		field := strings.TrimSpace(rest[:len(key)+end+1])
+		if len(field) > len(best) {
+			best = field
+		}
+	}
+	if len(best) < 12 {
+		return ""
+	}
+	if len(best) > 120 {
+		best = strings.TrimSpace(best[:120])
+	}
+	return best
 }

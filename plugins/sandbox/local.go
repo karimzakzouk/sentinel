@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/karimzakzouk/sentinel/pkg/core"
@@ -40,6 +41,22 @@ func (l *LocalSandbox) Run(ctx context.Context, req core.SandboxRunRequest) (cor
 	cmd := exec.CommandContext(runCtx, req.Command[0], req.Command[1:]...)
 	cmd.Dir = req.RepoDir
 	cmd.Env = scrubbedEnv(req.Env)
+	// Put the command in its own process group so a timeout kills grandchildren
+	// (for example a server spawned by a test). Killing only the direct child
+	// leaves those processes holding stdout/stderr pipes, and Wait can block
+	// until the parent context expires.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if err != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
