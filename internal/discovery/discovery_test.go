@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/karimzakzouk/sentinel/internal/ledger"
+	"github.com/karimzakzouk/sentinel/internal/llm"
 	"github.com/karimzakzouk/sentinel/internal/store"
 	"github.com/karimzakzouk/sentinel/pkg/core"
 	"github.com/karimzakzouk/sentinel/pkg/plugin"
-	"github.com/karimzakzouk/sentinel/internal/llm"
 	"github.com/karimzakzouk/sentinel/plugins/sandbox"
 )
 
@@ -20,8 +20,8 @@ func makeGoRepo(t *testing.T, extraFiles map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
 	files := map[string]string{
-		"go.mod": "module example.com/disc\n\ngo 1.24\n",
-		"calc.go": "package disc\nfunc Add(a, b int) int { return a + b }\n",
+		"go.mod":       "module example.com/disc\n\ngo 1.24\n",
+		"calc.go":      "package disc\nfunc Add(a, b int) int { return a + b }\n",
 		"calc_test.go": "package disc\nimport \"testing\"\nfunc TestAdd1(t *testing.T) { if Add(1,2) != 3 { t.Fatal() } }\nfunc TestAdd2(t *testing.T) { if Add(2,3) != 5 { t.Fatal() } }\n",
 	}
 	for k, v := range extraFiles {
@@ -137,9 +137,9 @@ type countingSandbox struct {
 	runs  int
 }
 
-func (c *countingSandbox) Info() plugin.PluginInfo      { return c.inner.Info() }
+func (c *countingSandbox) Info() plugin.PluginInfo          { return c.inner.Info() }
 func (c *countingSandbox) Health(ctx context.Context) error { return c.inner.Health(ctx) }
-func (c *countingSandbox) Close() error                 { return c.inner.Close() }
+func (c *countingSandbox) Close() error                     { return c.inner.Close() }
 func (c *countingSandbox) Run(ctx context.Context, req core.SandboxRunRequest) (core.SandboxRunResult, error) {
 	c.runs++
 	return c.inner.Run(ctx, req)

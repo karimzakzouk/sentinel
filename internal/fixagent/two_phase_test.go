@@ -63,9 +63,9 @@ func tcJSON(id, name string, args map[string]any) llm.ToolCall {
 
 func TestTwoPhase_ReproFeedbackAndStructuralTestProtection(t *testing.T) {
 	ws := initGitWorkspace(t, map[string]string{
-		"go.mod":              "module demo\n\ngo 1.24\n",
-		"calc/calc.go":        "package calc\nfunc Div(a, b int) int {\n\treturn a / b\n}\n",
-		"calc/calc_test.go":   "package calc\nimport \"testing\"\nfunc TestDiv(t *testing.T) { if Div(4, 2) != 2 { t.Fatal() } }\n",
+		"go.mod":            "module demo\n\ngo 1.24\n",
+		"calc/calc.go":      "package calc\nfunc Div(a, b int) int {\n\treturn a / b\n}\n",
+		"calc/calc_test.go": "package calc\nimport \"testing\"\nfunc TestDiv(t *testing.T) { if Div(4, 2) != 2 { t.Fatal() } }\n",
 	})
 
 	reproRun := 0

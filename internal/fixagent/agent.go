@@ -37,9 +37,9 @@ type ReproPathResolver func(repoDir, reproPath, content string) string
 
 // FixRequest contains the redacted incident context and isolated workspace for the Fix Agent.
 type FixRequest struct {
-	IncidentID      string
-	WorkspaceDir    string // isolated git working tree; Fix Agent has ZERO cluster-write tools
-	RootCauseDefect string
+	IncidentID           string
+	WorkspaceDir         string // isolated git working tree; Fix Agent has ZERO cluster-write tools
+	RootCauseDefect      string
 	ErrorLogs            string
 	ErrorSignature       string
 	TriggerChangeSummary string // optional blamed change summary from change tracking
@@ -261,6 +261,15 @@ func (a *Agent) runReproPhase(ctx context.Context, absWS string, req FixRequest,
 				}
 				if req.ReproPathResolver != nil {
 					normPath = req.ReproPathResolver(absWS, normPath, content)
+				}
+				// If the proposed name does not follow the repository's own test-file naming
+				// convention (learned from its existing test files), the test runner silently
+				// ignores the file and the suite passes. Rename it to match that convention.
+				if conformed := conformReproTestName(normPath, req.FrozenTestFiles); conformed != normPath {
+					if _, err := safeJoin(absWS, conformed); err == nil && !req.FrozenTestFiles[conformed] && !isTrackedGitFile(absWS, conformed) {
+						log.Printf("fixagent[%s] repro path %s does not match existing test-file naming; using %s", req.IncidentID, normPath, conformed)
+						normPath = conformed
+					}
 				}
 				if req.FrozenTestFiles[normPath] || isTrackedGitFile(absWS, normPath) {
 					msg := fmt.Sprintf("path %q is an existing repository file; you MUST choose a NEW test file path (e.g. %s)", normPath, suggestNewReproPath(normPath))

@@ -267,27 +267,6 @@ func discoverImplicatedFiles(absWS string, repoFiles []string, frozenTests map[s
 			}
 		}
 	}
-	if false && len(out) < maxImplicated {
-		for _, m := range reQuotedLiteral.FindAllStringSubmatch(evidence, -1) {
-			lit := strings.TrimSpace(m[1])
-			if len(lit) < 12 {
-				continue
-			}
-			for _, f := range repoFiles {
-				if frozenTests[f] || seen[f] || len(out) >= maxImplicated {
-					continue
-				}
-				raw, err := os.ReadFile(filepath.Join(absWS, filepath.FromSlash(f)))
-				if err != nil || len(raw) > 256*1024 {
-					continue
-				}
-				if idx := strings.Index(string(raw), lit); idx >= 0 {
-					lineNum := 1 + strings.Count(string(raw)[:idx], "\n")
-					add(f, lineNum)
-				}
-			}
-		}
-	}
 	return out
 }
 
