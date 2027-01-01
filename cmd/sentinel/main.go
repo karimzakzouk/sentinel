@@ -14,6 +14,7 @@ import (
 	"github.com/karimzakzouk/sentinel/internal/api"
 	"github.com/karimzakzouk/sentinel/internal/config"
 	"github.com/karimzakzouk/sentinel/internal/detect"
+	"github.com/karimzakzouk/sentinel/internal/discovery"
 	"github.com/karimzakzouk/sentinel/internal/engine"
 	"github.com/karimzakzouk/sentinel/internal/fixagent"
 	"github.com/karimzakzouk/sentinel/internal/forge"
@@ -33,8 +34,8 @@ import (
 	k8splugin "github.com/karimzakzouk/sentinel/plugins/kubernetes"
 	"github.com/karimzakzouk/sentinel/plugins/prober"
 	"github.com/karimzakzouk/sentinel/plugins/sandbox"
-	"github.com/karimzakzouk/sentinel/internal/discovery"
 	"github.com/spf13/cobra"
+	k8sdiscovery "k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	k8s "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -173,6 +174,14 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 		if dc, dErr := dynamic.NewForConfig(restCfg); dErr == nil {
 			dynClient = dc
 		}
+	}
+	if restErr == nil {
+		var discClient k8sdiscovery.DiscoveryInterface
+		if dc, dErr := k8sdiscovery.NewDiscoveryClientForConfig(restCfg); dErr == nil {
+			discClient = dc
+		}
+		discoveredAdapters, userAdapterCRs := gitops.DiscoverAdapters(ctx, discClient, dynClient)
+		adapters = gitops.MergeAdapters(userAdapterCRs, discoveredAdapters, adapters)
 	}
 	goEng := gitops.NewEngine(adapters, patcher)
 
