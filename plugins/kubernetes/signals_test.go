@@ -124,3 +124,49 @@ func TestSignals_ObservedWaitingAndRolloutShutdownAndDrainBaseline(t *testing.T)
 		t.Fatalf("expected learned Drain new_template SignalLogError without English regex, got %+v", afterSigs)
 	}
 }
+
+func TestEvaluatePodLogLines_RustPanicColdStartDoesNotPoisonBaseline(t *testing.T) {
+	ctx := context.Background()
+	g := graph.New(nil)
+	var mu sync.Mutex
+	var sigs []core.Signal
+	g.OnSignal(func(_ context.Context, s core.Signal) {
+		mu.Lock()
+		sigs = append(sigs, s)
+		mu.Unlock()
+	})
+
+	kp := k8splugin.New(fake.NewSimpleClientset(), "prod")
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "search-api-pod",
+			Namespace:       "prod",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "search-api-rs", UID: types.UID("rs-1")}},
+		},
+	}
+
+	// Cold-start Rust tokio panic must emit SignalLogError immediately and NOT poison the baseline.
+	rustPanic := "thread 'tokio-runtime-worker' panicked at src/handlers.rs:18:32: called Option::unwrap() on a None value\n"
+	kp.EvaluatePodLogLines(ctx, g, pod, rustPanic, time.Now().UTC())
+	mu.Lock()
+	coldCount := len(sigs)
+	mu.Unlock()
+	if coldCount != 1 || sigs[0].Kind != core.SignalLogError {
+		t.Fatalf("expected cold-start SignalLogError for Rust panic, got %+v", sigs)
+	}
+
+	// Warm up baseline with 3 healthy windows, then re-emit the Rust panic -> must still be caught as new_template!
+	for i := 0; i < 3; i++ {
+		kp.EvaluatePodLogLines(ctx, g, pod, `{"level":"INFO","message":"search-api listening"}`+"\n", time.Now().UTC())
+	}
+	mu.Lock()
+	beforeReturn := len(sigs)
+	mu.Unlock()
+	kp.EvaluatePodLogLines(ctx, g, pod, rustPanic, time.Now().UTC())
+	mu.Lock()
+	afterReturn := sigs[beforeReturn:]
+	mu.Unlock()
+	if len(afterReturn) != 1 || afterReturn[0].Labels["anomaly_reason"] != "new_template" {
+		t.Fatalf("expected Rust panic to still fire as new_template after baseline warmup (no poisoning), got %+v", afterReturn)
+	}
+}

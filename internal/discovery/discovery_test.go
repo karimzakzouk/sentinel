@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/karimzakzouk/sentinel/internal/store"
 	"github.com/karimzakzouk/sentinel/pkg/core"
 	"github.com/karimzakzouk/sentinel/pkg/plugin"
+	"github.com/karimzakzouk/sentinel/internal/llm"
 	"github.com/karimzakzouk/sentinel/plugins/sandbox"
 )
 
@@ -176,5 +178,52 @@ func TestDiscover_CacheHitAndInvalidationOnEvidenceChange(t *testing.T) {
 	}
 	if sb.runs <= runsAfterFirst {
 		t.Fatalf("expected re-discovery after evidence change, sandbox runs did not increase")
+	}
+}
+
+type stubDiscoveryLLM struct {
+	lastPrompt string
+	reply      string
+}
+
+func (s *stubDiscoveryLLM) Name() string { return "stub-discovery" }
+func (s *stubDiscoveryLLM) Chat(_ context.Context, req llm.ChatRequest) (llm.ChatResponse, error) {
+	var b strings.Builder
+	for _, m := range req.Messages {
+		b.WriteString(m.Content)
+		b.WriteString("\n")
+	}
+	s.lastPrompt = b.String()
+	return llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, Content: s.reply}}, nil
+}
+
+func TestDiscover_MinimalRepoViaIndependentLLM(t *testing.T) {
+	repo := t.TempDir()
+	// Minimal Go repo: ONLY go.mod, source, and _test.go — no Makefile, no CI workflow.
+	_ = os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/minimal\n\ngo 1.24\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "calc.go"), []byte("package minimal\nfunc Add(a, b int) int { return a + b }\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "calc_test.go"), []byte("package minimal\nimport \"testing\"\nfunc TestAdd(t *testing.T){ if Add(1,2)!=3 { t.Fatal() } }\n"), 0o644)
+
+	bundle, err := GatherEvidence(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bundle.FileTree) < 3 || len(bundle.TestFiles) != 1 || bundle.TestFiles[0] != "calc_test.go" {
+		t.Fatalf("expected FileTree and TestFiles to capture calc_test.go, got tree=%v tests=%v", bundle.FileTree, bundle.TestFiles)
+	}
+
+	prov := &stubDiscoveryLLM{
+		reply: `{"candidates":[{"test_command":["go","test","-v","./..."],"cited_files":["go.mod","calc_test.go"],"rationale":"idiomatic Go test suite"}]}`,
+	}
+	d := New(sandbox.NewLocal(), prov, nil)
+	recipe, err := d.Discover(context.Background(), "inc-min", "repo-min", repo, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prov.lastPrompt, "go.mod") || !strings.Contains(prov.lastPrompt, "calc_test.go") {
+		t.Fatalf("expected discovery LLM prompt to include file tree, go.mod, and calc_test.go; got:\n%s", prov.lastPrompt)
+	}
+	if !recipe.Verified || recipe.BaselineTestCount != 1 || recipe.Source != "llm_discovery" {
+		t.Fatalf("expected verified LLM-discovered recipe with 1 baseline test, got %+v", recipe)
 	}
 }

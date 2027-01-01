@@ -15,7 +15,7 @@ var (
 	reIP        = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
 	reHex       = regexp.MustCompile(`\b0x[0-9a-fA-F]+\b`)
 	reNumber    = regexp.MustCompile(`\b\d+(?:\.\d+)?\b`)
-	reErrorLine = regexp.MustCompile(`(?i)(\b(panic|fatal|error|exception|nil pointer|nullpointer|traceback|segfault|oom|exit code [1-9])\b|[a-z]+(exception|error)\b)`)
+	reErrorLine = regexp.MustCompile(`(?i)(\b(panic(?:k?ed|s)?|fatal|error|exception|nil pointer|nullpointer|traceback|segfault|oom|exit code [1-9])\b|[a-z]+(exception|error)\b)`)
 )
 
 // TemplateResult is the normalized Drain log template for a log line.

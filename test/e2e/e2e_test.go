@@ -19,6 +19,7 @@ import (
 	"github.com/karimzakzouk/sentinel/internal/actor"
 	"github.com/karimzakzouk/sentinel/internal/config"
 	"github.com/karimzakzouk/sentinel/internal/detect"
+	"github.com/karimzakzouk/sentinel/internal/discovery"
 	"github.com/karimzakzouk/sentinel/internal/engine"
 	"github.com/karimzakzouk/sentinel/internal/fixagent"
 	"github.com/karimzakzouk/sentinel/internal/graph"
@@ -667,7 +668,36 @@ func TestE2E_I_FixAgentAndAntiGamingJudge(t *testing.T) {
 
 	llmClient := llm.NewHTTPClient(config.LLMConfig{Provider: "openai", BaseURL: fakeLLM.URL, Model: "test-double"}, llm.NewBudgetTracker(50000, 1.0))
 	agent := fixagent.New(llmClient, nil, 6)
-	jdg := judge.New(sandbox.NewLocal(), nil)
+	// Independent test-discovery LLM (separate from fix agent; verifies it sees file tree + go.mod + billing_test.go and ZERO incident/patch details).
+	discServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct{ Role, Content string } `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		joined := ""
+		for _, m := range req.Messages {
+			joined += m.Content + "\n"
+		}
+		if !strings.Contains(joined, "go.mod") || !strings.Contains(joined, "billing_test.go") {
+			http.Error(w, "missing go.mod or billing_test.go in discovery evidence", http.StatusBadRequest)
+			return
+		}
+		if strings.Contains(joined, "nil deref") || strings.Contains(joined, "nil pointer") {
+			http.Error(w, "incident details leaked into independent discovery prompt", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{
+				"role":    "assistant",
+				"content": `{"candidates":[{"test_command":["go","test","-v","./..."],"cited_files":["go.mod","billing_test.go"],"rationale":"Go module with *_test.go files"}]}`,
+			}}},
+		})
+	}))
+	defer discServer.Close()
+	discLLM := llm.NewHTTPClient(config.LLMConfig{Provider: "openai", BaseURL: discServer.URL, Model: "discovery-test-double"}, llm.NewBudgetTracker(50000, 1.0))
+	sb := sandbox.NewLocal()
+	jdg := judge.New(sb, nil).WithDiscoverer(discovery.New(sb, discLLM, nil))
 
 	// Run 1: Agent tampers with billing_test.go -> Judge MUST REJECT!
 	ws1 := t.TempDir()

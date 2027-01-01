@@ -1229,7 +1229,7 @@ func (p *Plugin) readPodLogsOpts(ctx context.Context, namespace, pod, container 
 	return clean, templates, nil
 }
 
-var reLogErrorLine = regexp.MustCompile(`(?i)(\b(ERROR|FATAL|CRITICAL|PANIC)\b|Exception:|Traceback \(most recent|Segmentation fault|NoMethodError|NullPointerException|FATAL ERROR|panic:|unhandled rejection|HTTP/1\.[01]" 5\d\d|\bstatus[=:]\s*5\d\d\b)`)
+var reLogErrorLine = regexp.MustCompile(`(?i)(\b(ERROR|FATAL|CRITICAL|PANIC(?:KED|S)?)\b|Exception:|Traceback \(most recent|Segmentation fault|NoMethodError|NullPointerException|FATAL ERROR|panic:|unhandled rejection|HTTP/1\.[01]" 5\d\d|\bstatus[=:]\s*5\d\d\b)`)
 
 // StartLogScanner periodically scans running pod logs across watched namespaces, mines Drain
 // templates on error lines, and emits SignalLogError signals so Sentinel detects runtime errors
@@ -1376,7 +1376,8 @@ func (p *Plugin) EvaluatePodLogLines(ctx context.Context, sink plugin.EventSink,
 
 	isNewRev := p.isPodNewRevision(pod)
 	ownerKey := p.podOwnerKey(pod)
-	anomalies, warmedUp := p.logBaseline.ObserveWindow(ownerKey, isNewRev, obsList)
+	// Never fold cold-start error windows into the healthy baseline (prevents panicking workloads from poisoning their own baseline).
+	anomalies, warmedUp := p.logBaseline.ObserveWindow(ownerKey, isNewRev || coldErrCount > 0, obsList)
 
 	if warmedUp {
 		if len(anomalies) == 0 {
