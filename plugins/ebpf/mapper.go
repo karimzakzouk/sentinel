@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/karimzakzouk/sentinel/pkg/core"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8s "k8s.io/client-go/kubernetes"
 )
@@ -26,8 +27,9 @@ type WorkloadMapper struct {
 	excludeNS map[string]bool
 	cacheTTL  time.Duration
 
-	mu    sync.RWMutex
-	cache map[string]cachedOwner
+	mu        sync.RWMutex
+	cache     map[string]cachedOwner
+	pathCache map[string]cachedPaths
 }
 
 func NewWorkloadMapper(client k8s.Interface, excludeNamespaces []string) *WorkloadMapper {
@@ -43,6 +45,7 @@ func NewWorkloadMapper(client k8s.Interface, excludeNamespaces []string) *Worklo
 		excludeNS: ex,
 		cacheTTL:  2 * time.Minute,
 		cache:     make(map[string]cachedOwner),
+		pathCache: make(map[string]cachedPaths),
 	}
 }
 
@@ -196,4 +199,103 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+type cachedPaths struct {
+	paths     map[string]bool
+	expiresAt time.Time
+}
+
+// DiscoveredProbePaths returns HTTP paths declared by the workload's own PodSpec
+// (readinessProbe, livenessProbe, startupProbe) and prometheus.io/path annotation so
+// health-check and scrape traffic is excluded from user-facing RPS and anomaly counts.
+func (m *WorkloadMapper) DiscoveredProbePaths(ctx context.Context, entityID core.EntityID) map[string]bool {
+	if m.client == nil || entityID == "" {
+		return nil
+	}
+	key := "paths:" + string(entityID)
+	now := time.Now()
+	m.mu.RLock()
+	if c, ok := m.pathCache[key]; ok && now.Before(c.expiresAt) {
+		m.mu.RUnlock()
+		return c.paths
+	}
+	m.mu.RUnlock()
+
+	ns, kind, name, ok := parseCanonicalEntityID(entityID)
+	if !ok {
+		return nil
+	}
+
+	paths := make(map[string]bool)
+	switch kind {
+	case "deployment":
+		if d, err := m.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{}); err == nil {
+			collectPodSpecProbePaths(&d.Spec.Template.Spec, d.Spec.Template.Annotations, paths)
+		}
+	case "statefulset":
+		if s, err := m.client.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{}); err == nil {
+			collectPodSpecProbePaths(&s.Spec.Template.Spec, s.Spec.Template.Annotations, paths)
+		}
+	case "daemonset":
+		if ds, err := m.client.AppsV1().DaemonSets(ns).Get(ctx, name, metav1.GetOptions{}); err == nil {
+			collectPodSpecProbePaths(&ds.Spec.Template.Spec, ds.Spec.Template.Annotations, paths)
+		}
+	case "pod":
+		if p, err := m.client.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{}); err == nil {
+			collectPodSpecProbePaths(&p.Spec, p.Annotations, paths)
+		}
+	}
+
+	m.mu.Lock()
+	if m.pathCache == nil {
+		m.pathCache = make(map[string]cachedPaths)
+	}
+	m.pathCache[key] = cachedPaths{paths: paths, expiresAt: now.Add(m.cacheTTL)}
+	m.mu.Unlock()
+	return paths
+}
+
+func collectPodSpecProbePaths(spec *corev1.PodSpec, annotations map[string]string, dst map[string]bool) {
+	if spec != nil {
+		for _, c := range spec.Containers {
+			for _, probe := range []*corev1.Probe{c.ReadinessProbe, c.LivenessProbe, c.StartupProbe} {
+				if probe != nil && probe.HTTPGet != nil && probe.HTTPGet.Path != "" {
+					dst[normalizeRoutePath(probe.HTTPGet.Path)] = true
+				}
+			}
+		}
+	}
+	if p := strings.TrimSpace(annotations["prometheus.io/path"]); p != "" {
+		dst[normalizeRoutePath(p)] = true
+	}
+}
+
+func normalizeRoutePath(p string) string {
+	p = strings.TrimSpace(p)
+	if idx := strings.IndexByte(p, '?'); idx >= 0 {
+		p = p[:idx]
+	}
+	if p == "" {
+		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if len(p) > 1 {
+		p = strings.TrimRight(p, "/")
+	}
+	return p
+}
+
+func parseCanonicalEntityID(id core.EntityID) (ns, kind, name string, ok bool) {
+	s := strings.TrimPrefix(string(id), "k8s://")
+	if s == string(id) {
+		return "", "", "", false
+	}
+	parts := strings.Split(s, "/")
+	if len(parts) != 3 {
+		return "", "", "", false
+	}
+	return parts[0], parts[1], parts[2], true
 }

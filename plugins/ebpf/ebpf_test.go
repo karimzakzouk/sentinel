@@ -15,6 +15,7 @@ import (
 	"github.com/karimzakzouk/sentinel/internal/verify"
 	"github.com/karimzakzouk/sentinel/pkg/core"
 	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -73,7 +74,7 @@ http_server_request_duration_seconds_bucket{instance="10.0.0.5:8080",http_reques
 	acc0 := make(map[string]*workloadAccum)
 	_, seeded := tracker.DeltaFromScrape("http://obi:8999/metrics", t0, samples, func(l map[string]string) (core.EntityID, string, string, bool) {
 		return mapper.Resolve(context.Background(), l)
-	}, acc0)
+	}, nil, acc0)
 	if !seeded || len(acc0) != 0 {
 		t.Fatalf("expected initial scrape to seed without emitting deltas")
 	}
@@ -84,7 +85,7 @@ http_server_request_duration_seconds_bucket{instance="10.0.0.5:8080",http_reques
 	acc1 := make(map[string]*workloadAccum)
 	dt, seeded := tracker.DeltaFromScrape("http://obi:8999/metrics", t0.Add(5*time.Second), ParsePrometheusText(body2), func(l map[string]string) (core.EntityID, string, string, bool) {
 		return mapper.Resolve(context.Background(), l)
-	}, acc1)
+	}, nil, acc1)
 	if seeded {
 		t.Fatalf("second scrape should not be marked seeded")
 	}
@@ -439,5 +440,77 @@ func TestEndToEndScrapeToDetectorAndVerifierEnrichment(t *testing.T) {
 	}
 	if snap.ObservedTrafficRPS <= 0 || len(snap.PreErrorSamples) == 0 || len(snap.PostErrorSamples) == 0 {
 		t.Fatalf("expected positive RPS and error samples, got %+v", snap)
+	}
+}
+
+type stubSelfTraffic struct {
+	rps   float64
+	paths []string
+}
+
+func (s stubSelfTraffic) OwnProbeRPS(core.EntityID) float64 { return s.rps }
+func (s stubSelfTraffic) MetricsPaths(core.EntityID) []string { return s.paths }
+
+func TestDiscoveredProbePathExclusionAndSelfProbeSubtraction(t *testing.T) {
+	kc := fake.NewSimpleClientset(&appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-silenced", Namespace: "bb-auto"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{"prometheus.io/path": "/custom-metrics"},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name: "app",
+						ReadinessProbe: &corev1.Probe{
+							ProbeHandler: corev1.ProbeHandler{
+								HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt(8081)},
+							},
+						},
+					}},
+				},
+			},
+		},
+	})
+
+	scrapeNum := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		scrapeNum++
+		n := scrapeNum * 10
+		fmt.Fprintf(w, `target_info{instance="10.0.0.9:8081",k8s_namespace_name="bb-auto",k8s_deployment_name="web-silenced"} 1`+"\n")
+		// Only kubelet readiness probe (/healthz), prometheus scrape (/custom-metrics), and prober (/stats) — zero user traffic!
+		fmt.Fprintf(w, `http_server_request_duration_seconds_count{instance="10.0.0.9:8081",http_request_method="GET",http_route="/healthz",http_response_status_code="200"} %d`+"\n", n)
+		fmt.Fprintf(w, `http_server_request_duration_seconds_count{instance="10.0.0.9:8081",http_request_method="GET",http_route="/custom-metrics",http_response_status_code="200"} %d`+"\n", n)
+		fmt.Fprintf(w, `http_server_request_duration_seconds_count{instance="10.0.0.9:8081",http_request_method="GET",http_route="/stats",http_response_status_code="200"} %d`+"\n", n)
+	}))
+	defer srv.Close()
+
+	p := New(config.EBPFConfig{
+		StaticTargets:  []string{srv.URL},
+		ScrapeInterval: time.Second,
+	}, kc).WithSelfTrafficProvider(stubSelfTraffic{rps: 0.5, paths: []string{"/stats"}})
+
+	sink := &recordingSink{}
+	p.ScrapeOnce(context.Background(), sink) // seed
+	p.ScrapeOnce(context.Background(), sink) // delta window: all routes excluded -> 0 user traffic!
+
+	snap := verify.Snapshot{ReadyEndpoints: 1, DesiredEndpoints: 1}
+	if p.EnrichSnapshot("k8s://bb-auto/deployment/web-silenced", &snap) && snap.ObservedTrafficRPS > 0 {
+		t.Fatalf("expected 0 user RPS when only probe/metrics paths receive traffic, got %.2f", snap.ObservedTrafficRPS)
+	}
+
+	// Also verify EnrichSnapshot never overrides a Prober-verified RequireTraffic=true zero RPS.
+	p.tracker.Observe(GoldenSignalWindow{
+		EntityID:       "k8s://bb-auto/deployment/web-silenced",
+		Namespace:      "bb-auto",
+		Protocol:       "http",
+		TotalRequests:  10,
+		RequestRateRPS: 2.5,
+		ObservedAt:     time.Now().UTC(),
+	}, false)
+	verifiedZero := verify.Snapshot{ReadyEndpoints: 1, DesiredEndpoints: 1, RequireTraffic: true, ObservedTrafficRPS: 0}
+	p.EnrichSnapshot("k8s://bb-auto/deployment/web-silenced", &verifiedZero)
+	if verifiedZero.ObservedTrafficRPS != 0 {
+		t.Fatalf("expected EnrichSnapshot to preserve Prober-verified 0 RPS when RequireTraffic=true, got %.2f", verifiedZero.ObservedTrafficRPS)
 	}
 }

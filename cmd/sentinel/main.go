@@ -310,7 +310,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 			ebpfK8s = kc
 		}
 	}
-	ebpfPlugin = ebpf.New(cfg.EBPF, ebpfK8s).WithChangeChecker(g, cfg.Detection.RolloutRecency)
+	ebpfPlugin = ebpf.New(cfg.EBPF, ebpfK8s).WithChangeChecker(g, cfg.Detection.RolloutRecency).WithSelfTrafficProvider(prob)
 	if err := reg.Register(ebpfPlugin); err != nil {
 		return err
 	}

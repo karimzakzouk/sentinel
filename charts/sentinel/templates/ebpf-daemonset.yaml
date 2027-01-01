@@ -46,7 +46,12 @@ roleRef:
   name: {{ .Release.Name }}-sentinel-ebpf
 ---
 # Non-privileged OpenTelemetry eBPF Instrumentation (OBI) DaemonSet.
-# Minimal capabilities only (no privileged: true, no CAP_SYS_ADMIN, no CAP_NET_ADMIN).
+# Minimal capabilities only (privileged: false, readOnlyRootFilesystem: true, drop: [ALL], no CAP_NET_ADMIN):
+#   - BPF, PERFMON, NET_RAW: load eBPF uprobes/kprobes and HTTP/gRPC socket filters
+#   - SYS_PTRACE, CHECKPOINT_RESTORE, DAC_READ_SEARCH: inspect /proc/<pid>/exe ELF symbols across pods
+#   - DAC_OVERRIDE: tracefs probe fallback when kernel.perf_event_paranoid >= 2
+#   - SYS_ADMIN: setns(CLONE_NEWNET) into target pod network namespaces for socket-level HTTP/gRPC capture
+#   - SYS_RESOURCE: RLIMIT_MEMLOCK on kernels < 5.11
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -102,8 +107,10 @@ spec:
                 - NET_RAW
                 - CHECKPOINT_RESTORE
                 - DAC_READ_SEARCH
+                - DAC_OVERRIDE
                 - SYS_PTRACE
                 - SYS_RESOURCE
+                - SYS_ADMIN
           readinessProbe:
             httpGet:
               path: {{ (.Values.ebpf).metricsPath | default "/metrics" }}
@@ -120,6 +127,14 @@ spec:
             - name: obi-config
               mountPath: /etc/obi
               readOnly: true
+            - name: var-run-obi
+              mountPath: /var/run/obi
+            - name: cgroup
+              mountPath: /sys/fs/cgroup
+            - name: tracefs
+              mountPath: /sys/kernel/tracing
+            - name: bpffs
+              mountPath: /sys/fs/bpf
           {{- with (.Values.ebpf).resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -128,4 +143,18 @@ spec:
         - name: obi-config
           configMap:
             name: {{ .Release.Name }}-sentinel-ebpf-config
+        - name: var-run-obi
+          emptyDir: {}
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        - name: tracefs
+          hostPath:
+            path: /sys/kernel/tracing
+            type: DirectoryOrCreate
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: DirectoryOrCreate
 {{- end }}

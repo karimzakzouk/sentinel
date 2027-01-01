@@ -271,6 +271,7 @@ func (d *seriesDeltaTracker) DeltaFromScrape(
 	now time.Time,
 	samples []PromSample,
 	resolveEntity func(labels map[string]string) (core.EntityID, string, string, bool),
+	excludeRoute func(entityID core.EntityID, route string) bool,
 	accums map[string]*workloadAccum,
 ) (dt time.Duration, seeded bool) {
 	prev, hadPrev := d.prevByTarget[target]
@@ -288,6 +289,12 @@ func (d *seriesDeltaTracker) DeltaFromScrape(
 		entityID, ns, revHint, mapped := resolveEntity(enriched)
 		if !mapped {
 			continue
+		}
+		if proto == "http" && excludeRoute != nil {
+			route := firstNonEmpty(enriched["http_route"], enriched["url_path"])
+			if route != "" && excludeRoute(entityID, route) {
+				continue
+			}
 		}
 
 		sKey := metricSeriesKey(s.Name, enriched)

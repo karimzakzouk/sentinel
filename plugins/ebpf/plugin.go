@@ -29,6 +29,13 @@ const (
 
 // RecentChangeChecker checks whether an entity had a recent change (e.g. rollout/deploy)
 // so anomalies on newly deployed revisions are flagged without polluting the healthy baseline.
+// SelfTrafficProvider reports Sentinel's own synthetic probe rate and metrics paths
+// so eBPF excludes Sentinel's self-generated requests from real user traffic.
+type SelfTrafficProvider interface {
+	OwnProbeRPS(entityID core.EntityID) float64
+	MetricsPaths(entityID core.EntityID) []string
+}
+
 type RecentChangeChecker interface {
 	RecentChangesForNeighborhood(ctx context.Context, entityID core.EntityID, maxHops int, since time.Time, limit int) ([]core.Change, error)
 }
@@ -52,6 +59,7 @@ type Plugin struct {
 	tracker       *GoldenBaselineTracker
 	deltas        *seriesDeltaTracker
 	changes       RecentChangeChecker
+	selfTraffic   SelfTrafficProvider
 	rolloutWindow time.Duration
 
 	mu        sync.RWMutex
@@ -97,6 +105,13 @@ func New(cfg config.EBPFConfig, client k8s.Interface) *Plugin {
 		p.available = false
 		p.reason = "initializing eBPF agent discovery"
 	}
+	return p
+}
+
+// WithSelfTrafficProvider attaches Sentinel's synthetic prober so self-generated probe
+// and metrics scrape traffic is subtracted from eBPF-measured user traffic.
+func (p *Plugin) WithSelfTrafficProvider(s SelfTrafficProvider) *Plugin {
+	p.selfTraffic = s
 	return p
 }
 
@@ -223,6 +238,8 @@ func (p *Plugin) ScrapeOnce(ctx context.Context, sink plugin.EventSink) {
 		samples := ParsePrometheusText(body)
 		dt, seeded := p.deltas.DeltaFromScrape(target, now, samples, func(labels map[string]string) (core.EntityID, string, string, bool) {
 			return p.mapper.Resolve(ctx, labels)
+		}, func(entityID core.EntityID, route string) bool {
+			return p.isInternalRoute(ctx, entityID, route)
 		}, accums)
 		if !seeded && dt > maxDT {
 			maxDT = dt
@@ -245,6 +262,16 @@ func (p *Plugin) ScrapeOnce(ctx context.Context, sink plugin.EventSink) {
 
 	windows := finalizeWindows(accums, maxDT, now)
 	for _, w := range windows {
+		// Subtract Sentinel's own synthetic probe RPS so self-probes are never mistaken for user traffic.
+		if p.selfTraffic != nil && w.Protocol == "http" {
+			own := p.selfTraffic.OwnProbeRPS(w.EntityID)
+			if own > 0 {
+				w.RequestRateRPS -= own
+				if w.RequestRateRPS < 0 {
+					w.RequestRateRPS = 0
+				}
+			}
+		}
 		recentChange := p.hasRecentChange(ctx, w.EntityID, now)
 		anomalies := p.tracker.Observe(w, recentChange)
 
@@ -330,7 +357,10 @@ func (p *Plugin) EnrichSnapshot(entityID core.EntityID, snap *verify.Snapshot) b
 	if !ok {
 		return false
 	}
-	if ts.RPS > snap.ObservedTrafficRPS {
+	// If Prober already has a verified application traffic counter (RequireTraffic=true),
+	// trust its freshly scraped user RPS (including 0 when loadgen stops) rather than
+	// overwriting a verified 0 with a trailing eBPF window.
+	if !snap.RequireTraffic && ts.RPS > snap.ObservedTrafficRPS {
 		snap.ObservedTrafficRPS = ts.RPS
 	}
 	if len(snap.PreErrorSamples) == 0 && len(ts.PreErrorSamples) > 0 {
@@ -340,6 +370,24 @@ func (p *Plugin) EnrichSnapshot(entityID core.EntityID, snap *verify.Snapshot) b
 		snap.PostErrorSamples = ts.PostErrorSamples
 	}
 	return true
+}
+
+func (p *Plugin) isInternalRoute(ctx context.Context, entityID core.EntityID, route string) bool {
+	norm := normalizeRoutePath(route)
+	if norm == "" {
+		return false
+	}
+	if probePaths := p.mapper.DiscoveredProbePaths(ctx, entityID); probePaths != nil && probePaths[norm] {
+		return true
+	}
+	if p.selfTraffic != nil {
+		for _, mp := range p.selfTraffic.MetricsPaths(entityID) {
+			if normalizeRoutePath(mp) == norm {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (p *Plugin) hasRecentChange(ctx context.Context, entityID core.EntityID, now time.Time) bool {
