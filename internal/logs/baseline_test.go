@@ -54,3 +54,14 @@ func TestExtractSignatureFromLogs_LanguageAgnostic(t *testing.T) {
 		t.Fatalf("unexpected signature: %q", sig)
 	}
 }
+
+func TestStableSignatureFromTemplate_StructuredErrorAndMetaStripping(t *testing.T) {
+	sig1 := logs.StableSignatureFromTemplate("2027-01-01 17:02:38 [error] checkout failed customer=test@example.com error=timed out")
+	if sig1 != "timed out" {
+		t.Fatalf("expected structured error value 'timed out', got %q", sig1)
+	}
+	sig2 := logs.StableSignatureFromTemplate("[2027-01-01 17:02:34,246: ERROR/ForkPoolWorker-4] send_email.failed id=notif-inj-<*> err=gaierror: [Errno -2] Name or service not known")
+	if sig2 != "gaierror: [Errno -2] Name or service not known" {
+		t.Fatalf("expected gaierror diagnostic, got %q", sig2)
+	}
+}

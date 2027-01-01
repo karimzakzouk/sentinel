@@ -150,6 +150,7 @@ type CheckResult struct {
 // SandboxRunRequest is the sixth core concept: isolated fix verification.
 type SandboxRunRequest struct {
 	RunID         string            `json:"run_id"`
+	SessionKey    string            `json:"session_key,omitempty"` // optional warm-pod session key (e.g. incident ID)
 	RepoDir       string            `json:"repo_dir"`
 	Image         string            `json:"image,omitempty"`
 	Command       []string          `json:"command"`

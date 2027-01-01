@@ -169,6 +169,15 @@ var evidenceRelPaths = []string{
 	"mix.exs",
 	"build.sbt",
 	"Package.swift",
+	".ruby-version",
+	".python-version",
+	".nvmrc",
+	".node-version",
+	".tool-versions",
+	"rust-toolchain",
+	"rust-toolchain.toml",
+	".java-version",
+	".go-version",
 }
 
 // GatherEvidence reads the repository's CI, build, container, and doc files and computes a
@@ -388,51 +397,94 @@ func (d *Discoverer) storeAndRecord(ctx context.Context, incidentID, cacheKey st
 
 // verifyCandidate empirically runs a candidate on the base commit. setupFailed reports that a proposed
 // setup command failed but the test suite still ran successfully without it.
+func normalizeCommandArgv(cmd []string) []string {
+	if len(cmd) == 1 && strings.ContainsAny(strings.TrimSpace(cmd[0]), " 	|&;") {
+		line := strings.TrimSpace(cmd[0])
+		if containsShellOperators(line) {
+			return []string{"sh", "-c", line}
+		}
+		return splitShellCommand(line)
+	}
+	return cmd
+}
+
+func isOSPackageInstall(cmd []string) bool {
+	joined := strings.ToLower(strings.Join(cmd, " "))
+	return strings.Contains(joined, "apt-get ") || strings.Contains(joined, "apk add") ||
+		strings.Contains(joined, "yum install") || strings.Contains(joined, "dnf install") ||
+		strings.Contains(joined, "microdnf install")
+}
+
+func containsShellOperators(line string) bool {
+	return strings.Contains(line, "&&") || strings.Contains(line, "||") ||
+		strings.Contains(line, "|") || strings.Contains(line, ";")
+}
+
+func sessionKeyFromDiscoveryRunID(runID string) string {
+	if idx := strings.Index(runID, "-disc-"); idx > 0 {
+		return runID[:idx]
+	}
+	return runID
+}
+
 func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir string, cand RecipeCandidate, timeout time.Duration) (bool, int, []string, string, bool) {
 	if d.sandbox == nil {
 		return false, 0, nil, "no sandbox plugin configured", false
 	}
-	if d.sandbox.Info().Name == "sandbox-local" {
+	cand.TestCommand = normalizeCommandArgv(cand.TestCommand)
+	if len(cand.TestCommand) == 0 {
+		return false, 0, nil, "empty test command", false
+	}
+	sessionKey := sessionKeyFromDiscoveryRunID(runID)
+	isLocal := d.sandbox.Info().Name == "sandbox-local"
+
+	if isLocal {
 		if _, err := exec.LookPath(cand.TestCommand[0]); err != nil {
 			return false, 0, nil, fmt.Sprintf("command %q not available in local sandbox", cand.TestCommand[0]), false
 		}
 	}
 	var setupFailures []string
-	for i, setup := range cand.SetupCommands {
+	for i, rawSetup := range cand.SetupCommands {
+		setup := normalizeCommandArgv(rawSetup)
 		if len(setup) == 0 {
 			continue
 		}
-		if d.sandbox.Info().Name == "sandbox-local" {
+		if isLocal {
+			// Never run OS-level package manager commands (from Dockerfile builder stages) on the local host.
+			if isOSPackageInstall(setup) {
+				continue
+			}
 			if _, err := exec.LookPath(setup[0]); err != nil {
 				setupFailures = append(setupFailures, fmt.Sprintf("setup command %q not available in local sandbox", setup[0]))
 				continue
 			}
 		}
+		// Trusted base-commit warmup: allow egress so dependency managers (npm/pip/bundle/cargo/mvn/go)
+		// can populate caches inside the warm sandbox pod before egress is sealed for untrusted code.
 		res, err := d.sandbox.Run(ctx, core.SandboxRunRequest{
 			RunID:         fmt.Sprintf("%s-setup-%d", runID, i),
+			SessionKey:    sessionKey,
 			RepoDir:       baseRepoDir,
 			Image:         cand.SandboxImage,
 			Command:       setup,
 			Env:           cand.Env,
 			Timeout:       timeout,
-			NetworkEgress: false,
+			NetworkEgress: true,
 		})
 		if err != nil || res.ExitCode != 0 {
-			// A proposed setup step (e.g. a package install) may be unnecessary or impossible in the
-			// sandbox (no egress, non-root). The empirical test run below decides: if the suite runs
-			// and reports tests, the setup was not needed; otherwise the setup failure is reported.
 			setupFailures = append(setupFailures, fmt.Sprintf("setup command %v failed (exit=%d err=%v)", setup, res.ExitCode, err))
 		}
 	}
 
 	res, err := d.sandbox.Run(ctx, core.SandboxRunRequest{
 		RunID:         runID,
+		SessionKey:    sessionKey,
 		RepoDir:       baseRepoDir,
 		Image:         cand.SandboxImage,
 		Command:       cand.TestCommand,
 		Env:           cand.Env,
 		Timeout:       timeout,
-		NetworkEgress: false,
+		NetworkEgress: true,
 	})
 	withSetup := func(reason string) string {
 		if len(setupFailures) > 0 {
@@ -446,26 +498,24 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 	out := res.Stdout + "\n" + res.Stderr
 	count, ok := ParseTestCount(out)
 	if !ok || count <= 0 {
-		// A working test runner in a repository that has no tests yet exits cleanly and reports
-		// zero tests. That command is still the right recipe: the agent's new reproduction test
-		// becomes the first test, and the Judge requires the patched run to execute it.
-		if res.ExitCode == 0 && reportsNoTests(out) {
+		// A working test runner in a repository that has no tests yet reports zero tests
+		// (Go/rspec exit 0, Jest exits 1, pytest exits 5). That command is still the right recipe:
+		// the agent's new reproduction test becomes the first test, and the Judge requires the
+		// patched run to execute it.
+		if (res.ExitCode == 0 || res.ExitCode == 1 || res.ExitCode == 5) && reportsNoTests(out) {
 			ok = true
 		} else {
 			return false, 0, nil, withSetup(fmt.Sprintf("executed 0 parseable tests (exit=%d)", res.ExitCode)), false
 		}
 		count = 0
-	} else if res.ExitCode != 0 {
-		// Tests ran but some failed on the base commit. The incident under investigation may be
-		// exactly why they fail, so the command is still a valid recipe; the Judge's differential
-		// check decides whether the patch makes the suite pass.
 	}
 
-	// Discover test files from optional list_command, runner-native listing, or runner output (never a hardcoded substring list).
+	// Discover test files from optional list_command, runner-native listing, or runner output.
 	discoveredFiles := extractTestFilesFromOutput(baseRepoDir, out)
 	if len(cand.ListCommand) == 0 && len(cand.TestCommand) > 0 && cand.TestCommand[0] == "go" {
 		if lRes, lErr := d.sandbox.Run(ctx, core.SandboxRunRequest{
 			RunID:         runID + "-golist",
+			SessionKey:    sessionKey,
 			RepoDir:       baseRepoDir,
 			Image:         cand.SandboxImage,
 			Command:       []string{"go", "list", "-f", "{{.Dir}}|{{range .TestGoFiles}}{{.}},{{end}}{{range .XTestGoFiles}}{{.}},{{end}}", "./..."},
@@ -479,6 +529,7 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 	if len(cand.ListCommand) > 0 {
 		if lRes, lErr := d.sandbox.Run(ctx, core.SandboxRunRequest{
 			RunID:         runID + "-list",
+			SessionKey:    sessionKey,
 			RepoDir:       baseRepoDir,
 			Image:         cand.SandboxImage,
 			Command:       cand.ListCommand,
@@ -486,7 +537,7 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 			Timeout:       30 * time.Second,
 			NetworkEgress: false,
 		}); lErr == nil && lRes.ExitCode == 0 {
-			discoveredFiles = mergeUnique(discoveredFiles, extractTestFilesFromOutput(baseRepoDir, lRes.Stdout+"\n"+lRes.Stderr))
+			discoveredFiles = mergeUnique(discoveredFiles, extractTestFilesFromOutput(baseRepoDir, lRes.Stdout))
 		}
 	}
 	return true, count, discoveredFiles, "", len(setupFailures) > 0
@@ -497,10 +548,12 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 func ExtractDeterministicCandidates(bundle EvidenceBundle) []RecipeCandidate {
 	var cands []RecipeCandidate
 	dockerfileImage := ""
+	var dockerfileSetup [][]string
 	for _, f := range bundle.Files {
 		if f.Path == "Dockerfile" || strings.HasPrefix(f.Path, "Dockerfile.") {
 			if img := parseDockerfileImage(f.Content); img != "" && dockerfileImage == "" {
 				dockerfileImage = img
+				dockerfileSetup = parseDockerfileBuilderSetup(f.Content)
 			}
 		}
 	}
@@ -508,7 +561,7 @@ func ExtractDeterministicCandidates(bundle EvidenceBundle) []RecipeCandidate {
 	for _, f := range bundle.Files {
 		switch {
 		case strings.HasPrefix(f.Path, ".github/workflows/"):
-			cands = append(cands, parseGitHubActionsWorkflow(f.Path, f.Content, dockerfileImage)...)
+			cands = append(cands, parseGitHubActionsWorkflow(f.Path, f.Content, dockerfileImage, dockerfileSetup)...)
 		case f.Path == ".gitlab-ci.yml":
 			cands = append(cands, parseGitLabCI(f.Path, f.Content, dockerfileImage)...)
 		case f.Path == "Makefile" || f.Path == "makefile" || f.Path == "GNUmakefile":
@@ -517,11 +570,12 @@ func ExtractDeterministicCandidates(bundle EvidenceBundle) []RecipeCandidate {
 			cands = append(cands, parsePackageJSON(f.Path, f.Content, dockerfileImage)...)
 		case f.Path == "tox.ini":
 			cands = append(cands, RecipeCandidate{
-				Source:       "tox.ini",
-				TestCommand:  []string{"tox"},
-				SandboxImage: dockerfileImage,
-				CitedFiles:   []string{f.Path},
-				Rationale:    "tox.ini present in repository",
+				Source:        "tox.ini",
+				SetupCommands: dockerfileSetup,
+				TestCommand:   []string{"tox"},
+				SandboxImage:  dockerfileImage,
+				CitedFiles:    []string{f.Path},
+				Rationale:     "tox.ini present in repository",
 			})
 		}
 	}
@@ -532,14 +586,48 @@ type ghaWorkflow struct {
 	Jobs map[string]struct {
 		Container any `yaml:"container"`
 		Steps     []struct {
-			Name string `yaml:"name"`
-			Uses string `yaml:"uses"`
-			Run  string `yaml:"run"`
+			Name string         `yaml:"name"`
+			Uses string         `yaml:"uses"`
+			With map[string]any `yaml:"with"`
+			Run  string         `yaml:"run"`
 		} `yaml:"steps"`
 	} `yaml:"jobs"`
 }
 
-func parseGitHubActionsWorkflow(path, content, fallbackImg string) []RecipeCandidate {
+func looksLikeSetupCommand(stepName, cmd string) bool {
+	lower := strings.ToLower(strings.TrimSpace(cmd))
+	if lower == "" || strings.HasPrefix(lower, "echo ") || strings.HasPrefix(lower, "cd ") || strings.HasPrefix(lower, "export ") {
+		return false
+	}
+	if looksLikeLinterOnly(cmd) {
+		return false
+	}
+	for _, kw := range []string{
+		"npm ci", "npm install", "yarn install", "pnpm install",
+		"pip install", "uv pip install", "poetry install",
+		"bundle install", "go mod download", "cargo fetch",
+		"mvn ", "gradle ", "cmake ", "composer install",
+		"apt-get ", "apk add",
+	} {
+		if strings.Contains(lower, kw) && !strings.Contains(lower, " test") && !strings.HasSuffix(lower, "test") {
+			return true
+		}
+	}
+	nameLower := strings.ToLower(stepName)
+	return strings.Contains(nameLower, "install") || strings.Contains(nameLower, "setup") || strings.Contains(nameLower, "configure") || strings.Contains(nameLower, "build")
+}
+
+func looksLikeLinterOnly(cmd string) bool {
+	lower := strings.ToLower(strings.TrimSpace(cmd))
+	for _, kw := range []string{"rubocop", "ruff ", "flake8", "eslint", "prettier", "cargo fmt", "cargo clippy", "go vet", "golangci-lint", "tsc --noemit", "mypy "} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseGitHubActionsWorkflow(path, content, fallbackImg string, dockerfileSetup [][]string) []RecipeCandidate {
 	var wf ghaWorkflow
 	if err := yaml.Unmarshal([]byte(content), &wf); err != nil {
 		return nil
@@ -550,14 +638,25 @@ func parseGitHubActionsWorkflow(path, content, fallbackImg string) []RecipeCandi
 	}
 	sort.Strings(jobNames)
 
-	var out []RecipeCandidate
+	var primary, fallback []RecipeCandidate
 	for _, jName := range jobNames {
 		job := wf.Jobs[jName]
 		img := extractContainerImage(job.Container)
 		if img == "" {
 			img = fallbackImg
 		}
+		var jobSetup [][]string
+		if len(dockerfileSetup) > 0 {
+			jobSetup = append(jobSetup, dockerfileSetup...)
+		}
+
 		for _, step := range job.Steps {
+			// Declarative bundler-cache in setup-ruby implies bundle install.
+			if strings.Contains(strings.ToLower(step.Uses), "setup-ruby") {
+				if bc, ok := step.With["bundler-cache"]; ok && fmt.Sprint(bc) == "true" {
+					jobSetup = append(jobSetup, []string{"bundle", "install"})
+				}
+			}
 			if strings.TrimSpace(step.Run) == "" {
 				continue
 			}
@@ -566,22 +665,46 @@ func parseGitHubActionsWorkflow(path, content, fallbackImg string) []RecipeCandi
 				if line == "" || strings.HasPrefix(line, "#") {
 					continue
 				}
+				var args []string
+				if containsShellOperators(line) {
+					args = []string{"sh", "-c", line}
+				} else {
+					args = splitShellCommand(line)
+				}
+				if len(args) == 0 {
+					continue
+				}
 				if looksLikeTestInvocation(jName, step.Name, line) {
-					args := splitShellCommand(line)
-					if len(args) > 0 {
-						out = append(out, RecipeCandidate{
-							Source:       "github_actions:" + path,
-							TestCommand:  args,
-							SandboxImage: img,
-							CitedFiles:   []string{path},
-							Rationale:    fmt.Sprintf("extracted from %s job %q step %q", path, jName, step.Name),
-						})
+					setupCopy := make([][]string, len(jobSetup))
+					copy(setupCopy, jobSetup)
+					cand := RecipeCandidate{
+						Source:        "github_actions:" + path,
+						SetupCommands: setupCopy,
+						TestCommand:   args,
+						SandboxImage:  img,
+						CitedFiles:    []string{path},
+						Rationale:     fmt.Sprintf("extracted from %s job %q step %q", path, jName, step.Name),
 					}
+					if looksLikeLinterOnly(line) {
+						fallback = append(fallback, cand)
+					} else {
+						primary = append(primary, cand)
+					}
+					// If the image is -alpine and the command may require glibc/gcc (e.g. -race/cgo),
+					// also enqueue the standard Debian variant of the same official image as a fallback.
+					if strings.HasSuffix(img, "-alpine") {
+						alt := cand
+						alt.SandboxImage = strings.TrimSuffix(img, "-alpine")
+						alt.Rationale += " (non-alpine fallback)"
+						fallback = append(fallback, alt)
+					}
+				} else if looksLikeSetupCommand(step.Name, line) {
+					jobSetup = append(jobSetup, args)
 				}
 			}
 		}
 	}
-	return out
+	return append(primary, fallback...)
 }
 
 func extractContainerImage(c any) string {
@@ -712,18 +835,114 @@ func parsePackageJSON(path, content, fallbackImg string) []RecipeCandidate {
 	return out
 }
 
+// parseDockerfileImage discovers the builder/build stage image from a Dockerfile.
+// Multi-stage Dockerfiles put toolchains in the builder stage and ship a minimal runtime image
+// (e.g. alpine / distroless / jre) last, so we prefer an explicit builder/build/test stage or
+// otherwise the first non-scratch FROM stage.
 func parseDockerfileImage(content string) string {
-	var last string
-	for _, line := range strings.Split(content, "\n") {
-		t := strings.TrimSpace(line)
-		if strings.HasPrefix(strings.ToUpper(t), "FROM ") {
-			fields := strings.Fields(t)
-			if len(fields) >= 2 && !strings.EqualFold(fields[1], "scratch") {
-				last = fields[1]
+	args := map[string]string{}
+	first := ""
+	builder := ""
+	for _, raw := range strings.Split(content, "\n") {
+		t := strings.TrimSpace(raw)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		upper := strings.ToUpper(t)
+		if strings.HasPrefix(upper, "ARG ") {
+			kv := strings.TrimSpace(t[4:])
+			if eq := strings.Index(kv, "="); eq > 0 {
+				args[strings.TrimSpace(kv[:eq])] = strings.Trim(strings.TrimSpace(kv[eq+1:]), "\"'")
+			}
+			continue
+		}
+		if !strings.HasPrefix(upper, "FROM ") {
+			continue
+		}
+		fields := strings.Fields(t)
+		idx := 1
+		for idx < len(fields) && strings.HasPrefix(fields[idx], "--") {
+			idx++
+		}
+		if idx >= len(fields) {
+			continue
+		}
+		img := expandDockerArgs(fields[idx], args)
+		if img == "" || strings.EqualFold(img, "scratch") {
+			continue
+		}
+		if first == "" {
+			first = img
+		}
+		if idx+2 < len(fields) && strings.EqualFold(fields[idx+1], "AS") {
+			stage := strings.ToLower(fields[idx+2])
+			if strings.Contains(stage, "build") || strings.Contains(stage, "test") || strings.Contains(stage, "dev") {
+				if builder == "" {
+					builder = img
+				}
 			}
 		}
 	}
-	return last
+	if builder != "" {
+		return builder
+	}
+	return first
+}
+
+func expandDockerArgs(s string, args map[string]string) string {
+	for k, v := range args {
+		s = strings.ReplaceAll(s, "${"+k+"}", v)
+		s = strings.ReplaceAll(s, "$"+k, v)
+	}
+	return s
+}
+
+// parseDockerfileBuilderSetup extracts OS package-installation RUN steps from the first/builder
+// stage of a Dockerfile so container sandboxes have the exact native libraries and build tools
+// declared by the repository itself.
+func parseDockerfileBuilderSetup(content string) [][]string {
+	var logical []string
+	var cur strings.Builder
+	for _, raw := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasSuffix(trimmed, "\\") {
+			cur.WriteString(strings.TrimSuffix(trimmed, "\\"))
+			cur.WriteString(" ")
+			continue
+		}
+		cur.WriteString(trimmed)
+		logical = append(logical, strings.TrimSpace(cur.String()))
+		cur.Reset()
+	}
+	if cur.Len() > 0 {
+		logical = append(logical, strings.TrimSpace(cur.String()))
+	}
+
+	var setup [][]string
+	fromCount := 0
+	for _, line := range logical {
+		upper := strings.ToUpper(line)
+		if strings.HasPrefix(upper, "FROM ") {
+			fromCount++
+			if fromCount > 1 {
+				break // stop after first/builder stage
+			}
+			continue
+		}
+		if fromCount == 1 && strings.HasPrefix(upper, "RUN ") {
+			cmd := strings.TrimSpace(line[4:])
+			lower := strings.ToLower(cmd)
+			if strings.Contains(lower, "apt-get ") || strings.Contains(lower, "apk add") ||
+				strings.Contains(lower, "yum install") || strings.Contains(lower, "dnf install") ||
+				strings.Contains(lower, "microdnf install") {
+				setup = append(setup, []string{"sh", "-c", cmd})
+			}
+		}
+	}
+	return setup
 }
 
 func looksLikeTestInvocation(jobName, stepName, cmd string) bool {
@@ -1053,7 +1272,7 @@ func deduplicateCandidates(cands []RecipeCandidate) []RecipeCandidate {
 	seen := make(map[string]bool)
 	var out []RecipeCandidate
 	for _, c := range cands {
-		key := strings.Join(c.TestCommand, "\x00")
+		key := c.SandboxImage + "\x01" + strings.Join(c.TestCommand, "\x00")
 		if key == "" || seen[key] {
 			continue
 		}
@@ -1159,6 +1378,8 @@ func reportsNoTests(out string) bool {
 		"no tests found",         // jest --passWithNoTests
 		"0 examples, 0 failures", // rspec
 		"no tests were executed", // ctest
+		"collected 0 items",      // pytest
+		"ran 0 tests",            // python unittest
 	} {
 		if strings.Contains(lower, marker) {
 			return true

@@ -353,7 +353,7 @@ func formatErrorSummary(w GoldenSignalWindow, baselineMean float64, coldStart bo
 		detail += ")"
 	}
 	if coldStart {
-		return fmt.Sprintf("eBPF %s server error rate %.1f%% (%.0f/%.0f reqs, %.1f req/s) during cold-start%s",
+		return fmt.Sprintf("eBPF %s server error rate %.1f%% (%.0f/%.0f reqs, %.1f req/s) since observation started (no healthy baseline established)%s",
 			w.Protocol, w.ErrorRate*100, w.ErrorRequests, w.TotalRequests, w.RequestRateRPS, detail)
 	}
 	return fmt.Sprintf("eBPF %s server error rate spiked to %.1f%% vs %.1f%% baseline (%.0f/%.0f reqs, %.1f req/s)%s",

@@ -82,7 +82,7 @@ data:
           - "deploy"
           {{- end }}
     sandbox:
-      driver: {{ ((.Values.sandbox).driver | default "local") | quote }}
+      driver: {{ ((.Values.sandbox).driver | default "k8s") | quote }}
       image: {{ ((.Values.sandbox).image | default "") | quote }}
       api_enabled: {{ ((.Values.sandbox).apiEnabled | default false) }}
     {{- if .Values.pinnedRecipes }}

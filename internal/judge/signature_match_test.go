@@ -14,6 +14,9 @@ func TestSignatureMatchesOutput(t *testing.T) {
 		{"different failure", "--- FAIL: TestX\n    x_test.go:9: want 200, got 500\n", sig, false},
 		{"short generic suffix only", "panic: runtime error: index out of range", "ERROR: handler failed: runtime error: nil", false},
 		{"empty signature", "anything", "", true},
+		{"structured error= field without customer id", "httpx.ReadTimeout: timed out", "checkout failed customer=test@example.com error=timed out", true},
+		{"structured err= gaierror without job id", "socket.gaierror: [Errno -2] Name or service not known", "send_email.failed id=notif-inj-1 err=gaierror: [Errno -2] Name or service not known", true},
+		{"structured error= unrelated failure still rejected", "AssertionError: expected 200 got 400", "checkout failed customer=test@example.com error=timed out", false},
 	}
 	for _, c := range cases {
 		if got := SignatureMatchesOutput(c.out, c.sig); got != c.want {

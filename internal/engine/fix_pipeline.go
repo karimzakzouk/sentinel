@@ -266,7 +266,8 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 		// against the exact same frozen recipe and read-only test file list that Judge enforces.
 		var frozenRecipe *discovery.FrozenRecipe
 		var frozenTestSet map[string]bool
-		discRecipe, frozenHashes, discErr := fp.judge.DiscoverRecipe(ctx, inc.ID, src.RepoURL, baseDir, 2*time.Minute)
+		defer fp.judge.ReleaseSession(ctx, inc.ID)
+		discRecipe, frozenHashes, discErr := fp.judge.DiscoverRecipe(ctx, inc.ID, src.RepoURL, baseDir, 5*time.Minute)
 		if discErr != nil {
 			if errors.Is(discErr, llm.ErrBudgetExceeded) {
 				fp.recordBudgetExceeded(ctx, inc, discErr)

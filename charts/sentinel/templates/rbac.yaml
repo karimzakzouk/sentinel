@@ -88,7 +88,7 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
 {{- end }}
 {{- end }}
-{{- if eq (((.Values.sandbox).driver | default "local")) "k8s" }}
+{{- if eq (((.Values.sandbox).driver | default "k8s")) "k8s" }}
 ---
 # Sealed k8s sandbox: ephemeral namespaces, runner pods, and deny-all-egress NetworkPolicies.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -105,6 +105,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["create", "get", "list"]

@@ -172,29 +172,60 @@ func toString(v any) string {
 	return s
 }
 
-// StableSignatureFromTemplate extracts the longest wildcard-free literal phrase from a Drain template
-// so the Judge can match it reliably against base-commit test output in any language.
+var (
+	reStructuredErrField = regexp.MustCompile(`(?i)(?:^|\s)(?:err|error|exception|reason)=([^\r\n]+)`)
+	reRequestMetaKV      = regexp.MustCompile(`(?i)\b(?:id|req_id|request_id|trace_id|span_id|correlation_id|customer|customer_id|user|user_id|email|tid|pid|worker)=\S+`)
+)
+
+// StableSignatureFromTemplate extracts a stable, request-independent diagnostic phrase from a
+// Drain template so the Judge can match it reliably against base-commit test output in any language.
 func StableSignatureFromTemplate(tmpl string) string {
 	if strings.TrimSpace(tmpl) == "" {
 		return ""
 	}
-	parts := reWildcard.Split(tmpl, -1)
+	// If the template carries a structured error field (e.g. "err=gaierror: ..." or "error=timed out"),
+	// prefer its wildcard-free diagnostic value over surrounding log tags or request IDs.
+	if m := reStructuredErrField.FindStringSubmatch(tmpl); len(m) == 2 {
+		val := strings.TrimSpace(m[1])
+		// Stop before any trailing unrelated key=value field.
+		val = reRequestMetaKV.ReplaceAllString(val, "")
+		if sub := longestWildcardFreePhrase(val); len(sub) >= 6 {
+			return capSigLen(sub)
+		}
+	}
+	// Strip request-specific metadata (customer=..., id=..., trace_id=..., pid=...) so unit tests
+	// reproducing the same defect are not required to emit a production request's exact IDs.
+	cleaned := reRequestMetaKV.ReplaceAllString(tmpl, " <*> ")
+	best := longestWildcardFreePhrase(cleaned)
+	if len(best) < 4 {
+		best = longestWildcardFreePhrase(tmpl)
+	}
+	if len(best) < 4 {
+		return ""
+	}
+	return capSigLen(best)
+}
+
+func longestWildcardFreePhrase(s string) string {
+	parts := reWildcard.Split(s, -1)
 	best := ""
 	for _, p := range parts {
 		p = reLeadingTag.ReplaceAllString(p, "")
+		p = strings.Join(strings.Fields(p), " ")
 		p = strings.Trim(strings.TrimSpace(p), "[](){}:;,-|")
 		p = strings.TrimSpace(p)
 		if len(p) > len(best) {
 			best = p
 		}
 	}
-	if len(best) < 4 {
-		return ""
-	}
-	if len(best) > 120 {
-		best = strings.TrimSpace(best[:120])
-	}
 	return best
+}
+
+func capSigLen(s string) string {
+	if len(s) > 120 {
+		return strings.TrimSpace(s[:120])
+	}
+	return s
 }
 
 // ExtractSignatureFromLogs mines Drain templates over raw incident logs and derives a stable

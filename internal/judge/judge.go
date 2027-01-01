@@ -71,6 +71,19 @@ func (j *Judge) WithDiscoverer(d *discovery.Discoverer) *Judge {
 	return j
 }
 
+// ReleaseSession releases any warm sandbox session held for sessionKey.
+func (j *Judge) ReleaseSession(ctx context.Context, sessionKey string) {
+	if j == nil || j.sandbox == nil || sessionKey == "" {
+		return
+	}
+	type sessionCloser interface {
+		ReleaseSession(context.Context, string)
+	}
+	if sc, ok := j.sandbox.(sessionCloser); ok {
+		sc.ReleaseSession(ctx, sessionKey)
+	}
+}
+
 // DiscoverRecipe discovers and freezes the repository's build/test recipe on an isolated
 // snapshot of baseRepoDir, along with the SHA-256 map of existing frozen test files.
 // Discovery has zero incident or patch visibility.
@@ -242,6 +255,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	// 7. Differential Step A: Run frozen recipe on UNPATCHED base commit + repro test -> MUST FAIL.
 	baseRes, err := j.sandbox.Run(ctx, core.SandboxRunRequest{
 		RunID:         req.IncidentID + "-base",
+		SessionKey:    req.IncidentID,
 		RepoDir:       judgeDir,
 		Image:         recipe.SandboxImage,
 		Command:       recipe.TestCommand,
@@ -268,6 +282,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 
 	patchedRes, err := j.sandbox.Run(ctx, core.SandboxRunRequest{
 		RunID:         req.IncidentID + "-patched",
+		SessionKey:    req.IncidentID,
 		RepoDir:       judgeDir,
 		Image:         recipe.SandboxImage,
 		Command:       recipe.TestCommand,
@@ -503,16 +518,37 @@ func copyNonGitDirStrict(src, dst string) error {
 }
 
 // SignatureMatchesOutput reports whether sandbox output of the failing base commit carries the
-// incident's error signature. Runtime logs usually wrap the diagnostic in an emitter-specific prefix
-// (e.g. "ERROR: panic in checkout.ApplyDiscount: runtime error: ..."), while a unit test that
-// reproduces the same defect prints only the diagnostic itself ("panic: runtime error: ...").
-// A match therefore holds when the output contains the whole signature, or a ": "-delimited suffix of
-// it that is long enough to be specific to this failure.
+// incident's error signature. Runtime logs often wrap the diagnostic in an emitter-specific prefix
+// or structured key=value fields (e.g. "checkout failed customer=x error=timed out" or
+// "ERROR: panic in checkout.ApplyDiscount: runtime error: ..."), while a unit test that reproduces
+// the same defect prints the diagnostic error itself. A match holds when the output contains the
+// whole signature, a sufficiently specific structured error value (after error=/err=/exception=),
+// or a ": "-delimited suffix that is long enough to be specific to this failure.
 func SignatureMatchesOutput(output, signature string) bool {
 	out := strings.ToLower(output)
 	sig := strings.ToLower(strings.TrimSpace(signature))
 	if sig == "" || strings.Contains(out, sig) {
 		return true
+	}
+	// Check structured error field values (e.g. "error=timed out", "err=gaierror: ...").
+	for _, key := range []string{"error=", "err=", "exception=", "reason="} {
+		if idx := strings.Index(sig, key); idx >= 0 {
+			val := strings.TrimSpace(sig[idx+len(key):])
+			if len(val) >= minStructuredErrorValLen && strings.Contains(out, val) {
+				return true
+			}
+			// Also check ": "-delimited prefix/suffix inside the error value (e.g. "gaierror" + message).
+			if colon := strings.Index(val, ": "); colon > 0 {
+				cls := strings.TrimSpace(val[:colon])
+				msg := strings.TrimSpace(val[colon+2:])
+				if len(cls) >= minStructuredErrorValLen && strings.Contains(out, cls) {
+					return true
+				}
+				if len(msg) >= minStructuredErrorValLen && strings.Contains(out, msg) {
+					return true
+				}
+			}
+		}
 	}
 	parts := strings.Split(sig, ": ")
 	for i := 1; i < len(parts); i++ {
@@ -526,6 +562,17 @@ func SignatureMatchesOutput(output, signature string) bool {
 
 // minSignatureSuffixLen is the shortest ": "-delimited suffix accepted as a signature match.
 const minSignatureSuffixLen = 24
+
+// minStructuredErrorValLen is the shortest structured error=/err= value accepted as a match.
+const minStructuredErrorValLen = 8
+
+func sessionKeyFromRunID(runID string) string {
+	// FixPipeline formats agent test run IDs as "<incidentID>-a<attempt>-r<seq>".
+	if idx := strings.Index(runID, "-a"); idx > 0 {
+		return runID[:idx]
+	}
+	return runID
+}
 
 // relocateMisplacedRepro removes a reproduction test that the code patch added at a location where
 // its Go package cannot be compiled, when the same test was evaluated at its resolved location.

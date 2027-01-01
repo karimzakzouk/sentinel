@@ -161,7 +161,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 			if kErr != nil {
 				return fmt.Errorf("sandbox driver k8s: %w", kErr)
 			}
-			sbx = sandbox.NewK8s(kc, cfg.Sandbox.Image)
+			sbx = sandbox.NewK8sWithConfig(kc, restCfg, cfg.Sandbox.Image)
 		} else {
 			return fmt.Errorf("sandbox driver k8s requires a kubernetes cluster: %w", restErr)
 		}
