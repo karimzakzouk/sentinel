@@ -95,13 +95,23 @@ func TestFixPipeline_AllEndpointsExhaustedRecordsStateNotifiesAndRetries(t *test
 				"choices": []map[string]any{{"message": map[string]any{
 					"role": "assistant",
 					"tool_calls": []map[string]any{
+						{"id": "r1", "type": "function", "function": map[string]any{
+							"name":      "submit_repro_test",
+							"arguments": `{"repro_test_path":"repro_test.go","content":"package demo\nimport \"testing\"\nfunc TestNil(t *testing.T){ if Len(nil) != 0 { t.Fatal() } }\n"}`,
+						}},
+					},
+				}}},
+			})
+			return
+		}
+		if n == 3 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{
 						{"id": "1", "type": "function", "function": map[string]any{
 							"name":      "edit_file",
 							"arguments": `{"path":"app.go","old_string":"return len(*s)","new_string":"if s == nil { return 0 }; return len(*s)"}`,
-						}},
-						{"id": "2", "type": "function", "function": map[string]any{
-							"name":      "edit_file",
-							"arguments": `{"path":"repro_test.go","old_string":"","new_string":"package demo\nimport \"testing\"\nfunc TestNil(t *testing.T){ if Len(nil) != 0 { t.Fatal() } }\n"}`,
 						}},
 					},
 				}}},
@@ -114,7 +124,7 @@ func TestFixPipeline_AllEndpointsExhaustedRecordsStateNotifiesAndRetries(t *test
 				"tool_calls": []map[string]any{
 					{"id": "3", "type": "function", "function": map[string]any{
 						"name":      "submit_fix",
-						"arguments": `{"summary":"guard nil string pointer","repro_test_path":"repro_test.go"}`,
+						"arguments": `{"summary":"guard nil string pointer"}`,
 					}},
 				},
 			}}},

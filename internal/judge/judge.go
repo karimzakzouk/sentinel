@@ -71,6 +71,54 @@ func (j *Judge) WithDiscoverer(d *discovery.Discoverer) *Judge {
 	return j
 }
 
+// DiscoverRecipe discovers and freezes the repository's build/test recipe on an isolated
+// snapshot of baseRepoDir, along with the SHA-256 map of existing frozen test files.
+// Discovery has zero incident or patch visibility.
+func (j *Judge) DiscoverRecipe(ctx context.Context, incidentID, repoKey, baseRepoDir string, timeout time.Duration) (discovery.FrozenRecipe, map[string]string, error) {
+	if j.sandbox == nil {
+		return discovery.FrozenRecipe{}, nil, fmt.Errorf("judge requires a SandboxPlugin")
+	}
+	dir, err := os.MkdirTemp("", "sentinel-discover-*")
+	if err != nil {
+		return discovery.FrozenRecipe{}, nil, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	if err := SnapshotBaseRepo(ctx, baseRepoDir, dir); err != nil {
+		return discovery.FrozenRecipe{}, nil, fmt.Errorf("snapshot base repo for discovery: %w", err)
+	}
+	if repoKey == "" {
+		repoKey = baseRepoDir
+	}
+	recipe, err := j.discoverer.Discover(ctx, incidentID, repoKey, dir, timeout)
+	if err != nil {
+		return discovery.FrozenRecipe{}, nil, err
+	}
+	frozenTests, err := hashFrozenTestFiles(dir, recipe)
+	if err != nil {
+		return discovery.FrozenRecipe{}, nil, err
+	}
+	return recipe, frozenTests, nil
+}
+
+// RunInSandbox executes a frozen recipe's test command inside the Judge's egress-sealed SandboxPlugin.
+func (j *Judge) RunInSandbox(ctx context.Context, runID, repoDir string, recipe discovery.FrozenRecipe, timeout time.Duration) (core.SandboxRunResult, error) {
+	if j.sandbox == nil {
+		return core.SandboxRunResult{}, fmt.Errorf("judge requires a SandboxPlugin")
+	}
+	if len(recipe.TestCommand) == 0 {
+		return core.SandboxRunResult{}, fmt.Errorf("frozen recipe has no test command")
+	}
+	return j.sandbox.Run(ctx, core.SandboxRunRequest{
+		RunID:         runID,
+		RepoDir:       repoDir,
+		Image:         recipe.SandboxImage,
+		Command:       recipe.TestCommand,
+		Env:           recipe.Env,
+		Timeout:       timeout,
+		NetworkEgress: false,
+	})
+}
+
 func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error) {
 	now := time.Now().UTC()
 	reject := func(reason string, baseOut, patchOut string) (Judgment, error) {

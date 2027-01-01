@@ -979,6 +979,16 @@ func ParseTestCount(out string) (int, bool) {
 		n, _ := strconv.Atoi(m[1])
 		return n, true
 	}
+	// 9. Python unittest: "Ran 3 tests in 0.001s"
+	if m := rePyUnittest.FindStringSubmatch(out); len(m) == 2 {
+		n, _ := strconv.Atoi(m[1])
+		return n, true
+	}
+	// 10. Node built-in test runner: "# tests 3" or "ℹ tests 3"
+	if m := reNodeTests.FindStringSubmatch(out); len(m) == 2 {
+		n, _ := strconv.Atoi(m[1])
+		return n, true
+	}
 	return 0, false
 }
 
@@ -992,6 +1002,8 @@ var (
 	reCTest              = regexp.MustCompile(`(?i)tests failed out of\s+(\d+)`)
 	reMochaPassing       = regexp.MustCompile(`(?m)^\s*(\d+)\s+passing\b`)
 	reTAPPlan            = regexp.MustCompile(`(?m)^1\.\.(\d+)\s*$`)
+	rePyUnittest         = regexp.MustCompile(`(?m)^Ran\s+(\d+)\s+tests?\s+in\b`)
+	reNodeTests          = regexp.MustCompile(`(?m)^(?:#|ℹ)\s+tests\s+(\d+)\s*$`)
 	reRelFilePath        = regexp.MustCompile(`([A-Za-z0-9_./-]+\.(?:go|py|ts|tsx|js|jsx|rs|java|rb|cpp|cc|c|cs|exs|php))`)
 )
 

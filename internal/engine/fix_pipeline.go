@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/karimzakzouk/sentinel/internal/config"
+	"github.com/karimzakzouk/sentinel/internal/discovery"
 	"github.com/karimzakzouk/sentinel/internal/fixagent"
 	"github.com/karimzakzouk/sentinel/internal/forge"
 	"github.com/karimzakzouk/sentinel/internal/judge"
@@ -259,8 +260,33 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 		}
 
 		var exhaustedErr *llm.AllEndpointsExhaustedError
+
+		// Pre-discover and freeze the repository's test recipe on BASE once before the agent runs,
+		// so the agent can execute its repro-first and fix feedback loops in the sealed sandbox
+		// against the exact same frozen recipe and read-only test file list that Judge enforces.
+		var frozenRecipe *discovery.FrozenRecipe
+		var frozenTestSet map[string]bool
+		discRecipe, frozenHashes, discErr := fp.judge.DiscoverRecipe(ctx, inc.ID, src.RepoURL, baseDir, 2*time.Minute)
+		if discErr != nil {
+			if errors.Is(discErr, llm.ErrBudgetExceeded) {
+				fp.recordBudgetExceeded(ctx, inc, discErr)
+				return
+			}
+			if errors.As(discErr, &exhaustedErr) {
+				log.Printf("fix-pipeline[%s]: all LLM endpoints exhausted during recipe discovery: %v", inc.ID, exhaustedErr)
+			} else {
+				log.Printf("fix-pipeline[%s]: pre-discovery error (falling back to Judge discovery): %v", inc.ID, discErr)
+			}
+		} else {
+			frozenRecipe = &discRecipe
+			frozenTestSet = make(map[string]bool, len(frozenHashes))
+			for p := range frozenHashes {
+				frozenTestSet[p] = true
+			}
+		}
+
 		feedback := ""
-		for attempt := 1; attempt <= fp.maxTries; attempt++ {
+		for attempt := 1; exhaustedErr == nil && attempt <= fp.maxTries; attempt++ {
 			agentDir, err := os.MkdirTemp("", "sentinel-agent-*")
 			if err != nil {
 				return
@@ -276,13 +302,35 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				logsWithFeedback = errorLogs + "\n\nPrevious Judge rejection feedback (fix this in your next attempt):\n" + feedback
 			}
 
-			prop, pErr := fp.agent.ProposeFix(ctx, fixagent.FixRequest{
+			fixReq := fixagent.FixRequest{
 				IncidentID:      inc.ID,
 				WorkspaceDir:    agentDir,
 				RootCauseDefect: rootCause,
 				ErrorLogs:       logsWithFeedback,
 				ErrorSignature:  errSig,
-			})
+				FrozenTestFiles: frozenTestSet,
+			}
+			if frozenRecipe != nil && frozenRecipe.Verified && len(frozenRecipe.TestCommand) > 0 {
+				recCopy := *frozenRecipe
+				fixReq.TestCommand = recCopy.TestCommand
+				fixReq.BaselineTestCount = recCopy.BaselineTestCount
+				fixReq.SkipPatterns = recCopy.SkipPatterns
+				fixReq.SignatureMatcher = judge.SignatureMatchesOutput
+				fixReq.ReproPathResolver = judge.ResolveReproTestPath
+				var runSeq int
+				fixReq.TestRunner = func(rCtx context.Context, wsDir string) (fixagent.TestRunResult, error) {
+					runSeq++
+					res, rErr := fp.judge.RunInSandbox(rCtx, fmt.Sprintf("%s-a%d-r%d", inc.ID, attempt, runSeq), wsDir, recCopy, 2*time.Minute)
+					if rErr != nil {
+						return fixagent.TestRunResult{}, rErr
+					}
+					out := res.Stdout + "\n" + res.Stderr
+					cnt, ok := discovery.ParseTestCount(out)
+					return fixagent.TestRunResult{ExitCode: res.ExitCode, Output: out, TestCount: cnt, CountOK: ok}, nil
+				}
+			}
+
+			prop, pErr := fp.agent.ProposeFix(ctx, fixReq)
 			_ = os.RemoveAll(agentDir)
 
 			if pErr != nil {
@@ -305,6 +353,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				BaseRepoDir:    baseDir,
 				Proposal:       prop,
 				ErrorSignature: errSig,
+				Recipe:         frozenRecipe,
 				Timeout:        2 * time.Minute,
 			})
 			if jErr != nil {
@@ -345,6 +394,17 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				break
 			}
 			feedback = strings.Join(jdg.Reasons, "; ")
+			if out := strings.TrimSpace(jdg.PatchedOutput); out != "" {
+				if len(out) > 1500 {
+					out = out[len(out)-1500:]
+				}
+				feedback += "\nPatched test output:\n" + out
+			} else if out := strings.TrimSpace(jdg.BaseOutput); out != "" {
+				if len(out) > 1500 {
+					out = out[len(out)-1500:]
+				}
+				feedback += "\nBase test output:\n" + out
+			}
 		}
 
 		if finalJudgment.Approved {
