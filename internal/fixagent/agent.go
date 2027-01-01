@@ -197,7 +197,7 @@ func (a *Agent) runReproPhase(ctx context.Context, absWS string, req FixRequest,
 		targetSummary = req.FailureIdentity.Summary()
 	}
 	userPrompt := fmt.Sprintf("Incident: %s\nRoot Cause Defect: %s\nTarget Failure Facts (repro must fail on base matching these facts): %s\n\n%sLogs:\n%s",
-		req.IncidentID, req.RootCauseDefect, targetSummary, evidenceCtx, redact.FrameUntrusted("fixagent-logs", req.ErrorLogs))
+		req.IncidentID, req.RootCauseDefect, targetSummary, evidenceCtx, redact.FrameUntrusted("fixagent-logs", tailOutput(req.ErrorLogs, 6000)))
 
 	msgs := []llm.Message{
 		{Role: llm.RoleSystem, Content: sysPrompt},
@@ -862,8 +862,9 @@ func (a *Agent) proposeSinglePhase(ctx context.Context, absWS string, req FixReq
 // initial user prompt, and the most recent 6 messages verbatim while compacting older large
 // tool outputs to a short byte-count summary.
 func compactHistory(msgs []llm.Message) []llm.Message {
-	const recentWindow = 6
+	const recentWindow = 4
 	const maxOldToolChars = 300
+	const maxOldArgChars = 400
 	if len(msgs) <= 2+recentWindow {
 		return msgs
 	}
@@ -881,6 +882,20 @@ func compactHistory(msgs []llm.Message) []llm.Message {
 	for i := 2; i < cutoff; i++ {
 		if i != latestRejection && out[i].Role == llm.RoleTool && len(out[i].Content) > maxOldToolChars {
 			out[i].Content = fmt.Sprintf("[compacted previous tool output: %d bytes]", len(out[i].Content))
+		}
+		if out[i].Role == llm.RoleAssistant && len(out[i].ToolCalls) > 0 {
+			var compacted []llm.ToolCall
+			for j, tc := range out[i].ToolCalls {
+				if len(tc.Arguments) > maxOldArgChars {
+					if compacted == nil {
+						compacted = append([]llm.ToolCall(nil), out[i].ToolCalls...)
+					}
+					compacted[j].Arguments = fmt.Sprintf(`{"_compacted":"%d bytes"}`, len(tc.Arguments))
+				}
+			}
+			if compacted != nil {
+				out[i].ToolCalls = compacted
+			}
 		}
 	}
 	return out

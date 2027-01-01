@@ -108,3 +108,33 @@ func TestReproBudgetNudgeFallbackContextAndEvidencePersistence(t *testing.T) {
 		t.Fatalf("unexpected persisted repro attempt record: %+v", recorded)
 	}
 }
+
+
+func TestCompactHistoryCompactsOldAssistantToolArgs(t *testing.T) {
+	bigArgs := `{"repro_test_path":"repro_test.go","content":"` + strings.Repeat("x", 2000) + `"}`
+	msgs := []llm.Message{
+		{Role: llm.RoleSystem, Content: "sys"},
+		{Role: llm.RoleUser, Content: "user"},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "1", Name: "submit_repro_test", Arguments: bigArgs}}},
+		{Role: llm.RoleTool, ToolCallID: "1", Content: strings.Repeat("y", 1000)},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "2", Name: "submit_repro_test", Arguments: bigArgs}}},
+		{Role: llm.RoleTool, ToolCallID: "2", Content: "error: submit_repro_test validation failed: " + strings.Repeat("z", 500)},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "3", Name: "read_file", Arguments: `{"path":"a.go"}`}}},
+		{Role: llm.RoleTool, ToolCallID: "3", Content: "recent file content"},
+	}
+	got := compactHistory(msgs)
+	if len(got[2].ToolCalls[0].Arguments) >= 100 {
+		t.Fatalf("expected old assistant tool args to be compacted, got len=%d", len(got[2].ToolCalls[0].Arguments))
+	}
+	if !strings.Contains(got[3].Content, "compacted previous tool output") {
+		t.Fatalf("expected old tool output to be compacted, got %q", got[3].Content)
+	}
+	// Latest rejection must be preserved verbatim even if outside recent window (here index 5 is inside recentWindow=4).
+	if !strings.HasPrefix(got[5].Content, "error: submit_repro_test validation failed:") {
+		t.Fatalf("expected latest rejection preserved, got %q", got[5].Content)
+	}
+	// Original slice must not be mutated.
+	if msgs[2].ToolCalls[0].Arguments != bigArgs {
+		t.Fatalf("compactHistory mutated input slice")
+	}
+}
