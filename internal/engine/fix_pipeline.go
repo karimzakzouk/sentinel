@@ -2,11 +2,9 @@ package engine
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -98,7 +96,7 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 	if fp == nil || fp.resolver == nil || fp.agent == nil || fp.judge == nil {
 		return
 	}
-	src, err := fp.resolver.Resolve(buggyEntity, buggyImage, nil)
+	src, err := fp.resolver.ResolveWithContext(ctx, buggyEntity, buggyImage, nil)
 	if err != nil || src.RepoURL == "" {
 		return
 	}
@@ -205,7 +203,20 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 	if fp.forgeCfg.TokenEnv != "" {
 		cloneToken = os.Getenv(fp.forgeCfg.TokenEnv)
 	}
-	if err := gitCloneAndCheckout(ctx, src.RepoURL, src.Commit, baseDir, cloneToken); err != nil {
+	repoForge := fp.forge
+	forgeProvider := fp.forgeCfg.Provider
+	if dc, ok := fp.forge.(forge.DiscoveryClient); ok {
+		detected := dc.ForRepo(ctx, src.RepoURL)
+		repoForge = detected
+		forgeProvider = detected.Provider()
+	} else {
+		forgeProvider, _ = forge.DetectForge(ctx, src.RepoURL, fp.forgeCfg.Provider, fp.forgeCfg.BaseURL, cloneToken, nil)
+	}
+	candidates := src.CandidateCommits
+	if len(candidates) == 0 && src.Commit != "" {
+		candidates = []string{src.Commit}
+	}
+	if err := gitCloneAndCheckout(ctx, src.RepoURL, candidates, baseDir, forgeProvider, cloneToken); err != nil {
 		log.Printf("fix-pipeline[%s]: clone failed: %v", inc.ID, err)
 		x.detail = fmt.Sprintf("clone failed: %v", err)
 		if fp.ledger != nil {
@@ -357,19 +368,30 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 		return
 	}
 
-	if fp.forge == nil {
+	if repoForge == nil {
 		x.detail = "approved without forge"
 		return
 	}
-	owner, repo, err := parseGitHubOwnerRepo(src.RepoURL)
+	repoRef, err := forge.ParseRepoURL(src.RepoURL)
 	if err != nil {
 		log.Printf("fix-pipeline[%s]: parse repo url %q: %v", inc.ID, src.RepoURL, err)
 		return
 	}
+	owner, repo := repoRef.Owner, repoRef.Repo
 	branch := "sentinel/fix-" + inc.ID
 	baseBranch := src.BaseBranch
 	if baseBranch == "" {
 		baseBranch = fp.forgeCfg.BaseBranch
+	}
+	if baseBranch == "" {
+		baseBranch = resolver.DiscoverRemoteHeadBranch(ctx, baseDir)
+	}
+	if baseBranch == "" {
+		if dc, ok := repoForge.(forge.DiscoveryClient); ok {
+			if b, bErr := dc.DefaultBranch(ctx, owner, repo); bErr == nil && b != "" {
+				baseBranch = b
+			}
+		}
 	}
 	if baseBranch == "" {
 		baseBranch = "main"
@@ -379,7 +401,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 	if fp.forgeCfg.TokenEnv != "" {
 		tok = os.Getenv(fp.forgeCfg.TokenEnv)
 	}
-	if err := commitAndPushFix(ctx, baseDir, branch, approvedProp, tok); err != nil {
+	if err := commitAndPushFix(ctx, baseDir, branch, approvedProp, forgeProvider, tok); err != nil {
 		log.Printf("fix-pipeline[%s]: git push failed: %v", inc.ID, err)
 		if fp.ledger != nil {
 			_, _ = fp.ledger.Record(ctx, inc.ID, "fix_pipeline", "push_failed", map[string]string{"error": err.Error()})
@@ -398,7 +420,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 		triggerDesc,
 		strings.Join(finalJudgment.Reasons, "; "),
 	)
-	pr, err := fp.forge.CreatePullRequest(ctx, forge.PullRequestInput{
+	pr, err := repoForge.CreatePullRequest(ctx, forge.PullRequestInput{
 		Owner:            owner,
 		Repo:             repo,
 		Title:            fmt.Sprintf("fix(%s): %s", inc.ID, truncateStr(approvedProp.Summary, 60)),
@@ -462,44 +484,57 @@ func extractErrorSignature(logsText string) string {
 	return ""
 }
 
-func parseGitHubOwnerRepo(repoURL string) (string, string, error) {
-	u, err := url.Parse(strings.TrimSpace(repoURL))
-	if err != nil {
-		return "", "", err
-	}
-	parts := strings.Split(strings.Trim(strings.TrimSuffix(u.Path, ".git"), "/"), "/")
-	if len(parts) < 2 {
-		return "", "", fmt.Errorf("cannot extract owner/repo from %q", repoURL)
-	}
-	return parts[len(parts)-2], parts[len(parts)-1], nil
-}
-
-func gitCloneAndCheckout(ctx context.Context, repoURL, commit, destDir, token string) error {
+func gitCloneAndCheckout(ctx context.Context, repoURL string, candidateCommits []string, destDir, provider, token string) error {
 	cloneURL := repoURL
 	isHTTP := strings.HasPrefix(cloneURL, "https://") || strings.HasPrefix(cloneURL, "http://")
 	if isHTTP && !strings.HasSuffix(cloneURL, ".git") {
 		cloneURL += ".git"
 	}
 	args := []string{"-c", "gc.auto=0", "-c", "maintenance.auto=false"}
-	if token != "" && isHTTP {
-		b64 := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
-		args = append(args, "-c", "http.extraHeader=Authorization: Basic "+b64)
+	if authHdr := forge.GitAuthHeader(provider, token); authHdr != "" && isHTTP {
+		args = append(args, "-c", "http.extraHeader="+authHdr)
 	}
 	args = append(args, "clone", cloneURL, destDir)
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git clone: %w (%s)", err, string(out))
 	}
-	if commit != "" {
-		co := exec.CommandContext(ctx, "git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", destDir, "checkout", commit)
-		if out, err := co.CombinedOutput(); err != nil {
-			return fmt.Errorf("git checkout %s: %w (%s)", commit, err, string(out))
+	if len(candidateCommits) == 0 {
+		return nil
+	}
+	var verifiedSHA string
+	for _, cand := range candidateCommits {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			continue
 		}
+		if sha, ok := resolver.VerifyCommitExists(ctx, destDir, cand); ok {
+			verifiedSHA = sha
+			break
+		}
+		// Try fetching the specific commit once (e.g. non-default branch or unadvertised commit)
+		fetchArgs := []string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", destDir}
+		if authHdr := forge.GitAuthHeader(provider, token); authHdr != "" && isHTTP {
+			fetchArgs = append(fetchArgs, "-c", "http.extraHeader="+authHdr)
+		}
+		fetchArgs = append(fetchArgs, "fetch", "origin", cand)
+		_ = exec.CommandContext(ctx, "git", fetchArgs...).Run()
+		if sha, ok := resolver.VerifyCommitExists(ctx, destDir, cand); ok {
+			verifiedSHA = sha
+			break
+		}
+	}
+	if verifiedSHA == "" {
+		return fmt.Errorf("none of candidate commits %v exist in repository %s", candidateCommits, repoURL)
+	}
+	co := exec.CommandContext(ctx, "git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", destDir, "checkout", verifiedSHA)
+	if out, err := co.CombinedOutput(); err != nil {
+		return fmt.Errorf("git checkout %s: %w (%s)", verifiedSHA, err, string(out))
 	}
 	return nil
 }
 
-func commitAndPushFix(ctx context.Context, baseDir, branch string, prop fixagent.FixProposal, token string) error {
+func commitAndPushFix(ctx context.Context, baseDir, branch string, prop fixagent.FixProposal, provider, token string) error {
 	run := func(args ...string) error {
 		cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", baseDir}, args...)...)
 		cmd.Env = append(os.Environ(),
@@ -537,9 +572,8 @@ func commitAndPushFix(ctx context.Context, baseDir, branch string, prop fixagent
 		return err
 	}
 	pushArgs := []string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", baseDir}
-	if token != "" {
-		b64 := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
-		pushArgs = append(pushArgs, "-c", "http.extraHeader=Authorization: Basic "+b64)
+	if authHdr := forge.GitAuthHeader(provider, token); authHdr != "" {
+		pushArgs = append(pushArgs, "-c", "http.extraHeader="+authHdr)
 	}
 	pushArgs = append(pushArgs, "push", "origin", branch)
 	pushCmd := exec.CommandContext(ctx, "git", pushArgs...)

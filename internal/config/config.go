@@ -11,21 +11,21 @@ import (
 // Config holds Sentinel's static plumbing configuration (loaded from YAML + env).
 // Live operational rules (CEL expressions, modes, cooldowns) live in PolicyConfig / CRDs.
 type Config struct {
-	ListenAddr     string              `yaml:"listen_addr" json:"listen_addr"`
-	Storage        StorageConfig       `yaml:"storage" json:"storage"`
-	Policy         PolicyFileConfig    `yaml:"policy" json:"policy"`
-	LLM            LLMConfig           `yaml:"llm" json:"llm"`
-	Detection      DetectionConfig     `yaml:"detection" json:"detection"`
-	Verification   VerificationConfig  `yaml:"verification" json:"verification"`
-	Forge          ForgeConfig         `yaml:"forge" json:"forge"`
-	Notify         NotifyConfig        `yaml:"notify" json:"notify"`
-	Sandbox        SandboxConfig       `yaml:"sandbox" json:"sandbox"`
-	FixPipeline    FixPipelineConfig   `yaml:"fix_pipeline,omitempty" json:"fix_pipeline,omitempty"`
-	MCPServers     []MCPServerConfig   `yaml:"mcp_servers,omitempty" json:"mcp_servers,omitempty"`
-	AdapterDirs    []string                         `yaml:"adapter_dirs,omitempty" json:"adapter_dirs,omitempty"`
+	ListenAddr     string                        `yaml:"listen_addr" json:"listen_addr"`
+	Storage        StorageConfig                 `yaml:"storage" json:"storage"`
+	Policy         PolicyFileConfig              `yaml:"policy" json:"policy"`
+	LLM            LLMConfig                     `yaml:"llm" json:"llm"`
+	Detection      DetectionConfig               `yaml:"detection" json:"detection"`
+	Verification   VerificationConfig            `yaml:"verification" json:"verification"`
+	Forge          ForgeConfig                   `yaml:"forge" json:"forge"`
+	Notify         NotifyConfig                  `yaml:"notify" json:"notify"`
+	Sandbox        SandboxConfig                 `yaml:"sandbox" json:"sandbox"`
+	FixPipeline    FixPipelineConfig             `yaml:"fix_pipeline,omitempty" json:"fix_pipeline,omitempty"`
+	MCPServers     []MCPServerConfig             `yaml:"mcp_servers,omitempty" json:"mcp_servers,omitempty"`
+	AdapterDirs    []string                      `yaml:"adapter_dirs,omitempty" json:"adapter_dirs,omitempty"`
 	PinnedRecipes  map[string]PinnedRecipeConfig `yaml:"pinned_recipes,omitempty" json:"pinned_recipes,omitempty"`
-	ServiceRepoMap map[string]RepoRef  `yaml:"service_repo_map,omitempty" json:"service_repo_map,omitempty"`
-	Probes         []ProbeTargetConfig `yaml:"probes,omitempty" json:"probes,omitempty"`
+	ServiceRepoMap map[string]RepoRef            `yaml:"service_repo_map,omitempty" json:"service_repo_map,omitempty"`
+	Probes         []ProbeTargetConfig           `yaml:"probes,omitempty" json:"probes,omitempty"`
 }
 
 type StorageConfig struct {
@@ -278,9 +278,9 @@ func Default() Config {
 			Alpha:           0.05,
 		},
 		Forge: ForgeConfig{
-			Provider:   "github",
+			Provider:   "auto",
 			TokenEnv:   "GITHUB_TOKEN",
-			BaseBranch: "main",
+			BaseBranch: "",
 		},
 		Sandbox: SandboxConfig{
 			Driver:         "local",
