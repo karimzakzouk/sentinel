@@ -193,7 +193,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	if baseRes.ExitCode == 0 {
 		return reject("reproduction test PASSED on unpatched base commit (does not reproduce the incident)", baseOut, "")
 	}
-	if req.ErrorSignature != "" && !strings.Contains(strings.ToLower(baseOut), strings.ToLower(req.ErrorSignature)) {
+	if req.ErrorSignature != "" && !SignatureMatchesOutput(baseOut, req.ErrorSignature) {
 		return reject(fmt.Sprintf("base commit failure did not match incident error signature %q", req.ErrorSignature), baseOut, "")
 	}
 
@@ -432,3 +432,28 @@ func copyNonGitDirStrict(src, dst string) error {
 		return out.Close()
 	})
 }
+
+// SignatureMatchesOutput reports whether sandbox output of the failing base commit carries the
+// incident's error signature. Runtime logs usually wrap the diagnostic in an emitter-specific prefix
+// (e.g. "ERROR: panic in checkout.ApplyDiscount: runtime error: ..."), while a unit test that
+// reproduces the same defect prints only the diagnostic itself ("panic: runtime error: ...").
+// A match therefore holds when the output contains the whole signature, or a ": "-delimited suffix of
+// it that is long enough to be specific to this failure.
+func SignatureMatchesOutput(output, signature string) bool {
+	out := strings.ToLower(output)
+	sig := strings.ToLower(strings.TrimSpace(signature))
+	if sig == "" || strings.Contains(out, sig) {
+		return true
+	}
+	parts := strings.Split(sig, ": ")
+	for i := 1; i < len(parts); i++ {
+		suffix := strings.TrimSpace(strings.Join(parts[i:], ": "))
+		if len(suffix) >= minSignatureSuffixLen && strings.Contains(out, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// minSignatureSuffixLen is the shortest ": "-delimited suffix accepted as a signature match.
+const minSignatureSuffixLen = 24
