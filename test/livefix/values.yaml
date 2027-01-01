@@ -10,10 +10,16 @@ llm:
   maxTokensPerRun: 160000
   maxSteps: 14
   endpoints:
-    - name: groq-primary
+    - name: groq-120b
       protocol: openai
       base_url: https://api.groq.com/openai/v1/chat/completions
       model: openai/gpt-oss-120b
+      api_key_env: GROQ_API_KEY
+      secret_ref: sentinel-llm-forge
+    - name: groq-20b
+      protocol: openai
+      base_url: https://api.groq.com/openai/v1/chat/completions
+      model: openai/gpt-oss-20b
       api_key_env: GROQ_API_KEY
       secret_ref: sentinel-llm-forge
     - name: openrouter-free
