@@ -23,3 +23,7 @@ probes:
     url: http://argo-app.bb-argocd.svc.cluster.local:8081/checkout
     metrics_url: http://argo-app.bb-argocd.svc.cluster.local:8081/stats
     interval: 2s
+  - entity_id: k8s://bb-auto/statefulset/sts-crash
+    url: http://sts-crash.bb-auto.svc.cluster.local:8081/checkout
+    metrics_url: http://sts-crash.bb-auto.svc.cluster.local:8081/stats
+    interval: 2s

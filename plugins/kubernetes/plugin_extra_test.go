@@ -69,7 +69,7 @@ func TestKubernetesPlugin_ActionsScaleRestartCheckAndInformers(t *testing.T) {
 	if err := kp.Health(ctx); err != nil {
 		t.Fatalf("Health failed: %v", err)
 	}
-	if len(kp.Actions()) != 3 || len(kp.CheckKinds()) != 1 {
+	if len(kp.Actions()) != 6 || len(kp.CheckKinds()) != 1 {
 		t.Fatalf("unexpected actions/checks count")
 	}
 

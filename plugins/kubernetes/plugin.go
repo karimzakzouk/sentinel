@@ -21,6 +21,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/informers"
 	k8s "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -34,39 +35,53 @@ const (
 
 // Plugin implements both SourcePlugin (informers + pods/log) and ActionPlugin
 // (typed reversible rollback, scale, restart) for Kubernetes.
+type crEntry struct {
+	rev  int64
+	name string
+}
+
 type Plugin struct {
 	client    k8s.Interface
 	namespace string // "" watches all namespaces
 	drain     *logs.Drain
 
-	mu           sync.Mutex
-	secretHashes map[string]map[string]string // ns/name -> key -> sha256
-	cmHashes     map[string]map[string]string
-	depImages    map[string]string // ns/name -> joined images
-	depResources map[string]string // ns/name -> serialized container resources
-	depSpecHash  map[string]string // ns/name -> pod template env/config/annotations hash
-	depRevs      map[string]string // ns/name -> current deployment revision
-	rsRevs       map[string]string // ns/name -> replicaset revision
-	podRestarts          map[string]int32  // ns/pod/container -> last seen restart count
-	crashWaitingReasons  map[string]bool   // config-driven waiting reasons (default CrashLoopBackOff/ImagePullBackOff/ErrImagePull)
-	crashIgnoreExitCodes map[int32]bool    // config-driven exit codes to ignore (default [0])
-	logErrorRegexes      []*regexp.Regexp  // config-driven error log patterns
+	mu                   sync.Mutex
+	secretHashes         map[string]map[string]string // ns/name -> key -> sha256
+	cmHashes             map[string]map[string]string
+	depImages            map[string]string // ns/name -> joined images
+	depResources         map[string]string // ns/name -> serialized container resources
+	depSpecHash          map[string]string // ns/name -> pod template env/config/annotations hash
+	dynClient            dynamic.Interface
+	discoveredKinds      map[string]bool
+	depRevs              map[string]string  // ns/name -> current deployment revision
+	rsRevs               map[string]string  // ns/name -> replicaset revision
+	rsOwnerUID           map[string]string  // ns/rsName -> owner UID
+	workloadRevByUID     map[string]string  // workload UID -> current revision
+	crLatestRev          map[string]crEntry // ownerKey or UID -> latest ControllerRevision
+	podRestarts          map[string]int32   // ns/pod/container -> last seen restart count
+	crashWaitingReasons  map[string]bool    // config-driven waiting reasons (default CrashLoopBackOff/ImagePullBackOff/ErrImagePull)
+	crashIgnoreExitCodes map[int32]bool     // config-driven exit codes to ignore (default [0])
+	logErrorRegexes      []*regexp.Regexp   // config-driven error log patterns
 	stopCh               chan struct{}
 }
 
 func New(client k8s.Interface, namespace string) *Plugin {
 	return &Plugin{
-		client:       client,
-		namespace:    namespace,
-		drain:        logs.NewDrain(4, 0.5),
-		secretHashes: make(map[string]map[string]string),
-		cmHashes:     make(map[string]map[string]string),
-		depImages:    make(map[string]string),
-		depResources: make(map[string]string),
-		depSpecHash:  make(map[string]string),
-		depRevs:      make(map[string]string),
-		rsRevs:       make(map[string]string),
-		podRestarts: make(map[string]int32),
+		client:           client,
+		namespace:        namespace,
+		drain:            logs.NewDrain(4, 0.5),
+		secretHashes:     make(map[string]map[string]string),
+		cmHashes:         make(map[string]map[string]string),
+		depImages:        make(map[string]string),
+		depResources:     make(map[string]string),
+		depSpecHash:      make(map[string]string),
+		discoveredKinds:  map[string]bool{"deployment": true, "statefulset": true, "daemonset": true},
+		depRevs:          make(map[string]string),
+		rsRevs:           make(map[string]string),
+		rsOwnerUID:       make(map[string]string),
+		workloadRevByUID: make(map[string]string),
+		crLatestRev:      make(map[string]crEntry),
+		podRestarts:      make(map[string]int32),
 		crashWaitingReasons: map[string]bool{
 			"CrashLoopBackOff": true,
 			"ImagePullBackOff": true,
@@ -163,7 +178,12 @@ func (p *Plugin) Start(ctx context.Context, sink plugin.EventSink) error {
 	}
 	factory := informers.NewSharedInformerFactoryWithOptions(p.client, 5*time.Minute, opts...)
 
+	p.discoverWorkloadKinds()
+
 	depInf := factory.Apps().V1().Deployments().Informer()
+	stsInf := factory.Apps().V1().StatefulSets().Informer()
+	dsInf := factory.Apps().V1().DaemonSets().Informer()
+	crInf := factory.Apps().V1().ControllerRevisions().Informer()
 	rsInf := factory.Apps().V1().ReplicaSets().Informer()
 	podInf := factory.Core().V1().Pods().Informer()
 	cmInf := factory.Core().V1().ConfigMaps().Informer()
@@ -179,6 +199,28 @@ func (p *Plugin) Start(ctx context.Context, sink plugin.EventSink) error {
 				_ = sink.DeleteEntity(ctx, EntityID(d.Namespace, "deployment", d.Name))
 			}
 		},
+	})
+	_, _ = stsInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { p.handleStatefulSet(ctx, sink, obj.(*appsv1.StatefulSet), false) },
+		UpdateFunc: func(_, newObj any) { p.handleStatefulSet(ctx, sink, newObj.(*appsv1.StatefulSet), true) },
+		DeleteFunc: func(obj any) {
+			if sts, ok := obj.(*appsv1.StatefulSet); ok {
+				_ = sink.DeleteEntity(ctx, EntityID(sts.Namespace, "statefulset", sts.Name))
+			}
+		},
+	})
+	_, _ = dsInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { p.handleDaemonSet(ctx, sink, obj.(*appsv1.DaemonSet), false) },
+		UpdateFunc: func(_, newObj any) { p.handleDaemonSet(ctx, sink, newObj.(*appsv1.DaemonSet), true) },
+		DeleteFunc: func(obj any) {
+			if ds, ok := obj.(*appsv1.DaemonSet); ok {
+				_ = sink.DeleteEntity(ctx, EntityID(ds.Namespace, "daemonset", ds.Name))
+			}
+		},
+	})
+	_, _ = crInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { p.handleControllerRevision(ctx, obj.(*appsv1.ControllerRevision)) },
+		UpdateFunc: func(_, newObj any) { p.handleControllerRevision(ctx, newObj.(*appsv1.ControllerRevision)) },
 	})
 	_, _ = rsInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(obj any) { p.handleReplicaSet(ctx, sink, obj.(*appsv1.ReplicaSet)) },
@@ -216,7 +258,8 @@ func (p *Plugin) Start(ctx context.Context, sink plugin.EventSink) error {
 
 	factory.Start(stopCh)
 	if !cache.WaitForCacheSync(ctx.Done(),
-		depInf.HasSynced, rsInf.HasSynced, podInf.HasSynced,
+		depInf.HasSynced, stsInf.HasSynced, dsInf.HasSynced, crInf.HasSynced,
+		rsInf.HasSynced, podInf.HasSynced,
 		cmInf.HasSynced, secInf.HasSynced, svcInf.HasSynced, evInf.HasSynced,
 	) {
 		return fmt.Errorf("kubernetes informer cache sync failed")
@@ -249,12 +292,13 @@ func (p *Plugin) handleDeployment(ctx context.Context, sink plugin.EventSink, d 
 		Scope:       d.Namespace,
 		Provider:    "kubernetes",
 		Labels:      d.Labels,
-		Annotations: d.Annotations,
+		Annotations: mergeWorkloadAnnotations(d.Annotations, d.Spec.Template.Annotations),
 		Attributes: map[string]any{
 			"images":         images,
 			"revision":       rev,
 			"replicas":       replicas,
 			"ready_replicas": d.Status.ReadyReplicas,
+			"uid":            string(d.UID),
 		},
 		ObservedAt: time.Now().UTC(),
 	})
@@ -275,6 +319,9 @@ func (p *Plugin) handleDeployment(ctx context.Context, sink plugin.EventSink, d 
 	p.depSpecHash[key] = specKey
 	if rev != "" {
 		p.depRevs[key] = rev
+		if d.UID != "" {
+			p.workloadRevByUID[string(d.UID)] = rev
+		}
 	}
 	p.mu.Unlock()
 
@@ -319,11 +366,19 @@ func (p *Plugin) handleDeployment(ctx context.Context, sink plugin.EventSink, d 
 
 func (p *Plugin) handleReplicaSet(ctx context.Context, sink plugin.EventSink, rs *appsv1.ReplicaSet) {
 	id := EntityID(rs.Namespace, "replicaset", rs.Name)
+	p.mu.Lock()
 	if rev := rs.Annotations["deployment.kubernetes.io/revision"]; rev != "" {
-		p.mu.Lock()
 		p.rsRevs[rs.Namespace+"/"+rs.Name] = rev
-		p.mu.Unlock()
+	} else if rev := rs.Annotations["rollout.argoproj.io/revision"]; rev != "" {
+		p.rsRevs[rs.Namespace+"/"+rs.Name] = rev
 	}
+	for _, ref := range rs.OwnerReferences {
+		if ref.UID != "" {
+			p.rsOwnerUID[rs.Namespace+"/"+rs.Name] = string(ref.UID)
+			break
+		}
+	}
+	p.mu.Unlock()
 	_ = sink.UpsertEntity(ctx, core.Entity{
 		ID:          id,
 		Kind:        "replicaset",
@@ -591,6 +646,28 @@ func (p *Plugin) ReadPodLogs(ctx context.Context, namespace, pod, container stri
 func (p *Plugin) Actions() []core.ActionSpec {
 	return []core.ActionSpec{
 		{
+			ID:           ActionWorkloadRollback,
+			Plugin:       "kubernetes",
+			Description:  "Roll back any Kubernetes workload (Deployment, StatefulSet, DaemonSet, or Argo Rollout) to its previous revision",
+			RiskTier:     core.RiskReversibleLow,
+			SupportsUndo: true,
+		},
+		{
+			ID:             ActionWorkloadScale,
+			Plugin:         "kubernetes",
+			Description:    "Scale a Kubernetes workload (Deployment or StatefulSet) to a target replica count",
+			RiskTier:       core.RiskReversibleLow,
+			RequiredParams: []string{"replicas"},
+			SupportsUndo:   true,
+		},
+		{
+			ID:           ActionWorkloadRestart,
+			Plugin:       "kubernetes",
+			Description:  "Trigger a rolling restart of a Kubernetes workload",
+			RiskTier:     core.RiskReversibleLow,
+			SupportsUndo: false,
+		},
+		{
 			ID:           ActionDeploymentRollback,
 			Plugin:       "kubernetes",
 			Description:  "Roll back a Kubernetes Deployment to its previous ReplicaSet revision",
@@ -617,8 +694,11 @@ func (p *Plugin) Actions() []core.ActionSpec {
 
 func (p *Plugin) Preview(ctx context.Context, req core.ActionRequest) (core.ActionPreview, error) {
 	ns, kind, name, err := ParseEntityID(req.TargetEntity)
-	if err != nil || kind != "deployment" {
-		return core.ActionPreview{Allowed: false, Summary: "target must be a k8s deployment"}, err
+	if err != nil || !isWorkloadKind(kind) {
+		return core.ActionPreview{Allowed: false, Summary: "target must be a supported k8s workload"}, err
+	}
+	if kind != "deployment" {
+		return p.previewWorkload(ctx, req, ns, kind, name)
 	}
 	dep, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
@@ -630,7 +710,7 @@ func (p *Plugin) Preview(ctx context.Context, req core.ActionRequest) (core.Acti
 	}
 
 	switch req.ActionID {
-	case ActionDeploymentRollback:
+	case ActionDeploymentRollback, ActionWorkloadRollback:
 		prevRS, err := p.findPreviousReplicaSet(ctx, dep)
 		if err != nil {
 			return core.ActionPreview{Allowed: false, Summary: err.Error(), BlastRadius: int(replicas)}, nil
@@ -644,7 +724,7 @@ func (p *Plugin) Preview(ctx context.Context, req core.ActionRequest) (core.Acti
 				"to_revision":   prevRS.Annotations["deployment.kubernetes.io/revision"],
 			},
 		}, nil
-	case ActionDeploymentScale:
+	case ActionDeploymentScale, ActionWorkloadScale:
 		target, err := intParam(req.Params, "replicas")
 		if err != nil {
 			return core.ActionPreview{Allowed: false, Summary: err.Error()}, nil
@@ -655,7 +735,7 @@ func (p *Plugin) Preview(ctx context.Context, req core.ActionRequest) (core.Acti
 			BlastRadius: int(max(replicas, int32(target))),
 			Diff:        map[string]any{"from_replicas": replicas, "to_replicas": target},
 		}, nil
-	case ActionDeploymentRestart:
+	case ActionDeploymentRestart, ActionWorkloadRestart:
 		return core.ActionPreview{
 			Allowed:     true,
 			Summary:     fmt.Sprintf("rolling restart %s/%s (%d replicas)", ns, name, replicas),
@@ -668,8 +748,11 @@ func (p *Plugin) Preview(ctx context.Context, req core.ActionRequest) (core.Acti
 
 func (p *Plugin) Execute(ctx context.Context, req core.ActionRequest) (core.ActionResult, error) {
 	ns, kind, name, err := ParseEntityID(req.TargetEntity)
-	if err != nil || kind != "deployment" {
-		return core.ActionResult{}, fmt.Errorf("invalid deployment entity %q", req.TargetEntity)
+	if err != nil || !isWorkloadKind(kind) {
+		return core.ActionResult{}, fmt.Errorf("invalid workload entity %q", req.TargetEntity)
+	}
+	if kind != "deployment" {
+		return p.executeWorkload(ctx, req, ns, kind, name)
 	}
 	dep, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
@@ -678,7 +761,7 @@ func (p *Plugin) Execute(ctx context.Context, req core.ActionRequest) (core.Acti
 
 	now := time.Now().UTC()
 	switch req.ActionID {
-	case ActionDeploymentRollback:
+	case ActionDeploymentRollback, ActionWorkloadRollback:
 		prevRS, err := p.findPreviousReplicaSet(ctx, dep)
 		if err != nil {
 			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
@@ -697,7 +780,7 @@ func (p *Plugin) Execute(ctx context.Context, req core.ActionRequest) (core.Acti
 			ExecutedAt:     now,
 		}, nil
 
-	case ActionDeploymentScale:
+	case ActionDeploymentScale, ActionWorkloadScale:
 		target, err := intParam(req.Params, "replicas")
 		if err != nil {
 			return core.ActionResult{}, err
@@ -719,7 +802,7 @@ func (p *Plugin) Execute(ctx context.Context, req core.ActionRequest) (core.Acti
 			ExecutedAt:     now,
 		}, nil
 
-	case ActionDeploymentRestart:
+	case ActionDeploymentRestart, ActionWorkloadRestart:
 		if dep.Spec.Template.Annotations == nil {
 			dep.Spec.Template.Annotations = make(map[string]string)
 		}
@@ -743,9 +826,12 @@ func (p *Plugin) Verify(ctx context.Context, req core.ActionRequest, _ core.Acti
 }
 
 func (p *Plugin) Undo(ctx context.Context, req core.ActionRequest, res core.ActionResult) (core.ActionResult, error) {
-	ns, _, name, err := ParseEntityID(req.TargetEntity)
+	ns, kind, name, err := ParseEntityID(req.TargetEntity)
 	if err != nil {
 		return core.ActionResult{}, err
+	}
+	if kind != "deployment" {
+		return p.undoWorkload(ctx, req, res, ns, kind, name)
 	}
 	dep, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
@@ -753,7 +839,7 @@ func (p *Plugin) Undo(ctx context.Context, req core.ActionRequest, res core.Acti
 	}
 	now := time.Now().UTC()
 	switch req.ActionID {
-	case ActionDeploymentRollback:
+	case ActionDeploymentRollback, ActionWorkloadRollback:
 		raw, _ := res.UndoToken["previous_template_json"].(string)
 		if raw == "" {
 			return core.ActionResult{}, fmt.Errorf("missing previous_template_json in undo token")
@@ -772,7 +858,7 @@ func (p *Plugin) Undo(ctx context.Context, req core.ActionRequest, res core.Acti
 			Summary:        fmt.Sprintf("undid rollback on %s/%s", ns, name),
 			ExecutedAt:     now,
 		}, nil
-	case ActionDeploymentScale:
+	case ActionDeploymentScale, ActionWorkloadScale:
 		prev, err := intParam(res.UndoToken, "previous_replicas")
 		if err != nil {
 			return core.ActionResult{}, err
@@ -801,8 +887,29 @@ func (p *Plugin) CheckKinds() []core.CheckKind {
 
 func (p *Plugin) RunCheck(ctx context.Context, entity core.Entity, _ map[string]any) (core.CheckResult, error) {
 	ns, kind, name, err := ParseEntityID(entity.ID)
-	if err != nil || kind != "deployment" {
+	if err != nil || !isWorkloadKind(kind) {
 		return core.CheckResult{EntityID: entity.ID, Kind: core.CheckReadiness, Passed: false, Detail: "unsupported entity", CheckedAt: time.Now().UTC()}, nil
+	}
+	if kind == "statefulset" {
+		sts, err := p.client.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return core.CheckResult{}, err
+		}
+		desired := int32(1)
+		if sts.Spec.Replicas != nil {
+			desired = *sts.Spec.Replicas
+		}
+		passed := desired > 0 && sts.Status.ReadyReplicas >= desired
+		return core.CheckResult{CheckID: "k8s.readiness", EntityID: entity.ID, Kind: core.CheckReadiness, Passed: passed, Value: float64(sts.Status.ReadyReplicas), Baseline: float64(desired), SampleSize: int(desired), Detail: fmt.Sprintf("ready=%d desired=%d", sts.Status.ReadyReplicas, desired), CheckedAt: time.Now().UTC()}, nil
+	}
+	if kind == "daemonset" {
+		ds, err := p.client.AppsV1().DaemonSets(ns).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return core.CheckResult{}, err
+		}
+		desired := ds.Status.DesiredNumberScheduled
+		passed := desired > 0 && ds.Status.NumberReady >= desired
+		return core.CheckResult{CheckID: "k8s.readiness", EntityID: entity.ID, Kind: core.CheckReadiness, Passed: passed, Value: float64(ds.Status.NumberReady), Baseline: float64(desired), SampleSize: int(desired), Detail: fmt.Sprintf("ready=%d desired=%d", ds.Status.NumberReady, desired), CheckedAt: time.Now().UTC()}, nil
 	}
 	dep, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
@@ -838,7 +945,7 @@ func (p *Plugin) findPreviousReplicaSet(ctx context.Context, dep *appsv1.Deploym
 	var owned []revRS
 	for i := range list.Items {
 		rs := &list.Items[i]
-		if !isOwnedBy(rs.OwnerReferences, dep.Name) {
+		if !isOwnedByRef(rs.OwnerReferences, dep.UID, "Deployment", dep.Name) {
 			continue
 		}
 		rev, _ := strconv.ParseInt(rs.Annotations["deployment.kubernetes.io/revision"], 10, 64)
@@ -938,12 +1045,19 @@ func (p *Plugin) isPodNewRevision(pod *corev1.Pod) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, ref := range pod.OwnerReferences {
-		if strings.EqualFold(ref.Kind, "ReplicaSet") {
-			rsRev := p.rsRevs[pod.Namespace+"/"+ref.Name]
+		switch strings.ToLower(ref.Kind) {
+		case "replicaset":
+			rsKey := pod.Namespace + "/" + ref.Name
+			rsRev := p.rsRevs[rsKey]
 			if rsRev == "" {
-				return true
+				return false
 			}
-			// Match against deployment name prefix (ReplicaSet name is "<dep>-<hash>")
+			if ownerUID := p.rsOwnerUID[rsKey]; ownerUID != "" {
+				if curRev := p.workloadRevByUID[ownerUID]; curRev != "" {
+					return rsRev == curRev
+				}
+			}
+			// Fallback when UID is absent (e.g. synthetic unit tests).
 			for k, depRev := range p.depRevs {
 				if strings.HasPrefix(k, pod.Namespace+"/") {
 					depName := strings.TrimPrefix(k, pod.Namespace+"/")
@@ -953,9 +1067,30 @@ func (p *Plugin) isPodNewRevision(pod *corev1.Pod) bool {
 				}
 			}
 			return false
+		case "statefulset", "daemonset":
+			podRev := pod.Labels["controller-revision-hash"]
+			if podRev == "" {
+				return false
+			}
+			if ref.UID != "" {
+				if cur, ok := p.crLatestRev[string(ref.UID)]; ok && cur.name != "" {
+					return podRev == cur.name
+				}
+				if curRev := p.workloadRevByUID[string(ref.UID)]; curRev != "" {
+					return podRev == curRev
+				}
+			}
+			ownerKey := strings.ToLower(ref.Kind) + ":" + pod.Namespace + "/" + ref.Name
+			if cur, ok := p.crLatestRev[ownerKey]; ok && cur.name != "" {
+				return podRev == cur.name
+			}
+			if curRev := p.depRevs[ownerKey]; curRev != "" {
+				return podRev == curRev
+			}
+			return false
 		}
 	}
-	return true
+	return false
 }
 
 func deploymentResourcesKey(containers []corev1.Container) string {
@@ -1003,14 +1138,30 @@ func (p *Plugin) FetchDeploymentLogs(ctx context.Context, entityID core.EntityID
 		txt, _, _ := p.ReadPodLogs(ctx, ns, name, "", 80)
 		return txt
 	}
-	if kind != "deployment" {
+	var sel *metav1.LabelSelector
+	switch kind {
+	case "deployment":
+		dep, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
+		if err != nil || dep.Spec.Selector == nil {
+			return ""
+		}
+		sel = dep.Spec.Selector
+	case "statefulset":
+		sts, err := p.client.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{})
+		if err != nil || sts.Spec.Selector == nil {
+			return ""
+		}
+		sel = sts.Spec.Selector
+	case "daemonset":
+		ds, err := p.client.AppsV1().DaemonSets(ns).Get(ctx, name, metav1.GetOptions{})
+		if err != nil || ds.Spec.Selector == nil {
+			return ""
+		}
+		sel = ds.Spec.Selector
+	default:
 		return ""
 	}
-	dep, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
-	if err != nil || dep.Spec.Selector == nil {
-		return ""
-	}
-	selector := metav1.FormatLabelSelector(dep.Spec.Selector)
+	selector := metav1.FormatLabelSelector(sel)
 	pods, err := p.client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
 		return ""
@@ -1172,7 +1323,6 @@ func (p *Plugin) scanPodLogsOnce(ctx context.Context, sink plugin.EventSink, sin
 		})
 	}
 }
-
 
 func (p *Plugin) matchesLogError(line string) bool {
 	p.mu.Lock()

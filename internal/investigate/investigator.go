@@ -57,7 +57,7 @@ func (inv *Investigator) RegisterReadOnlyTool(def llm.ToolDef, fn ToolFunc) {
 
 func (inv *Investigator) Investigate(ctx context.Context, incidentID string, det detect.Detection, podLogs string, newPodsOnly bool) (core.InvestigationResult, error) {
 	if det.Kind == "hard_failure" && (newPodsOnly || det.Signal.Labels["new_revision"] == "true") && len(det.RecentChanges) > 0 {
-		if chg, target, actionID, ok := selectFastPathChange(inv.graph, det); ok {
+		if chg, target, actionID, ok := selectFastPathChange(inv.graph, inv.registry, det); ok {
 			res := core.InvestigationResult{
 				Summary:       fmt.Sprintf("fast-path reflex: %s immediately after %s (%s)", det.Signal.Name, chg.Kind, chg.Summary),
 				TriggerChange: &chg,
@@ -299,7 +299,7 @@ func parseVerdictJSON(incidentID, content string, changes []core.Change) (core.I
 //     blame the config_hash/secret_hash directly.
 //  2. Otherwise, pick the most recent rollout, resource_change, or config_rollout on the root workload
 //     and propose k8s.deployment.rollback.
-func selectFastPathChange(g *graph.Graph, det detect.Detection) (core.Change, core.EntityID, string, bool) {
+func selectFastPathChange(g *graph.Graph, reg *plugin.Registry, det detect.Detection) (core.Change, core.EntityID, string, bool) {
 	rootID := det.EntityID
 	if g != nil {
 		rootID = g.RootOwner(det.EntityID)
@@ -330,7 +330,15 @@ func selectFastPathChange(g *graph.Graph, det detect.Detection) (core.Change, co
 		if target == "" {
 			target = rootID
 		}
-		return *latestDeploy, target, "k8s.deployment.rollback", true
+		actionID := "k8s.workload.rollback"
+		if reg != nil {
+			if _, _, ok := reg.ActionFor("k8s.workload.rollback"); !ok {
+				if _, _, ok2 := reg.ActionFor("k8s.deployment.rollback"); ok2 {
+					actionID = "k8s.deployment.rollback"
+				}
+			}
+		}
+		return *latestDeploy, target, actionID, true
 	}
 	return core.Change{}, "", "", false
 }

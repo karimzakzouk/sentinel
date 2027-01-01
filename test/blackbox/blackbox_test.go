@@ -716,3 +716,82 @@ func TestBlackBox_10_RealArgoCDAutoSyncPauseRollbackAndUndo(t *testing.T) {
 		t.Fatalf("expected Argo CD Application spec.syncPolicy.automated.selfHeal == true after undo, got %+v", appAfter.Object["spec"])
 	}
 }
+
+// Scenario 10: StatefulSet rollout crash -> Sentinel discovers StatefulSet via API/ownerReferences,
+// rolls back via ControllerRevision history, and verifies recovery under live traffic.
+func TestBlackBox_Scenario10_StatefulSetCrashRollbackAndVerify(t *testing.T) {
+	b := setupBB(t)
+	ctx := context.Background()
+	ns, name := "bb-auto", "sts-crash"
+	replicas := int32(1)
+
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		Spec: appsv1.StatefulSetSpec{
+			ServiceName: name,
+			Replicas:    &replicas,
+			Selector:    &metav1.LabelSelector{MatchLabels: map[string]string{"app": name}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": name}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:            "app",
+						Image:           "sentinel-testapp:blackbox",
+						ImagePullPolicy: corev1.PullNever,
+						Env:             []corev1.EnvVar{{Name: "MODE", Value: "healthy"}},
+						Ports:           []corev1.ContainerPort{{ContainerPort: 8081}},
+						ReadinessProbe: &corev1.Probe{
+							ProbeHandler:        corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt(8081)}},
+							InitialDelaySeconds: 1,
+							PeriodSeconds:       1,
+						},
+					}},
+				},
+			},
+		},
+	}
+	if _, err := b.kc.AppsV1().StatefulSets(ns).Create(ctx, sts, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create statefulset %s/%s: %v", ns, name, err)
+	}
+	_, _ = b.kc.CoreV1().Services(ns).Create(ctx, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"app": name},
+			Ports:    []corev1.ServicePort{{Port: 8081, TargetPort: intstr.FromInt(8081)}},
+		},
+	}, metav1.CreateOptions{})
+
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, err := b.kc.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{})
+		if err == nil && cur.Status.ReadyReplicas >= 1 {
+			break
+		}
+		time.Sleep(1 * time.Second)
+	}
+	b.deployLoadgen(t, ctx, ns, name)
+	time.Sleep(4 * time.Second)
+
+	// Roll out crashing revision on StatefulSet
+	cur, err := b.kc.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "MODE", Value: "crash"}}
+	if _, err := b.kc.AppsV1().StatefulSets(ns).Update(ctx, cur, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update statefulset to crash: %v", err)
+	}
+
+	targetID := core.EntityID("k8s://bb-auto/statefulset/sts-crash")
+	inc := b.waitIncident(t, targetID, 120*time.Second, func(i core.Incident) bool {
+		return i.State == core.IncidentResolved && i.Verification != nil && i.Verification.Passed
+	})
+	after, err := b.kc.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := after.Spec.Template.Spec.Containers[0].Env[0].Value; got != "healthy" {
+		t.Fatalf("expected StatefulSet rolled back to MODE=healthy, got %q (incident=%+v)", got, inc)
+	}
+	b.assertLedgerValid(t)
+}

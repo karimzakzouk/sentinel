@@ -265,7 +265,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 
 	if restErr == nil {
 		if kc, err := k8s.NewForConfig(restCfg); err == nil {
-			kp := k8splugin.New(kc, namespace).WithDetectionConfig(cfg.Detection)
+			kp := k8splugin.New(kc, namespace).WithDetectionConfig(cfg.Detection).WithDynamicClient(dynClient)
 			if err := reg.Register(kp); err != nil {
 				return err
 			}
