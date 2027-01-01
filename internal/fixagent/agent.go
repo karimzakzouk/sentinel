@@ -40,8 +40,10 @@ type FixRequest struct {
 	IncidentID      string
 	WorkspaceDir    string // isolated git working tree; Fix Agent has ZERO cluster-write tools
 	RootCauseDefect string
-	ErrorLogs       string
-	ErrorSignature  string
+	ErrorLogs            string
+	ErrorSignature       string
+	TriggerChangeSummary string // optional blamed change summary from change tracking
+	RecentDeployDiff     string // optional git diff between previous good revision and buggy commit
 
 	// Optional sandbox-backed two-phase harness fields (populated by FixPipeline when a
 	// verified FrozenRecipe exists; nil/empty falls back to single-phase proposal mode).
@@ -107,11 +109,11 @@ func (a *Agent) proposeTwoPhase(ctx context.Context, absWS string, req FixReques
 	evidenceCtx := buildEvidenceContext(absWS, req)
 
 	reproSteps := a.maxSteps / 2
-	if reproSteps < 6 {
-		reproSteps = 6
+	if reproSteps < 8 {
+		reproSteps = 8
 	}
-	if reproSteps > 10 {
-		reproSteps = 10
+	if reproSteps > 12 {
+		reproSteps = 12
 	}
 	repro, err := a.runReproPhase(ctx, absWS, req, evidenceCtx, reproSteps)
 	if err != nil {
@@ -119,8 +121,8 @@ func (a *Agent) proposeTwoPhase(ctx context.Context, absWS string, req FixReques
 	}
 
 	fixSteps := a.maxSteps
-	if fixSteps > 10 {
-		fixSteps = 10
+	if fixSteps > 14 {
+		fixSteps = 14
 	}
 	if fixSteps < 6 {
 		fixSteps = 6
@@ -297,7 +299,7 @@ func (a *Agent) runReproPhase(ctx context.Context, absWS string, req FixRequest,
 					lastFailure = "reproduction test PASSED on unpatched base commit"
 					feedback := fmt.Sprintf(
 						"error: submit_repro_test validation failed: your test PASSED (exit 0) on the unpatched base commit. "+
-							"A valid reproduction test MUST trigger the bug and FAIL on base with output matching %q.\nTest output:\n%s",
+							"A valid reproduction test MUST assert the EXPECTED HEALTHY behavior (e.g. no error / valid result) so it FAILS on the unpatched base commit with output matching %q and PASSES after the fix.\nTest output:\n%s",
 						req.ErrorSignature, tailOutput(runRes.Output, 2500),
 					)
 					log.Printf("fixagent[%s] repro step=%d passed on base (%s)", req.IncidentID, step+1, normPath)
@@ -804,7 +806,31 @@ func (a *Agent) validateAndCollectSubmitFix(absWS, rawArgs string, steps int) (F
 }
 
 func gitTrackedDiff(absWS string) (string, error) {
-	cmd := exec.Command("git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", absWS, "diff")
+	// Exclude binary files (e.g. .pyc/.class test-runner side effects) so git apply never fails on binary hunks.
+	numCmd := exec.Command("git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", absWS, "diff", "--numstat")
+	numOut, err := numCmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git diff --numstat failed: %w", err)
+	}
+	var textFiles []string
+	for _, line := range strings.Split(strings.TrimSpace(string(numOut)), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		if parts[0] == "-" && parts[1] == "-" {
+			continue // binary file
+		}
+		textFiles = append(textFiles, parts[2])
+	}
+	if len(textFiles) == 0 {
+		return "", nil
+	}
+	args := append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", absWS, "diff", "--"}, textFiles...)
+	cmd := exec.Command("git", args...)
 	diffOut, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("git diff failed: %w", err)

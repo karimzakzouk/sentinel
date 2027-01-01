@@ -315,13 +315,16 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				logsWithFeedback = errorLogs + "\n\nPrevious Judge rejection feedback (fix this in your next attempt):\n" + feedback
 			}
 
+			recentDiff, triggerSummary := extractRecentDeployDiff(ctx, baseDir, inc, x.job.PreviousImages)
 			fixReq := fixagent.FixRequest{
-				IncidentID:      inc.ID,
-				WorkspaceDir:    agentDir,
-				RootCauseDefect: rootCause,
-				ErrorLogs:       logsWithFeedback,
-				ErrorSignature:  errSig,
-				FrozenTestFiles: frozenTestSet,
+				IncidentID:           inc.ID,
+				WorkspaceDir:         agentDir,
+				RootCauseDefect:      rootCause,
+				ErrorLogs:            logsWithFeedback,
+				ErrorSignature:       errSig,
+				TriggerChangeSummary: triggerSummary,
+				RecentDeployDiff:     recentDiff,
+				FrozenTestFiles:      frozenTestSet,
 			}
 			if frozenRecipe != nil && frozenRecipe.Verified && len(frozenRecipe.TestCommand) > 0 {
 				recCopy := *frozenRecipe
@@ -745,4 +748,83 @@ func (fp *FixPipeline) recordBudgetExceeded(ctx context.Context, inc core.Incide
 			Summary:    statusMsg,
 		})
 	}
+}
+
+// extractRecentDeployDiff extracts the git diff between the last known good revision and HEAD
+// when change tracking / blame identified a trigger change or previous image.
+func extractRecentDeployDiff(ctx context.Context, baseDir string, inc core.Incident, prevImages string) (string, string) {
+	var triggerSummary string
+	var candidates []string
+	hasTrigger := false
+
+	if inc.Investigation != nil && inc.Investigation.TriggerChange != nil {
+		tc := inc.Investigation.TriggerChange
+		hasTrigger = true
+		triggerSummary = strings.TrimSpace(tc.Summary)
+		for _, k := range []string{"revision", "commit", "sha", "tag"} {
+			if v, ok := tc.Before[k].(string); ok && strings.TrimSpace(v) != "" {
+				candidates = append(candidates, strings.TrimSpace(v))
+			}
+		}
+		if prevImg := imageString(tc.Before["images"]); prevImg != "" {
+			if tag := imageTagRef(prevImg); tag != "" {
+				candidates = append(candidates, tag)
+			}
+		}
+	}
+	if prevImages != "" {
+		if tag := imageTagRef(prevImages); tag != "" {
+			candidates = append(candidates, tag)
+		}
+	}
+
+	headOut, err := exec.CommandContext(ctx, "git", "-C", baseDir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return "", triggerSummary
+	}
+	headSHA := strings.TrimSpace(string(headOut))
+
+	for _, cand := range candidates {
+		if prevSHA, ok := resolver.VerifyCommitExists(ctx, baseDir, cand); ok && prevSHA != headSHA {
+			logOut, _ := exec.CommandContext(ctx, "git", "-C", baseDir, "log", "--oneline", prevSHA+".."+headSHA).Output()
+			diffOut, dErr := exec.CommandContext(ctx, "git", "-C", baseDir, "diff", "--stat", "-p", prevSHA+".."+headSHA).Output()
+			if dErr == nil && len(strings.TrimSpace(string(diffOut))) > 0 {
+				var b strings.Builder
+				fmt.Fprintf(&b, "Commits (%s..%s):\n%s\nDiff:\n%s", prevSHA[:minInt(8, len(prevSHA))], headSHA[:minInt(8, len(headSHA))], strings.TrimSpace(string(logOut)), string(diffOut))
+				return b.String(), triggerSummary
+			}
+		}
+	}
+
+	if hasTrigger {
+		showOut, sErr := exec.CommandContext(ctx, "git", "-C", baseDir, "show", "--stat", "-p", "HEAD").Output()
+		if sErr == nil && len(strings.TrimSpace(string(showOut))) > 0 {
+			return string(showOut), triggerSummary
+		}
+	}
+	return "", triggerSummary
+}
+
+func imageTagRef(img string) string {
+	img = strings.TrimSpace(img)
+	if idx := strings.IndexByte(img, ','); idx >= 0 {
+		img = strings.TrimSpace(img[:idx])
+	}
+	if at := strings.IndexByte(img, '@'); at >= 0 {
+		img = img[:at]
+	}
+	if colon := strings.LastIndexByte(img, ':'); colon >= 0 {
+		tag := strings.TrimSpace(img[colon+1:])
+		if tag != "" && !strings.Contains(tag, "/") {
+			return tag
+		}
+	}
+	return ""
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

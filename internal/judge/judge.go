@@ -557,8 +557,22 @@ func SignatureMatchesOutput(output, signature string) bool {
 			return true
 		}
 	}
+	// Structured logs often wrap the diagnostic message as msg="...", error="...", err="...", or message="...".
+	// A unit test reproducing the underlying bug will typically emit that inner diagnostic message directly.
+	for _, key := range []string{"msg=\"", "error=\"", "err=\"", "message=\""} {
+		if idx := strings.Index(sig, key); idx >= 0 {
+			rest := sig[idx+len(key):]
+			if end := strings.IndexByte(rest, '"'); end >= minQuotedDiagnosticLen {
+				if strings.Contains(out, strings.TrimSpace(rest[:end])) {
+					return true
+				}
+			}
+		}
+	}
 	return false
 }
+
+const minQuotedDiagnosticLen = 16
 
 // minSignatureSuffixLen is the shortest ": "-delimited suffix accepted as a signature match.
 const minSignatureSuffixLen = 24

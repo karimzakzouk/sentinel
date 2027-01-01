@@ -14,6 +14,8 @@ var (
 	reFileLineColon  = regexp.MustCompile(`([A-Za-z0-9_./-]+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|java|kt|rb|php|cs|cpp|cc|c|h|hpp)):(\d+)`)
 	rePythonFileLine = regexp.MustCompile(`File "([^"]+)", line (\d+)`)
 	reSymbolHint     = regexp.MustCompile(`\b([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)\b`)
+	reDiffPlusFile   = regexp.MustCompile(`(?m)^\+\+\+ b/(.+)$`)
+	reQuotedLiteral  = regexp.MustCompile(`"([^"\n]{12,120})"`)
 )
 
 type fileLocation struct {
@@ -60,7 +62,21 @@ func buildEvidenceContext(absWS string, req FixRequest) string {
 		b.WriteString("\n")
 	}
 
-	implicated := discoverImplicatedFiles(absWS, allFiles, req.FrozenTestFiles, req.ErrorLogs+"\n"+req.ErrorSignature+"\n"+req.RootCauseDefect)
+	if strings.TrimSpace(req.TriggerChangeSummary) != "" || strings.TrimSpace(req.RecentDeployDiff) != "" {
+		b.WriteString("Recent deploy / blamed change evidence:\n")
+		if s := strings.TrimSpace(req.TriggerChangeSummary); s != "" {
+			b.WriteString("Trigger change: " + s + "\n")
+		}
+		if d := strings.TrimSpace(req.RecentDeployDiff); d != "" {
+			if len(d) > 6000 {
+				d = d[:6000] + "\n...[diff truncated]..."
+			}
+			b.WriteString(d + "\n")
+		}
+		b.WriteString("\n")
+	}
+
+	implicated := discoverImplicatedFiles(absWS, allFiles, req.FrozenTestFiles, req.ErrorLogs+"\n"+req.ErrorSignature+"\n"+req.RootCauseDefect, req.RecentDeployDiff)
 	implicatedDirs := make(map[string]bool)
 	if len(implicated) > 0 {
 		b.WriteString("Implicated source file(s) from incident evidence (1-indexed line numbers):\n")
@@ -123,7 +139,7 @@ func listRepoFiles(absWS string, maxFiles int) []string {
 	return files
 }
 
-func discoverImplicatedFiles(absWS string, repoFiles []string, frozenTests map[string]bool, evidence string) []fileLocation {
+func discoverImplicatedFiles(absWS string, repoFiles []string, frozenTests map[string]bool, evidence string, deployDiff string) []fileLocation {
 	const maxImplicated = 3
 	seen := make(map[string]bool)
 	var out []fileLocation
@@ -199,6 +215,73 @@ func discoverImplicatedFiles(absWS string, repoFiles []string, frozenTests map[s
 					continue
 				}
 				if idx := strings.Index(string(raw), symHint); idx >= 0 {
+					lineNum := 1 + strings.Count(string(raw)[:idx], "\n")
+					add(f, lineNum)
+				}
+			}
+		}
+	}
+	// Files modified in the blamed deploy diff (critical for config/regression bugs with no stack trace).
+	if len(out) < maxImplicated && strings.TrimSpace(deployDiff) != "" {
+		for _, m := range reDiffPlusFile.FindAllStringSubmatch(deployDiff, -1) {
+			if rel := matchToRepo(m[1]); rel != "" {
+				add(rel, 0)
+			}
+		}
+	}
+
+	// Fallback for non-crash HTTP/logic bugs without a stack trace: search for quoted literals and ": "-delimited error phrases from logs.
+	if len(out) < maxImplicated {
+		var phrases []string
+		for _, m := range reQuotedLiteral.FindAllStringSubmatch(evidence, -1) {
+			if lit := strings.TrimSpace(m[1]); len(lit) >= 12 {
+				phrases = append(phrases, lit)
+			}
+		}
+		for _, line := range strings.Split(evidence, "\n") {
+			parts := strings.Split(line, ": ")
+			for i := 1; i < len(parts); i++ {
+				p := strings.TrimSpace(parts[i])
+				// Strip trailing dynamic quoted arg (e.g. 'unsupported tax region "eu"' -> 'unsupported tax region')
+				if q := strings.IndexByte(p, '"'); q >= 10 {
+					p = strings.TrimSpace(p[:q])
+				}
+				if len(p) >= 10 && len(p) <= 80 {
+					phrases = append(phrases, p)
+				}
+			}
+		}
+		for _, lit := range phrases {
+			for _, f := range repoFiles {
+				if frozenTests[f] || seen[f] || len(out) >= maxImplicated {
+					continue
+				}
+				raw, err := os.ReadFile(filepath.Join(absWS, filepath.FromSlash(f)))
+				if err != nil || len(raw) > 256*1024 {
+					continue
+				}
+				if idx := strings.Index(string(raw), lit); idx >= 0 {
+					lineNum := 1 + strings.Count(string(raw)[:idx], "\n")
+					add(f, lineNum)
+				}
+			}
+		}
+	}
+	if false && len(out) < maxImplicated {
+		for _, m := range reQuotedLiteral.FindAllStringSubmatch(evidence, -1) {
+			lit := strings.TrimSpace(m[1])
+			if len(lit) < 12 {
+				continue
+			}
+			for _, f := range repoFiles {
+				if frozenTests[f] || seen[f] || len(out) >= maxImplicated {
+					continue
+				}
+				raw, err := os.ReadFile(filepath.Join(absWS, filepath.FromSlash(f)))
+				if err != nil || len(raw) > 256*1024 {
+					continue
+				}
+				if idx := strings.Index(string(raw), lit); idx >= 0 {
 					lineNum := 1 + strings.Count(string(raw)[:idx], "\n")
 					add(f, lineNum)
 				}

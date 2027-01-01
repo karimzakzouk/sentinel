@@ -1,0 +1,2 @@
+2027/01/01 18:36:43 invoice-service listening on 127.0.0.1:18191
+2027/01/01 18:36:43 ERROR: HTTP 500 /invoice subtotal=2500 region="eu": tax lookup failed: unsupported tax region "eu"

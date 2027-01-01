@@ -32,12 +32,13 @@ import (
 )
 
 type fixtureSpec struct {
-	Name      string
-	RepoDir   string
-	RepoURL   string
-	LogFile   string
-	RootCause string
-	Entity    string
+	Name         string
+	RepoDir      string
+	RepoURL      string
+	LogFile      string
+	RootCause    string
+	Entity       string
+	IncludeBlame bool // populate TriggerChange (v1 -> v2) to exercise change-tracking deploy diff
 }
 
 type runResult struct {
@@ -111,6 +112,31 @@ func TestBenchFix_PolyglotReliability(t *testing.T) {
 			LogFile:   "/tmp/ts-crash.log",
 			RootCause: "unhandled TypeError in cart.calculateTotal when SKU is missing from catalog",
 			Entity:    "k8s://bench/deployment/cart",
+		},
+		"multifile-go": {
+			Name:      "multifile-go",
+			RepoDir:   filepath.Join(fixRoot, "sentinel-fixture-multifile-go"),
+			RepoURL:   "https://github.com/karimzakzouk/sentinel-fixture-multifile-go",
+			LogFile:   filepath.Join("testdata", "multifile-go.log"),
+			RootCause: "HTTP 500 on /invoice for lowercase region codes due to missing region normalization",
+			Entity:    "k8s://bench/deployment/invoice",
+		},
+		"logic-py": {
+			Name:      "logic-py",
+			RepoDir:   filepath.Join(fixRoot, "sentinel-fixture-logic-py"),
+			RepoURL:   "https://github.com/karimzakzouk/sentinel-fixture-logic-py",
+			LogFile:   filepath.Join("testdata", "logic-py.log"),
+			RootCause: "HTTP 500 on /reserve rejecting valid exact-capacity stock reservations",
+			Entity:    "k8s://bench/deployment/inventory",
+		},
+		"regression-ts": {
+			Name:         "regression-ts",
+			RepoDir:      filepath.Join(fixRoot, "sentinel-fixture-regression-ts"),
+			RepoURL:      "https://github.com/karimzakzouk/sentinel-fixture-regression-ts",
+			LogFile:      filepath.Join("testdata", "regression-ts.log"),
+			RootCause:    "HTTP 504 upstream request timed out for standard tier after v2 config rollout",
+			Entity:       "k8s://bench/deployment/gateway",
+			IncludeBlame: true,
 		},
 	}
 
@@ -240,9 +266,19 @@ func runOneFixture(t *testing.T, spec fixtureSpec, v2SHA, errorLogs string, runI
 		Title:    spec.RootCause,
 		Severity: core.SeverityCritical,
 		State:    core.IncidentMitigating,
-		Investigation: &core.InvestigationResult{
-			RootCauseDefect: spec.RootCause,
-		},
+		Investigation: func() *core.InvestigationResult {
+			inv := &core.InvestigationResult{RootCauseDefect: spec.RootCause}
+			if spec.IncludeBlame {
+				v1Out, _ := exec.Command("git", "-C", spec.RepoDir, "rev-parse", "v1").CombinedOutput()
+				v1SHA := strings.TrimSpace(string(v1Out))
+				inv.TriggerChange = &core.Change{
+					Summary: "Rollout " + spec.Name + ":v1 -> " + spec.Name + ":v2",
+					Before:  map[string]any{"images": spec.Name + ":v1", "revision": v1SHA},
+					After:   map[string]any{"images": spec.Name + ":v2", "revision": v2SHA},
+				}
+			}
+			return inv
+		}(),
 		OpenedAt:  time.Now().UTC(),
 		UpdatedAt: time.Now().UTC(),
 	}

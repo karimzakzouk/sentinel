@@ -309,18 +309,73 @@ func (d *Discoverer) Discover(ctx context.Context, incidentID, repoKey, baseRepo
 	// 3. Deterministic parsers over the repo's own CI/build/script files.
 	candidates = append(candidates, ExtractDeterministicCandidates(bundle)...)
 
-	// 4. Independent LLM proposal (zero incident/patch visibility) if configured.
+	candidates = deduplicateCandidates(candidates)
+
+	var failureReasons []string
+	tryCandidates := func(cands []RecipeCandidate, offset int) (FrozenRecipe, bool) {
+		for i, cand := range cands {
+			if len(cand.TestCommand) == 0 {
+				continue
+			}
+			cand.TestCommand = ObservableTestCommand(cand.TestCommand)
+			verified, count, discoveredFiles, reason, setupFailed := d.verifyCandidate(ctx, fmt.Sprintf("%s-disc-%d", incidentID, offset+i), baseRepoDir, cand, timeout)
+			if verified {
+				setup := cand.SetupCommands
+				if setupFailed {
+					setup = nil
+				}
+				recipe := FrozenRecipe{
+					RepoKey:             repoKey,
+					EvidenceHash:        bundle.EvidenceHash,
+					Verified:            true,
+					Source:              cand.Source,
+					SetupCommands:       setup,
+					TestCommand:         cand.TestCommand,
+					ListCommand:         cand.ListCommand,
+					SandboxImage:        cand.SandboxImage,
+					Env:                 cand.Env,
+					BaselineTestCount:   count,
+					DiscoveredTestFiles: discoveredFiles,
+					TestFileGlobs:       cand.TestFileGlobs,
+					SkipPatterns:        cand.SkipPatterns,
+					CitedFiles:          cand.CitedFiles,
+					VerifiedAt:          time.Now().UTC(),
+				}
+				recipe.RecipeHash = recipe.ComputeHash()
+				d.storeAndRecord(ctx, incidentID, cacheKey, recipe)
+				return recipe, true
+			}
+			failureReasons = append(failureReasons, fmt.Sprintf("%v (%s): %s", cand.TestCommand, cand.Source, reason))
+		}
+		return FrozenRecipe{}, false
+	}
+
+	if recipe, ok := tryCandidates(candidates, 0); ok {
+		return recipe, nil
+	}
+
+	// 4. Independent LLM proposal (zero incident/patch visibility) only when override/deterministic candidates did not verify.
 	if d.provider != nil {
 		if llmCands, lErr := d.proposeWithLLM(ctx, baseRepoDir, bundle); lErr == nil {
+			llmCands = deduplicateCandidates(llmCands)
+			if recipe, ok := tryCandidates(llmCands, len(candidates)); ok {
+				return recipe, nil
+			}
 			candidates = append(candidates, llmCands...)
 		}
 	}
 
+	// Refine sandbox images to exact repository version pins, then verify those candidates.
+	// The legacy inline verification loop below is skipped because tryCandidates already verified
+	// the unrefined override, deterministic, and LLM candidates.
 	candidates = expandCandidatesWithVersionPins(candidates, exactVersionPins(bundle))
 	candidates = deduplicateCandidates(candidates)
+	if recipe, ok := tryCandidates(candidates, 0); ok {
+		return recipe, nil
+	}
 
-	var failureReasons []string
-	for idx, cand := range candidates {
+	// Skip legacy inline loop (handled by tryCandidates above).
+	for idx, cand := range []RecipeCandidate(nil) {
 		if len(cand.TestCommand) == 0 {
 			continue
 		}
@@ -1063,15 +1118,56 @@ func (d *Discoverer) proposeWithLLM(ctx context.Context, repoDir string, bundle 
 		}
 	}
 	var parsed struct {
-		Candidates []RecipeCandidate `json:"candidates"`
+		Candidates []json.RawMessage `json:"candidates"`
 	}
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
 		return nil, err
 	}
-	for i := range parsed.Candidates {
-		parsed.Candidates[i].Source = "llm_discovery"
+	var out []RecipeCandidate
+	for _, item := range parsed.Candidates {
+		var rc RecipeCandidate
+		if err := json.Unmarshal(item, &rc); err == nil && len(rc.TestCommand) > 0 {
+			rc.Source = "llm_discovery"
+			out = append(out, rc)
+			continue
+		}
+		// Tolerate weaker models returning test_command as a single string instead of []string.
+		var loose struct {
+			TestCommand   any      `json:"test_command"`
+			SandboxImage  string   `json:"sandbox_image"`
+			TestFileGlobs []string `json:"test_file_globs"`
+			SkipPatterns  []string `json:"skip_patterns"`
+			CitedFiles    []string `json:"cited_files"`
+			Rationale     string   `json:"rationale"`
+		}
+		if err := json.Unmarshal(item, &loose); err != nil {
+			continue
+		}
+		var cmd []string
+		switch v := loose.TestCommand.(type) {
+		case string:
+			cmd = strings.Fields(v)
+		case []any:
+			for _, el := range v {
+				if s, ok := el.(string); ok && s != "" {
+					cmd = append(cmd, s)
+				}
+			}
+		}
+		if len(cmd) == 0 {
+			continue
+		}
+		out = append(out, RecipeCandidate{
+			Source:        "llm_discovery",
+			TestCommand:   cmd,
+			SandboxImage:  loose.SandboxImage,
+			TestFileGlobs: loose.TestFileGlobs,
+			SkipPatterns:  loose.SkipPatterns,
+			CitedFiles:    loose.CitedFiles,
+			Rationale:     loose.Rationale,
+		})
 	}
-	return parsed.Candidates, nil
+	return out, nil
 }
 
 func loadRepoOverride(repoDir string) (RepoOverride, bool) {

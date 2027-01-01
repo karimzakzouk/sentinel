@@ -1,0 +1,1 @@
+ERROR status=500 path=/reserve sku=WIDGET-42 available=10 reserved=5 requested=5 msg="reservation rejected: insufficient stock"
