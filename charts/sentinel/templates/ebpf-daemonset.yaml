@@ -5,7 +5,7 @@ metadata:
   name: {{ .Release.Name }}-sentinel-ebpf
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: sentinel
+    app.kubernetes.io/name: sentinel-ebpf
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: ebpf-agent
     app.kubernetes.io/part-of: sentinel
@@ -15,7 +15,7 @@ kind: ClusterRole
 metadata:
   name: {{ .Release.Name }}-sentinel-ebpf
   labels:
-    app.kubernetes.io/name: sentinel
+    app.kubernetes.io/name: sentinel-ebpf
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: ebpf-agent
     app.kubernetes.io/part-of: sentinel
@@ -32,7 +32,7 @@ kind: ClusterRoleBinding
 metadata:
   name: {{ .Release.Name }}-sentinel-ebpf
   labels:
-    app.kubernetes.io/name: sentinel
+    app.kubernetes.io/name: sentinel-ebpf
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: ebpf-agent
     app.kubernetes.io/part-of: sentinel
@@ -53,21 +53,21 @@ metadata:
   name: {{ .Release.Name }}-sentinel-ebpf
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: sentinel
+    app.kubernetes.io/name: sentinel-ebpf
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: ebpf-agent
     app.kubernetes.io/part-of: sentinel
 spec:
   selector:
     matchLabels:
-      app.kubernetes.io/name: sentinel
+      app.kubernetes.io/name: sentinel-ebpf
       app.kubernetes.io/instance: {{ .Release.Name }}
       app.kubernetes.io/component: ebpf-agent
       app.kubernetes.io/part-of: sentinel
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: sentinel
+        app.kubernetes.io/name: sentinel-ebpf
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: ebpf-agent
         app.kubernetes.io/part-of: sentinel
