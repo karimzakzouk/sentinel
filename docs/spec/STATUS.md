@@ -133,3 +133,18 @@ Applied the deterministic-discovery-first principle across items 1–7 and 9–1
 - Budgets: `sentinel-monthly-100` ($100; alerts at 50% and 80% actual, 100% forecast) and `sentinel-monthly-25` ($25; alerts at 80% and 100% actual).
 - `89b5d8c`: HTTP 429 with a short Retry-After now waits and retries the same preferred endpoint instead of failing over immediately; `retry-after-ms` is parsed. A Go repro test whose package clause does not match its directory is placed in the unique directory that declares that package, so the base run exercises the defect instead of failing to build.
 - CI [53140592631](https://github.com/karimzakzouk/sentinel/actions/runs/53140592631) on `89b5d8c`: all 5 jobs green. Live job opened https://github.com/karimzakzouk/sentinel-fixture/pull/10 as `tier_a_sealed_differential` on attempt 3, all attempts on `azure-gpt-4.1-mini`, no HTTP 429. Attempt 1 repro `repro_test.go` failed to compile (`undefined: checkout`); attempt 2 patch did not apply to `checkout/checkout_test.go`. Both were correctly rejected.
+
+## 2027-01-01 — Model-independent two-phase fix harness & polyglot benchmark (Africa/Cairo)
+- Replaced blind single-shot fix proposals with a two-phase, sandbox-feedback-driven harness (`internal/fixagent/agent.go`, `internal/fixagent/context.go`, `internal/judge/judge.go`, `internal/engine/fix_pipeline.go`):
+  - Pre-discovers and freezes the test recipe + existing test file hashes on BASE via `Judge.DiscoverRecipe`.
+  - Builds generic, language-agnostic evidence context (implicated files with 1-indexed line numbers from stack frames, read-only existing test conventions, discovered test command).
+  - **Phase 1 (Repro-First):** `submit_repro_test` runs the frozen test command on unpatched BASE in the egress-sealed sandbox and feeds back exact compile errors, "PASSED on base", or signature mismatches until verified, then freezes the repro test.
+  - **Phase 2 (Fix):** Structurally refuses edits to frozen existing tests and the frozen repro test, returns numbered file content on edit/test failures, and verifies the full suite + baseline test count on `submit_fix` before handing off to the unweakened Independent Judge.
+- Extended `discovery.ParseTestCount` to recognize Python `unittest` (`Ran N tests in ...`) and Node built-in `node --test` (`# tests N` / `ℹ tests N`).
+- Added two new polyglot fixture repos with real HTTP servers, `v1`/`v2` tags, and real crash logs: `karimzakzouk/sentinel-fixture-py` (Python `KeyError`, verified Tier A PR #1) and `karimzakzouk/sentinel-fixture-ts` (Node/JS `TypeError`, verified Tier A PR #1).
+- Honest N=10 benchmark per fixture (`test/benchfix/benchfix_test.go`, $0.10/incident budget, unweakened Judge) on Azure `gpt-4.1-mini`:
+  - Go (`sentinel-fixture`): **10/10 Tier A** (median 15,288 tokens, $0.0045/fix, avg $0.0078).
+  - Python (`sentinel-fixture-py`): **10/10 Tier A** (median 13,534 tokens, $0.0042/fix, avg $0.0043).
+  - Node/JS (`sentinel-fixture-ts`): **9/10 Tier A** (median 43,973 tokens, $0.0127/fix, avg $0.0117).
+  - Overall: **29/30 (96.7%) Tier A** across 3 languages & 3 bug classes.
+  - Weak free-tier models (`openai/gpt-oss-20b`, `qwen/qwen3.8-27b` on Groq; OpenRouter free) hit immediate HTTP 429 rate/quota limits during benchmarking.

@@ -56,7 +56,11 @@ Each subsystem below is grounded in the empirical findings documented in `/works
   5. Explicit user `ServiceRepoMap` config (or escalate to human asking for repo mapping)
 - **Fix Agent (ReAct loop):**
   - Provider-agnostic LLM client (OpenAI-compatible + Anthropic) with exponential backoff on HTTP 429/5xx, strict per-incident token/dollar/step budgets, stuck-loop detector, and context condensation.
-  - **Zero cluster-write tools.** Built-in ACI tools: `read_file`, `search_code`, `list_files`, `edit_file`, `git_log`, `git_diff`, `run_tests`, plus admin-allowlisted read-only MCP tools.
+  - **Zero cluster-write tools.** Built-in local tools: `list_files`, `read_file` (with 1-indexed line numbers), `edit_file`, `replace_lines`, `git_diff`, `run_tests`, `submit_repro_test`, and `submit_fix`.
+  - **Model-Independent Two-Phase Feedback Harness (`internal/fixagent`, `internal/engine/fix_pipeline.go`):**
+    - **Pre-discovery & Evidence Context (`internal/fixagent/context.go`):** Before the agent runs, `Judge.DiscoverRecipe` freezes the repository test recipe and existing test file hashes on BASE. A generic, language-agnostic context builder extracts stack-frame/location hints from the incident logs, surfaces the implicated source files with 1-indexed line numbers, shows read-only existing test conventions, and lists the discovered frozen test command.
+    - **Phase 1 — Repro-First Loop:** The agent has no edit tools for existing files. `submit_repro_test` writes a brand-new test file, refuses overwriting existing/frozen files or skip directives, and immediately runs the frozen recipe on unpatched BASE in the egress-sealed sandbox. Compile errors, "PASSED on base", and signature mismatches are fed back verbatim until a repro compiles and fails on BASE with the incident signature; the repro is then **frozen**.
+    - **Phase 2 — Fix Loop:** Runs against a workspace containing the frozen repro test. `edit_file` and `replace_lines` structurally refuse modifying any frozen existing test file or the frozen repro test, return numbered file content on edit failure, and `submit_fix` verifies the frozen test suite + baseline test count inside the sandbox (feeding back exact failure output + current modified file contents on failure) before handing off to the Independent Judge.
   - All logs and external inputs are redacted (`internal/redact`) and wrapped in untrusted-data framing to mitigate prompt injection.
 
 ## 8. Sandbox & Independent Anti-Gaming Judge

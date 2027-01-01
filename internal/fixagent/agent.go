@@ -377,7 +377,7 @@ func (a *Agent) runFixPhase(ctx context.Context, absWS string, req FixRequest, e
 					"old_string": map[string]any{"type": "string"},
 					"new_string": map[string]any{"type": "string"},
 				},
-				"required": []string{"path", "old_string", "new_string"},
+				"required": []string{"path", "new_string"},
 			},
 		},
 		{
@@ -424,7 +424,7 @@ func (a *Agent) runFixPhase(ctx context.Context, absWS string, req FixRequest, e
 		"RULES:",
 		"1. Make the smallest clean fix to production code that fixes the root cause so the frozen reproduction test AND all existing baseline tests PASS.",
 		"2. NEVER edit, overwrite, or skip any existing test file or the frozen reproduction test (the tools and an independent Judge enforce this).",
-		"3. Prefer edit_file with exact old_string/new_string from the file (use replace_lines only if edit_file fails). Read the frozen reproduction test carefully and make your production fix satisfy BOTH the frozen reproduction test's exact assertions AND all existing baseline tests.",
+		"3. Prefer edit_file with exact old_string/new_string from the file (or empty old_string to rewrite a small production file cleanly if an earlier edit introduced a syntax error). Read the frozen reproduction test carefully and handle missing/invalid inputs safely without crashing so BOTH the frozen reproduction test and all baseline tests pass (do NOT replace one uncaught exception with another uncaught exception unless the frozen test explicitly expects one).",
 		"4. Call submit_fix with a short summary once your production code fix is in place; it will run the real test suite and return exact errors if anything still fails.",
 	}, "\n")
 
@@ -442,7 +442,6 @@ func (a *Agent) runFixPhase(ctx context.Context, absWS string, req FixRequest, e
 
 	var lastCallSig string
 	repeatCount := 0
-	consecutiveSubmitFails := 0
 	lastFailure := "no fix submitted"
 
 	for step := 0; step < maxSteps; step++ {
@@ -534,14 +533,11 @@ func (a *Agent) runFixPhase(ctx context.Context, absWS string, req FixRequest, e
 					return FixProposal{}, fmt.Errorf("sandbox verification in submit_fix: %w", runErr)
 				}
 				if runRes.ExitCode != 0 {
-					consecutiveSubmitFails++
 					lastFailure = fmt.Sprintf("patched test suite failed (exit %d)", runRes.ExitCode)
-					log.Printf("fixagent[%s] fix step=%d submit_fix test failed exit=%d (consecutive=%d)", req.IncidentID, step+1, runRes.ExitCode, consecutiveSubmitFails)
-					if consecutiveSubmitFails >= 3 {
-						return FixProposal{}, fmt.Errorf("fix failed %d consecutive test runs: %s", consecutiveSubmitFails, lastFailure)
-					}
-					feedback := fmt.Sprintf("error: submit_fix validation failed: test suite FAILED (exit %d). Read the error and the frozen repro test carefully, fix the production code, and retry.\nCurrent git diff:\n%s\nOutput:\n%s",
-						runRes.ExitCode, tailOutput(diffOut, 1200), tailOutput(runRes.Output, 2500))
+					log.Printf("fixagent[%s] fix step=%d submit_fix test failed exit=%d", req.IncidentID, step+1, runRes.ExitCode)
+					modSnapshot := currentModifiedFilesSnapshot(absWS, diffOut, 2, 120)
+					feedback := fmt.Sprintf("error: submit_fix validation failed: test suite FAILED (exit %d). Fix the error and retry.\n%sOutput:\n%s",
+						runRes.ExitCode, modSnapshot, tailOutput(runRes.Output, 2500))
 					msgs = append(msgs, llm.Message{Role: llm.RoleTool, ToolCallID: tc.ID, Content: feedback})
 					continue
 				}
@@ -1064,4 +1060,38 @@ func safeJoin(base, rel string) (string, error) {
 		return "", fmt.Errorf("path %q escapes workspace", rel)
 	}
 	return full, nil
+}
+
+func currentModifiedFilesSnapshot(absWS, diffOut string, maxFiles, maxLines int) string {
+	var paths []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(diffOut, "\n") {
+		if strings.HasPrefix(line, "+++ b/") {
+			p := filepath.ToSlash(filepath.Clean(strings.TrimSpace(strings.TrimPrefix(line, "+++ b/"))))
+			if p != "" && p != "/dev/null" && !seen[p] {
+				seen[p] = true
+				paths = append(paths, p)
+				if len(paths) >= maxFiles {
+					break
+				}
+			}
+		}
+	}
+	if len(paths) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Current modified file(s):\n")
+	for _, rel := range paths {
+		abs, err := safeJoin(absWS, rel)
+		if err != nil {
+			continue
+		}
+		raw, err := os.ReadFile(abs)
+		if err != nil {
+			continue
+		}
+		fmt.Fprintf(&b, "--- %s ---\n%s\n", rel, formatRelevantFileExcerpt(string(raw), 0, maxLines))
+	}
+	return b.String()
 }
