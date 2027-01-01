@@ -272,7 +272,11 @@ func executeLocalTool(absWS, name string, args map[string]any) (string, error) {
 		}
 		orig := string(b)
 		if !strings.Contains(orig, oldStr) {
-			return "", fmt.Errorf("old_string not found in %s", args["path"])
+			snippet := orig
+			if len(snippet) > 4096 {
+				snippet = snippet[:4096] + "\n...(truncated)"
+			}
+			return "", fmt.Errorf("old_string not found in %s (whitespace/tabs must match verbatim, or pass empty old_string to write the full file). Current file contents:\n%s", args["path"], snippet)
 		}
 		updated := strings.Replace(orig, oldStr, newStr, 1)
 		return "edited file", os.WriteFile(p, []byte(updated), 0644)
