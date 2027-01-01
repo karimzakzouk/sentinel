@@ -21,7 +21,7 @@
 ## Live Groq LLM Fix Agent + Anti-Gaming Judge + Real GitHub PR E2E (`test/livefix`)
 
 - **Fixture repo:** [`karimzakzouk/sentinel-fixture`](https://github.com/karimzakzouk/sentinel-fixture) — small Go checkout microservice with OCI `org.opencontainers.image.source` and `org.opencontainers.image.revision` labels, healthy tag `v1` (`f991081`), and buggy tag `v2` (`77b2cb1`) with a real latent nil-pointer dereference in `checkout.ApplyDiscount` when `LookupCoupon(code)` returns `nil` on an unknown coupon (`/healthz` stays 200 and existing unit tests pass on `v2`, while `/checkout?coupon=UNKNOWN` panics with HTTP 500).
-- **Real LLM:** Groq OpenAI-compatible API (`https://api.groq.com/openai/v1`), model `openai/gpt-oss-120b` (configured via Helm values, never hardcoded).
+- **Real LLM:** Groq OpenAI-compatible API (`https://api.groq.com/openai/v1`), configurable via Helm values (never hardcoded) — live-verified with both `openai/gpt-oss-120b` and `qwen/qwen3.8-27b`.
 - **CI Secrets Note:** Encrypted GitHub Actions repository secrets configured on `karimzakzouk/sentinel`:
   - `GROQ_API_KEY`: Groq API key for the live LLM fix job.
   - `SENTINEL_FORGE_TOKEN`: GitHub token (stored from `$GITHUB_SENTINEL_TOKEN`) used solely by the gated `live-groq-fix-pr` job (runs **only** on `push` to `refs/heads/v3`, never on forked PRs) so Sentinel can push a fix branch and open a real PR on `karimzakzouk/sentinel-fixture`.

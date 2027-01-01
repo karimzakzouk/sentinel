@@ -110,6 +110,7 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 			return
 		}
 		if err := judge.SnapshotBaseRepo(ctx, baseDir, agentDir); err != nil {
+			log.Printf("fix-pipeline[%s]: attempt %d snapshot base repo failed: %v", inc.ID, attempt, err)
 			_ = os.RemoveAll(agentDir)
 			return
 		}

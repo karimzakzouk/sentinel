@@ -239,9 +239,15 @@ func (c *HTTPClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse, e
 				return parsed, nil
 			} else if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 				lastErr = fmt.Errorf("llm HTTP %d: %s", resp.StatusCode, string(raw))
+				if strings.EqualFold(resp.Header.Get("X-Should-Retry"), "false") {
+					return ChatResponse{}, lastErr
+				}
 				delay := c.baseDelay << attempt
 				if ra := resp.Header.Get("Retry-After"); ra != "" {
 					if secs, convErr := strconv.Atoi(ra); convErr == nil && secs > 0 {
+						if secs > 60 {
+							return ChatResponse{}, lastErr
+						}
 						delay = time.Duration(secs) * time.Second
 					}
 				}
