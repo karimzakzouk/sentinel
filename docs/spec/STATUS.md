@@ -63,3 +63,13 @@ Sentinel is built into a container image, `kind load`ed, and installed with a **
 1. **Local box container runtime:** This Linux sandbox lacks kernel/cgroup privileges for Docker/kind, so real-cluster E2E runs in GitHub Actions (`ubuntu-latest` + `kind` + Calico).
 2. **Live Argo CD annotation-tracking dual-Application test:** Live E2E runs vanilla Argo CD 2.x default label tracking (`app.kubernetes.io/instance`); annotation tracking (`argocd.argoproj.io/tracking-id`) and `status.resources` fallback are unit-tested against `DynamicPatchClient`.
 3. **Multi-provider live LLM matrix:** Live CI proves Groq OpenAI-compatible (`openai/gpt-oss-120b`); Anthropic native and other OpenAI-compatible providers are covered by unit tests in `internal/llm`.
+
+## Hardening & Root-Cause Fixes Completed (2027-01-01)
+- **All 5/5 CI jobs green on `v3`** — Run #27: https://github.com/karimzakzouk/sentinel/actions/runs/53076096861 (commit `c491785`).
+- **Multi-Endpoint LLM Failover Router (`internal/llm/client.go`, `internal/llm/protocol.go`):** Ordered `llm.endpoints[]` config with pluggable `ProtocolAdapter` interface (built-in `openai`, `anthropic`; extensible for Bedrock/Gemini), explicit `base_url`, per-endpoint cooldowns honoring `Retry-After` and `X-Should-Retry`, short in-call TPM wait (`<=25s`) to preserve active Fix Agent state, and explicit `AllEndpointsExhaustedError` recording `FixStatus`, ledger `fix_skipped_rate_limited`, notification, and deferred retry.
+- **Fix Agent Tooling & Context Compaction (`internal/fixagent/agent.go`):**
+  - `edit_file`: CRLF normalization, unique exact-match check (rejects ambiguous multi-matches), and unique whitespace-normalized line-block match (eliminates Go tab-vs-space failures).
+  - `replace_lines`: 1-indexed inclusive line-range replacement tool; `read_file` emits raw text without line-number prefixes.
+  - `compactHistory`: bounds ReAct prompt growth from $O(N^2)$ to $O(1)$ by compacting older large tool outputs (reduced live fix run from 162,781 tokens → 22,850 tokens).
+- **Per-Incident Budget Policy (`internal/llm/client.go`, `internal/engine/fix_pipeline.go`):** Exported `llm.ErrBudgetExceeded`; `FixPipeline` fails fast on budget exhaustion (no wasted retries), records `FixStatus`, logs `fix_skipped_budget_exceeded`, and notifies.
+- **Live End-to-End PR Proof:** https://github.com/karimzakzouk/sentinel-fixture/pull/5 opened on attempt 1 via `groq-20b` (`openai/gpt-oss-20b`, failed over from `groq-120b` RPD 429), 22,850 tokens, est. $0.086334, Judge `tier_a_sealed_differential` approved, touching only `checkout/checkout.go` and new `checkout/repro_test.go`.
