@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -28,13 +29,23 @@ type OwnerLookupClient interface {
 	FindOwnerByStatusResource(ctx context.Context, apiVersion, kind, ownerNamespace, statusPath, targetKind, targetNamespace, targetName string) (string, error)
 }
 
-// PauseToken captures the matched adapter and target controller object so Resume can undo Pause.
+// ObjectGetter is an optional extension of PatchClient that reads the live owner object before
+// pausing so Resume can restore the exact pre-pause field values instead of a static template.
+type ObjectGetter interface {
+	GetObject(ctx context.Context, apiVersion, kind, namespace, name string) (map[string]any, error)
+}
+
+// PauseToken captures the matched adapter, target controller object, and exact pre-pause snapshot
+// so Resume restores the original state verbatim without enabling settings the user did not have.
 type PauseToken struct {
-	AdapterName string `json:"adapter_name"`
-	APIVersion  string `json:"api_version"`
-	Kind        string `json:"kind"`
-	Namespace   string `json:"namespace"`
-	Name        string `json:"name"`
+	AdapterName      string         `json:"adapter_name"`
+	APIVersion       string         `json:"api_version"`
+	Kind             string         `json:"kind"`
+	Namespace        string         `json:"namespace"`
+	Name             string         `json:"name"`
+	RestorePatch     map[string]any `json:"restore_patch,omitempty"`
+	RestorePatchType string         `json:"restore_patch_type,omitempty"`
+	AlreadyPaused    bool           `json:"already_paused,omitempty"`
 }
 
 // Engine loads declarative YAML IntegrationAdapters (built-in + user overrides) and executes
@@ -83,9 +94,31 @@ func (e *Engine) Match(entity core.Entity) (plugin.IntegrationAdapter, bool) {
 func (e *Engine) PauseIfManaged(ctx context.Context, entity core.Entity) (*PauseToken, error) {
 	lookup, hasLookup := e.patcher.(OwnerLookupClient)
 
+	getter, hasGetter := e.patcher.(ObjectGetter)
+
 	applyPause := func(adapter plugin.IntegrationAdapter, ns, name string) (*PauseToken, error) {
 		if e.patcher == nil {
 			return nil, fmt.Errorf("gitops engine has no patch client configured for adapter %s", adapter.Metadata.Name)
+		}
+		tok := &PauseToken{
+			AdapterName:      adapter.Metadata.Name,
+			APIVersion:       adapter.Spec.OwnerRef.APIVersion,
+			Kind:             adapter.Spec.OwnerRef.Kind,
+			Namespace:        ns,
+			Name:             name,
+			RestorePatchType: adapter.Spec.Pause.PatchType,
+		}
+		if hasGetter {
+			liveObj, err := getter.GetObject(ctx, adapter.Spec.OwnerRef.APIVersion, adapter.Spec.OwnerRef.Kind, ns, name)
+			if err != nil {
+				return nil, fmt.Errorf("read %s (%s/%s) before pause: %w", adapter.Metadata.Name, ns, name, err)
+			}
+			restore, alreadyPaused := buildRestorePatch(liveObj, adapter.Spec.Pause.Patch)
+			if alreadyPaused {
+				tok.AlreadyPaused = true
+				return tok, nil
+			}
+			tok.RestorePatch = restore
 		}
 		patchBytes, err := json.Marshal(adapter.Spec.Pause.Patch)
 		if err != nil {
@@ -94,13 +127,7 @@ func (e *Engine) PauseIfManaged(ctx context.Context, entity core.Entity) (*Pause
 		if err := e.patcher.PatchObject(ctx, adapter.Spec.OwnerRef.APIVersion, adapter.Spec.OwnerRef.Kind, ns, name, adapter.Spec.Pause.PatchType, patchBytes); err != nil {
 			return nil, fmt.Errorf("pause %s (%s/%s): %w", adapter.Metadata.Name, ns, name, err)
 		}
-		return &PauseToken{
-			AdapterName: adapter.Metadata.Name,
-			APIVersion:  adapter.Spec.OwnerRef.APIVersion,
-			Kind:        adapter.Spec.OwnerRef.Kind,
-			Namespace:   ns,
-			Name:        name,
-		}, nil
+		return tok, nil
 	}
 
 	// Pass 1: direct label/annotation selectors (verified via ObjectExists when supported).
@@ -149,10 +176,22 @@ func (e *Engine) PauseIfManaged(ctx context.Context, entity core.Entity) (*Pause
 	return nil, nil
 }
 
-// Resume reverses a prior PauseIfManaged using the matched adapter's resume patch.
+// Resume reverses a prior PauseIfManaged by restoring the exact pre-pause snapshot recorded in
+// PauseToken (falling back to the adapter's static resume patch only when no snapshot was captured).
 func (e *Engine) Resume(ctx context.Context, tok *PauseToken) error {
-	if tok == nil || e.patcher == nil {
+	if tok == nil || e.patcher == nil || tok.AlreadyPaused {
 		return nil
+	}
+	if len(tok.RestorePatch) > 0 {
+		patchBytes, err := json.Marshal(tok.RestorePatch)
+		if err != nil {
+			return err
+		}
+		pt := tok.RestorePatchType
+		if pt == "" {
+			pt = "merge"
+		}
+		return e.patcher.PatchObject(ctx, tok.APIVersion, tok.Kind, tok.Namespace, tok.Name, pt, patchBytes)
 	}
 	for _, a := range e.adapters {
 		if a.Metadata.Name == tok.AdapterName && a.Spec.Resume != nil {
@@ -164,6 +203,66 @@ func (e *Engine) Resume(ctx context.Context, tok *PauseToken) error {
 		}
 	}
 	return nil
+}
+
+// buildRestorePatch snapshots the exact values in currentObj for every leaf mutated by pausePatch.
+// If every leaf in currentObj already equals the paused value (including missing == nil),
+// alreadyPaused is true so Sentinel avoids mutating the object on pause and resume.
+func buildRestorePatch(currentObj, pausePatch map[string]any) (map[string]any, bool) {
+	if len(pausePatch) == 0 {
+		return nil, true
+	}
+	restore := make(map[string]any, len(pausePatch))
+	allPaused := true
+	for k, pauseVal := range pausePatch {
+		curVal, exists := currentObj[k]
+		if pauseSub, ok := pauseVal.(map[string]any); ok {
+			curSub, _ := curVal.(map[string]any)
+			subRestore, subPaused := buildRestorePatch(curSub, pauseSub)
+			if !subPaused {
+				allPaused = false
+				restore[k] = subRestore
+			}
+			continue
+		}
+		if pauseVal == nil {
+			if !exists || curVal == nil {
+				continue
+			}
+			allPaused = false
+			restore[k] = deepCopyAny(curVal)
+			continue
+		}
+		if exists && reflect.DeepEqual(curVal, pauseVal) {
+			continue
+		}
+		allPaused = false
+		if !exists {
+			if b, isBool := pauseVal.(bool); isBool {
+				restore[k] = !b
+			} else {
+				restore[k] = nil
+			}
+		} else {
+			restore[k] = deepCopyAny(curVal)
+		}
+	}
+	if allPaused {
+		return nil, true
+	}
+	return restore, false
+}
+
+func deepCopyAny(v any) any {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return v
+	}
+	var out any
+	if err := json.Unmarshal(b, &out); err != nil {
+		return v
+	}
+	return out
 }
 
 func resolveOwnerTarget(ref plugin.OwnerRefSpec, entity core.Entity) (name, namespace string) {

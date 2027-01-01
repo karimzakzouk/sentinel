@@ -202,3 +202,104 @@ func TestArgoCDAdapter_AllTrackingMethodsAndHelmNonCollision(t *testing.T) {
 		}
 	})
 }
+
+func TestArgoCDResume_PreservesExactSyncPolicy(t *testing.T) {
+	ctx := context.Background()
+	gvr := schema.GroupVersionResource{Group: "argoproj.io", Version: "v1alpha1", Resource: "applications"}
+	adapters, err := gitops.LoadBuiltinAdapters()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entity := core.Entity{
+		ID:    "k8s://prod/deployment/checkout",
+		Kind:  "deployment",
+		Scope: "prod",
+		Name:  "checkout",
+		Annotations: map[string]string{
+			"argocd.argoproj.io/tracking-id": "checkout-app:apps/Deployment:prod/checkout",
+		},
+	}
+
+	t.Run("automated_sync_off_stays_off", func(t *testing.T) {
+		app := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "argoproj.io/v1alpha1",
+				"kind":       "Application",
+				"metadata":   map[string]any{"name": "checkout-app", "namespace": "argocd"},
+				"spec": map[string]any{
+					"syncPolicy": map[string]any{
+						"syncOptions": []any{"CreateNamespace=true"},
+					},
+				},
+			},
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			gvr: "ApplicationList",
+		}, app)
+		eng := gitops.NewEngine(adapters, gitops.NewDynamicPatchClientWithInterfaces(dyn, nil))
+
+		tok, err := eng.PauseIfManaged(ctx, entity)
+		if err != nil || tok == nil {
+			t.Fatalf("pause failed: tok=%+v err=%v", tok, err)
+		}
+		if !tok.AlreadyPaused {
+			t.Fatalf("expected AlreadyPaused=true when automated sync is off, got %+v", tok)
+		}
+		if err := eng.Resume(ctx, tok); err != nil {
+			t.Fatalf("resume failed: %v", err)
+		}
+		got, err := dyn.Resource(gvr).Namespace("argocd").Get(ctx, "checkout-app", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if auto, found, _ := unstructured.NestedMap(got.Object, "spec", "syncPolicy", "automated"); found && len(auto) > 0 {
+			t.Fatalf("resume unexpectedly enabled automated sync: %+v", auto)
+		}
+	})
+
+	t.Run("prune_false_restored_verbatim", func(t *testing.T) {
+		app := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "argoproj.io/v1alpha1",
+				"kind":       "Application",
+				"metadata":   map[string]any{"name": "checkout-app", "namespace": "argocd"},
+				"spec": map[string]any{
+					"syncPolicy": map[string]any{
+						"automated": map[string]any{
+							"prune":      false,
+							"selfHeal":   true,
+							"allowEmpty": false,
+						},
+					},
+				},
+			},
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			gvr: "ApplicationList",
+		}, app)
+		eng := gitops.NewEngine(adapters, gitops.NewDynamicPatchClientWithInterfaces(dyn, nil))
+
+		tok, err := eng.PauseIfManaged(ctx, entity)
+		if err != nil || tok == nil || tok.AlreadyPaused {
+			t.Fatalf("pause failed: tok=%+v err=%v", tok, err)
+		}
+		paused, _ := dyn.Resource(gvr).Namespace("argocd").Get(ctx, "checkout-app", metav1.GetOptions{})
+		if auto, found, _ := unstructured.NestedMap(paused.Object, "spec", "syncPolicy", "automated"); found && len(auto) > 0 {
+			t.Fatalf("expected automated paused, got %+v", auto)
+		}
+
+		if err := eng.Resume(ctx, tok); err != nil {
+			t.Fatalf("resume failed: %v", err)
+		}
+		got, err := dyn.Resource(gvr).Namespace("argocd").Get(ctx, "checkout-app", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prune, foundPrune, _ := unstructured.NestedBool(got.Object, "spec", "syncPolicy", "automated", "prune")
+		selfHeal, foundSelfHeal, _ := unstructured.NestedBool(got.Object, "spec", "syncPolicy", "automated", "selfHeal")
+		allowEmpty, foundAllowEmpty, _ := unstructured.NestedBool(got.Object, "spec", "syncPolicy", "automated", "allowEmpty")
+		if !foundPrune || prune != false || !foundSelfHeal || selfHeal != true || !foundAllowEmpty || allowEmpty != false {
+			t.Fatalf("resume did not restore original syncPolicy verbatim: %+v", got.Object)
+		}
+	})
+}

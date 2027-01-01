@@ -84,6 +84,27 @@ func (c *DynamicPatchClient) resolveGVR(gv schema.GroupVersion, kind string) (sc
 	return gv.WithResource(lower + "s"), true, nil
 }
 
+func (c *DynamicPatchClient) GetObject(ctx context.Context, apiVersion, kind, namespace, name string) (map[string]any, error) {
+	gv, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil {
+		return nil, fmt.Errorf("parse apiVersion %q: %w", apiVersion, err)
+	}
+	gvr, namespaced, err := c.resolveGVR(gv, kind)
+	if err != nil {
+		return nil, err
+	}
+	var obj *unstructured.Unstructured
+	if namespaced {
+		obj, err = c.dyn.Resource(gvr).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	} else {
+		obj, err = c.dyn.Resource(gvr).Get(ctx, name, metav1.GetOptions{})
+	}
+	if err != nil {
+		return nil, err
+	}
+	return obj.DeepCopy().Object, nil
+}
+
 func (c *DynamicPatchClient) ObjectExists(ctx context.Context, apiVersion, kind, namespace, name string) (bool, error) {
 	gv, err := schema.ParseGroupVersion(apiVersion)
 	if err != nil {
