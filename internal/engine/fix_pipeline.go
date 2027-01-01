@@ -554,7 +554,11 @@ func commitAndPushFix(ctx context.Context, baseDir, branch string, prop fixagent
 		return fmt.Errorf("git apply: %w (%s)", err, string(out))
 	}
 	if prop.ReproTestPath != "" && prop.ReproTestContent != "" {
-		abs := filepath.Join(baseDir, filepath.Clean(prop.ReproTestPath))
+		reproRel := judge.ResolveReproTestPath(baseDir, prop.ReproTestPath, prop.ReproTestContent)
+		if orig := filepath.ToSlash(filepath.Clean(prop.ReproTestPath)); reproRel != orig {
+			_ = os.Remove(filepath.Join(baseDir, filepath.FromSlash(orig)))
+		}
+		abs := filepath.Join(baseDir, filepath.FromSlash(reproRel))
 		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 			return err
 		}

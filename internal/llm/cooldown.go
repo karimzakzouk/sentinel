@@ -44,6 +44,12 @@ func rateLimitCooldown(h http.Header, raw []byte, now time.Time) time.Duration {
 	if d := parseRetryAfter(h.Get("Retry-After"), now); d > 0 {
 		return d
 	}
+	// Some providers report the cooldown only in milliseconds.
+	if ms := strings.TrimSpace(h.Get("Retry-After-Ms")); ms != "" {
+		if n, err := strconv.ParseFloat(ms, 64); err == nil && n > 0 {
+			return time.Duration(n * float64(time.Millisecond))
+		}
+	}
 	headers := cooldownFields{}
 	for k, vals := range h {
 		if len(vals) > 0 {

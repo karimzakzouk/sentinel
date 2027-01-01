@@ -143,6 +143,14 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	}
 
 	reproClean := filepath.ToSlash(filepath.Clean(req.Proposal.ReproTestPath))
+	if resolved := ResolveReproTestPath(judgeDir, reproClean, req.Proposal.ReproTestContent); resolved != reproClean {
+		// The proposal put the Go reproduction test where its package cannot be compiled; evaluate it
+		// next to the package it declares. A copy added there by the code patch is replaced below.
+		if _, statErr := os.Stat(filepath.Join(judgeDir, filepath.FromSlash(reproClean))); statErr == nil {
+			_ = os.Remove(filepath.Join(judgeDir, filepath.FromSlash(reproClean)))
+		}
+		reproClean = resolved
+	}
 	if _, exists := frozenTests[reproClean]; exists {
 		return reject(fmt.Sprintf("reproduction test %q attempts to overwrite existing frozen test file", reproClean), "", "")
 	}
@@ -162,6 +170,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		if err := applyAndVerifyStatic(ctx, judgeDir, req.Proposal.CodePatch, frozenTests, recipe); err != nil {
 			return reject(err.Error(), "", "")
 		}
+		relocateMisplacedRepro(judgeDir, req.Proposal)
 		reasons := append([]string{"no empirically verified sandbox test recipe; patch integrity and anti-gaming checks passed (Tier C draft PR)"}, recipe.FailureReasons...)
 		jdg := Judgment{
 			Approved:    true,
@@ -201,6 +210,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	if err := applyAndVerifyStatic(ctx, judgeDir, req.Proposal.CodePatch, frozenTests, recipe); err != nil {
 		return reject(err.Error(), baseOut, "")
 	}
+	relocateMisplacedRepro(judgeDir, req.Proposal)
 
 	patchedRes, err := j.sandbox.Run(ctx, core.SandboxRunRequest{
 		RunID:         req.IncidentID + "-patched",
@@ -457,3 +467,22 @@ func SignatureMatchesOutput(output, signature string) bool {
 
 // minSignatureSuffixLen is the shortest ": "-delimited suffix accepted as a signature match.
 const minSignatureSuffixLen = 24
+
+// relocateMisplacedRepro removes a reproduction test that the code patch added at a location where
+// its Go package cannot be compiled, when the same test was evaluated at its resolved location.
+func relocateMisplacedRepro(judgeDir string, prop fixagent.FixProposal) {
+	orig := filepath.ToSlash(filepath.Clean(prop.ReproTestPath))
+	resolved := ResolveReproTestPath(judgeDir, orig, prop.ReproTestContent)
+	if resolved == orig {
+		return
+	}
+	origAbs := filepath.Join(judgeDir, filepath.FromSlash(orig))
+	if _, err := os.Stat(origAbs); err == nil {
+		_ = os.Remove(origAbs)
+	}
+	resolvedAbs := filepath.Join(judgeDir, filepath.FromSlash(resolved))
+	if _, err := os.Stat(resolvedAbs); err != nil {
+		_ = os.MkdirAll(filepath.Dir(resolvedAbs), 0o755)
+		_ = os.WriteFile(resolvedAbs, []byte(prop.ReproTestContent), 0o644)
+	}
+}

@@ -355,6 +355,7 @@ func (c *HTTPClient) chatOnce(ctx context.Context, req ChatRequest) (ChatRespons
 	now := c.nowFn().UTC()
 	var exhaustedReasons []string
 	var earliestRetry time.Time
+	shortRateLimitRetries := map[*endpointState]int{}
 
 	for _, ep := range c.endpoints {
 		// Skip endpoints whose APIKeyEnv is declared but unset in the environment.
@@ -387,6 +388,8 @@ func (c *HTTPClient) chatOnce(ctx context.Context, req ChatRequest) (ChatRespons
 			exhaustedReasons = append(exhaustedReasons, fmt.Sprintf("%s: %v", ep.cfg.Name, err))
 			continue
 		}
+
+	retrySame:
 
 		epReq := req
 		epReq.Model = ep.cfg.Model
@@ -422,6 +425,22 @@ func (c *HTTPClient) chatOnce(ctx context.Context, req ChatRequest) (ChatRespons
 			return ChatResponse{}, callErr
 		}
 
+		// A short, provider-declared rate-limit cooldown (Retry-After / retry-after-ms) means this
+		// endpoint is usable again within the in-call wait budget. Keep endpoint priority: wait for it
+		// and retry it instead of dropping to a lower-priority endpoint.
+		if failover && shortRateLimitRetries[ep] < c.maxInCallWaits && c.maxInCallWait > 0 &&
+			cooldown > 0 && cooldown <= c.maxInCallWait && isRateLimited(callErr) {
+			shortRateLimitRetries[ep]++
+			wait := cooldown + 250*time.Millisecond
+			log.Printf("llm router: endpoint %s (%s) rate limited, retry-after %s; waiting %s and retrying same endpoint", ep.cfg.Name, ep.cfg.Model, cooldown, wait)
+			select {
+			case <-ctx.Done():
+				return ChatResponse{}, ctx.Err()
+			case <-time.After(wait):
+			}
+			goto retrySame
+		}
+
 		retryAt := c.nowFn().UTC().Add(cooldown)
 		var timed *cooldownError
 		if errors.As(callErr, &timed) {
@@ -447,6 +466,10 @@ func (c *HTTPClient) chatOnce(ctx context.Context, req ChatRequest) (ChatRespons
 		NextRetryAt: earliestRetry,
 		Reasons:     exhaustedReasons,
 	}
+}
+
+func isRateLimited(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "llm HTTP 429")
 }
 
 func (c *HTTPClient) callEndpoint(ctx context.Context, ep *endpointState, adapter ProtocolAdapter, body []byte, headers map[string]string) (respOut ChatResponse, failover bool, cooldown time.Duration, err error) {
