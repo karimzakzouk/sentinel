@@ -297,9 +297,23 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 		log.Printf("no kubernetes cluster detected (%v); running API/core in standalone mode", restErr)
 	}
 
-	if len(cfg.Probes) > 0 {
-		prob.Start(ctx, g, cfg.Probes)
-		log.Printf("prober active with %d configured target(s)", len(cfg.Probes))
+	probeTargets := append([]config.ProbeTargetConfig(nil), cfg.Probes...)
+	if restErr == nil {
+		if kc, kErr := k8s.NewForConfig(restCfg); kErr == nil {
+			existing := make(map[string]bool, len(probeTargets))
+			for _, t := range probeTargets {
+				existing[t.EntityID] = true
+			}
+			discovered := prober.DiscoverTargets(ctx, kc, dynClient, namespace, existing)
+			probeTargets = append(probeTargets, discovered...)
+			if len(discovered) > 0 {
+				log.Printf("prober discovered %d target(s) from cluster probes/annotations/ServiceMonitors", len(discovered))
+			}
+		}
+	}
+	if len(probeTargets) > 0 {
+		prob.Start(ctx, g, probeTargets)
+		log.Printf("prober active with %d target(s) (%d configured)", len(probeTargets), len(cfg.Probes))
 	}
 
 	eng.StartDeferredFixes(ctx)

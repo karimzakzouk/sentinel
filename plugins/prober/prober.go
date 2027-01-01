@@ -2,13 +2,10 @@ package prober
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +24,8 @@ type targetState struct {
 	lastReqCount      int64
 	lastReqTime       time.Time
 	hasReqSample      bool
+	lastCounters      map[string]int64
+	verifiedCounter   string
 	observedRPS       float64
 	probesSinceScrape int64
 	everSucceeded     bool
@@ -74,6 +73,25 @@ func (p *Prober) Close() error {
 
 func (p *Prober) CheckKinds() []core.CheckKind {
 	return []core.CheckKind{core.CheckSyntheticProbe}
+}
+
+// AddTarget registers a probe target without starting its background loop (useful for on-demand CollectSnapshot or tests).
+func (p *Prober) AddTarget(t config.ProbeTargetConfig) {
+	if t.EntityID == "" || t.URL == "" {
+		return
+	}
+	if t.Interval <= 0 {
+		t.Interval = 3 * time.Second
+	}
+	if t.ErrorThreshold <= 0 {
+		t.ErrorThreshold = 0.4
+	}
+	if t.WindowSize <= 0 {
+		t.WindowSize = 8
+	}
+	p.mu.Lock()
+	p.targets[core.EntityID(t.EntityID)] = &targetState{cfg: t}
+	p.mu.Unlock()
 }
 
 // Start launches continuous background probing for each configured target.
@@ -190,13 +208,41 @@ func (p *Prober) tickTarget(ctx context.Context, sink plugin.EventSink, eid core
 }
 
 func (p *Prober) scrapeRPS(ctx context.Context, st *targetState, now time.Time) float64 {
-	count, ok := p.fetchRequestCount(ctx, st.cfg.MetricsURL)
+	counters, counterTypes, ok := p.fetchCounters(ctx, st.cfg.MetricsURL)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !ok {
+	if !ok || len(counters) == 0 {
 		st.hasReqSample = false
 		return 0.0
 	}
+
+	// Empirically discover/verify which counter moves under real traffic.
+	if st.verifiedCounter == "" {
+		if len(st.lastCounters) > 0 {
+			if name, found := SelectVerifiedTrafficCounter(st.lastCounters, counters, counterTypes); found {
+				st.verifiedCounter = name
+				st.lastReqCount = st.lastCounters[name]
+				st.hasReqSample = true
+			}
+		}
+		if st.verifiedCounter == "" {
+			// Save initial snapshot so the next scrape can observe which counter increments.
+			st.lastCounters = counters
+			st.lastReqTime = now
+			return 0.0
+		}
+	}
+
+	count, exists := counters[st.verifiedCounter]
+	if !exists {
+		st.verifiedCounter = ""
+		st.lastCounters = counters
+		st.lastReqTime = now
+		st.hasReqSample = false
+		return 0.0
+	}
+	st.lastCounters = counters
+
 	if !st.hasReqSample {
 		st.lastReqCount = count
 		st.lastReqTime = now
@@ -212,10 +258,6 @@ func (p *Prober) scrapeRPS(ctx context.Context, st *targetState, now time.Time) 
 		minWindow = 0.02
 	}
 	if dt < minWindow {
-		// Too soon to re-measure a rate without clobbering the last full-window measurement.
-		// But the counter itself is exact: if user requests (excluding our own probes) arrived
-		// since the last accepted sample, traffic is present even if the previous window saw none.
-		// Report that evidence instead of a stale 0, without moving the window anchor.
 		if st.observedRPS == 0 {
 			if userDelta := (count - st.lastReqCount) - st.probesSinceScrape; userDelta > 0 {
 				elapsed := dt
@@ -233,7 +275,6 @@ func (p *Prober) scrapeRPS(ctx context.Context, st *targetState, now time.Time) 
 	st.lastReqTime = now
 	st.probesSinceScrape = 0
 	if delta < 0 {
-		// Counter reset (pod restarted / rolled back); use new count over dt.
 		delta = count
 	}
 	userDelta := delta - ownProbes
@@ -244,46 +285,25 @@ func (p *Prober) scrapeRPS(ctx context.Context, st *targetState, now time.Time) 
 	return st.observedRPS
 }
 
-func (p *Prober) fetchRequestCount(ctx context.Context, metricsURL string) (int64, bool) {
+func (p *Prober) fetchCounters(ctx context.Context, metricsURL string) (map[string]int64, map[string]bool, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metricsURL, nil)
 	if err != nil {
-		return 0, false
+		return nil, nil, false
 	}
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return 0, false
+		return nil, nil, false
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, false
+		return nil, nil, false
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if err != nil {
-		return 0, false
+		return nil, nil, false
 	}
-	txt := strings.TrimSpace(string(body))
-	// Support JSON {"requests_total": N}
-	if strings.HasPrefix(txt, "{") {
-		var m map[string]any
-		if err := json.Unmarshal([]byte(txt), &m); err == nil {
-			if v, ok := m["requests_total"].(float64); ok {
-				return int64(v), true
-			}
-		}
-	}
-	// Support Prometheus text format: requests_total 123
-	for _, line := range strings.Split(txt, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "requests_total ") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				if v, err := strconv.ParseFloat(fields[1], 64); err == nil {
-					return int64(v), true
-				}
-			}
-		}
-	}
-	return 0, false
+	counters, types := ParseMetricsCounters(string(body))
+	return counters, types, len(counters) > 0
 }
 
 // CollectSnapshot builds a genuine multi-signal verify.Snapshot for entityID using
