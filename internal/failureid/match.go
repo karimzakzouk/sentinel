@@ -179,6 +179,22 @@ func Match(incident FailureIdentity, repro OutputIdentity) CorrespondenceResult 
 			Reason:       fmt.Sprintf("repro matched available incident facts: %s", strings.Join(matched, ", ")),
 		}
 	}
+	if bothPanic && len(repro.ProjectFrames) > 0 {
+		return CorrespondenceResult{
+			Matched:      true,
+			Confidence:   "medium",
+			MatchedFacts: append(matched, "project_frame:"+repro.ProjectFrames[0].File),
+			Reason:       fmt.Sprintf("repro triggered panic in project-owned code (%s)", repro.ProjectFrames[0].File),
+		}
+	}
+	if incident.HTTPStatus >= 500 && len(repro.ProjectFrames) > 0 && (containsLower(repro.ErrorTypes, "panic") || len(repro.Families) > 0) {
+		return CorrespondenceResult{
+			Matched:      true,
+			Confidence:   "medium",
+			MatchedFacts: append(matched, "project_frame:"+repro.ProjectFrames[0].File),
+			Reason:       fmt.Sprintf("repro triggered unhandled runtime failure in project-owned code (%s) matching HTTP %d incident", repro.ProjectFrames[0].File, incident.HTTPStatus),
+		}
+	}
 	if httpMatched || (routeMatched && hasTestAssertionFailure(repro.RawOutput)) {
 		return CorrespondenceResult{
 			Matched:      true,

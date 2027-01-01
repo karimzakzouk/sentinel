@@ -171,3 +171,29 @@ func TestVerifyLLMProposalRequiresGroundedEvidence(t *testing.T) {
 		t.Fatalf("expected ungrounded quote to be rejected, got: %+v", hallucinated)
 	}
 }
+
+func TestGoPanicWithoutLogFrameMatchesProjectPanicAndRejectsTestFuncName(t *testing.T) {
+	repoFiles := []string{"go.mod", "checkout/checkout.go", "checkout/checkout_test.go"}
+	inc := core.Incident{
+		Signals: []core.Signal{{
+			Kind:    core.SignalLogError,
+			Message: "http: panic serving 10.0.0.1:12345",
+		}},
+	}
+	id := ExtractFromIncident(inc, "", repoFiles)
+	if !id.Ambiguous {
+		t.Fatalf("bare panic without frame/family/essence should be Ambiguous, got: %+v", id)
+	}
+
+	reproOut := "--- FAIL: TestApplyDiscountWithUnknownCouponCausesPanic (0.00s)\npanic: runtime error: invalid memory address or nil pointer dereference [recovered]\n[signal SIGSEGV: segmentation violation]\n\tcheckout/checkout.go:27 +0x40\n"
+	outID := ExtractFromOutput(reproOut, repoFiles)
+	for _, et := range outID.ErrorTypes {
+		if et == "TestApplyDiscountWithUnknownCouponCausesPanic" {
+			t.Fatalf("test function name should never be extracted as ErrorType: %+v", outID.ErrorTypes)
+		}
+	}
+	res := Match(id, outID)
+	if !res.Matched {
+		t.Fatalf("expected Go project-frame panic repro to match bare panic incident, got: %+v", res)
+	}
+}

@@ -323,7 +323,7 @@ func ExtractFromIncident(inc core.Incident, rawLogs string, repoFiles []string) 
 	}
 	nonHTTPType := false
 	for _, et := range out.ErrorTypes {
-		if !strings.HasPrefix(et, "http_") && et != "OOMKilled" && et != "SIGSEGV" && et != "SIGABRT" {
+		if !strings.HasPrefix(et, "http_") && et != "OOMKilled" && et != "SIGSEGV" && et != "SIGABRT" && strings.ToLower(et) != "panic" {
 			nonHTTPType = true
 			break
 		}
@@ -470,7 +470,7 @@ func extractErrorTypesAndFamilies(text string) ([]string, []string) {
 	}
 	for _, m := range reNamedErrorType.FindAllStringSubmatch(text, -1) {
 		tok := m[1]
-		if tok == "Error" || tok == "Exception" {
+		if tok == "Error" || tok == "Exception" || strings.HasPrefix(tok, "Test") || strings.HasPrefix(tok, "Bench") || strings.HasPrefix(tok, "Example") {
 			continue
 		}
 		addUnique(&types, tok)
