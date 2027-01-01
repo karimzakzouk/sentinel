@@ -110,3 +110,45 @@ data:
     service_repo_map:
 {{ toYaml .Values.serviceRepoMap | indent 6 }}
     {{- end }}
+    ebpf:
+      enabled: {{ ((.Values.ebpf).enabled) }}
+      agent_namespace: {{ .Release.Namespace | quote }}
+      metrics_port: {{ ((.Values.ebpf).metricsPort | default 8999) }}
+      metrics_path: {{ ((.Values.ebpf).metricsPath | default "/metrics") | quote }}
+      scrape_interval: {{ ((.Values.ebpf).scrapeInterval | default "5s") | quote }}
+      scrape_timeout: {{ ((.Values.ebpf).scrapeTimeout | default "4s") | quote }}
+      {{- with (.Values.ebpf).excludeNamespaces }}
+      exclude_namespaces:
+        {{- range . }}
+        - {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      {{- with (.Values.ebpf).sensitivity }}
+      {{- if .minWarmupWindows }}
+      min_warmup_windows: {{ .minWarmupWindows }}
+      {{- end }}
+      {{- if .minRequestsPerWindow }}
+      min_requests_per_window: {{ .minRequestsPerWindow }}
+      {{- end }}
+      {{- if .errorRateMultiplier }}
+      error_rate_multiplier: {{ .errorRateMultiplier }}
+      {{- end }}
+      {{- if .errorRateSigma }}
+      error_rate_sigma: {{ .errorRateSigma }}
+      {{- end }}
+      {{- if .zeroBaselineErrorRate }}
+      zero_baseline_error_rate: {{ .zeroBaselineErrorRate }}
+      {{- end }}
+      {{- if .coldStartErrorRate }}
+      cold_start_error_rate: {{ .coldStartErrorRate }}
+      {{- end }}
+      {{- if .latencyMultiplier }}
+      latency_multiplier: {{ .latencyMultiplier }}
+      {{- end }}
+      {{- if .latencySigma }}
+      latency_sigma: {{ .latencySigma }}
+      {{- end }}
+      {{- if .consecutiveAnomalies }}
+      consecutive_anomalies: {{ .consecutiveAnomalies }}
+      {{- end }}
+      {{- end }}

@@ -795,3 +795,76 @@ func TestBlackBox_Scenario10_StatefulSetCrashRollbackAndVerify(t *testing.T) {
 	}
 	b.assertLedgerValid(t)
 }
+
+// Scenario 11: Silent HTTP 502 under ClusterIP-direct traffic (no error logs, no /metrics,
+// passing /healthz, no synthetic probe). Proves OBI eBPF golden-signals plugin detects the
+// regression via learned baseline, blames the exact deploy, and does not alert on a healthy decoy.
+func TestBlackBox_Scenario11_SilentHTTP502_eBPF(t *testing.T) {
+	b := setupBB(t)
+	ctx := context.Background()
+
+	// 1. Wait for eBPF plugin to be active and healthy via /healthz.
+	healthDeadline := time.Now().Add(90 * time.Second)
+	var lastEbpfHealth string
+	for time.Now().Before(healthDeadline) {
+		resp, err := b.http.Get(b.apiURL + "/healthz")
+		if err == nil {
+			var h struct {
+				Plugins map[string]string `json:"plugins"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&h)
+			_ = resp.Body.Close()
+			lastEbpfHealth = h.Plugins["ebpf"]
+			if lastEbpfHealth == "ok" {
+				break
+			}
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if lastEbpfHealth != "ok" {
+		t.Fatalf("expected /healthz plugins.ebpf == ok, got %q", lastEbpfHealth)
+	}
+
+	// 2. Deploy silent-payments and healthy-decoy in bb-observe (ClusterIP-direct, no synthetic probe).
+	ns := "bb-observe"
+	targetName := "silent-payments"
+	decoyName := "healthy-decoy"
+	b.deployApp(t, ctx, ns, targetName, "healthy", "", "")
+	b.deployApp(t, ctx, ns, decoyName, "healthy", "", "")
+	b.deployLoadgen(t, ctx, ns, targetName)
+	b.deployLoadgen(t, ctx, ns, decoyName)
+
+	// 3. Let eBPF learn the healthy 0%-error baseline across >=3 scrape windows (5s each).
+	time.Sleep(22 * time.Second)
+
+	// 4. Roll out silent-payments to MODE=silent502 (returns 502 with zero logs while /healthz stays 200).
+	b.updateAppMode(t, ctx, ns, targetName, "silent502", "")
+
+	// 5. Assert Sentinel detects silent-payments via eBPF and blames the rollout.
+	targetID := core.EntityID("k8s://bb-observe/deployment/" + targetName)
+	inc := b.waitIncident(t, targetID, 90*time.Second, func(i core.Incident) bool {
+		return i.Investigation != nil && i.Investigation.TriggerChange != nil
+	})
+	hasEbpf502 := false
+	for _, s := range inc.Signals {
+		if s.Labels["source"] == "ebpf" && s.Labels["status_code"] == "502" {
+			hasEbpf502 = true
+			break
+		}
+	}
+	if !hasEbpf502 {
+		t.Fatalf("expected incident %s to carry eBPF 502 signal, got signals=%+v", inc.ID, inc.Signals)
+	}
+	if inc.Investigation.TriggerChange.EntityID != targetID {
+		t.Fatalf("expected blame on %s, got %+v", targetID, inc.Investigation.TriggerChange)
+	}
+
+	// 6. Assert healthy-decoy has zero incidents.
+	decoyID := core.EntityID("k8s://bb-observe/deployment/" + decoyName)
+	for _, other := range b.listIncidents(t) {
+		if other.EntityID == decoyID {
+			t.Fatalf("healthy decoy %s must not have any incidents, found %+v", decoyID, other)
+		}
+	}
+	b.assertLedgerValid(t)
+}

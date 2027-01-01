@@ -30,6 +30,7 @@ import (
 	"github.com/karimzakzouk/sentinel/internal/verify"
 	"github.com/karimzakzouk/sentinel/pkg/core"
 	"github.com/karimzakzouk/sentinel/pkg/plugin"
+	"github.com/karimzakzouk/sentinel/plugins/ebpf"
 	"github.com/karimzakzouk/sentinel/plugins/gitops"
 	k8splugin "github.com/karimzakzouk/sentinel/plugins/kubernetes"
 	"github.com/karimzakzouk/sentinel/plugins/prober"
@@ -137,6 +138,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 
 	prob := prober.New(5 * time.Second)
 	_ = reg.Register(prob)
+	var ebpfPlugin *ebpf.Plugin
 	adapters, err := gitops.LoadBuiltinAdapters()
 	if err != nil {
 		return err
@@ -225,7 +227,11 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 		WithTriggerFixWithoutMitigation(cfg.FixPipeline.ShouldTriggerWithoutMitigation()).
 		WithFixTimeout(cfg.FixPipeline.RunTimeout).
 		WithSnapshotCollector(engine.SnapshotCollectorFunc(func(vCtx context.Context, entityID core.EntityID) verify.Snapshot {
-			return prob.CollectSnapshot(vCtx, g, entityID)
+			snap := prob.CollectSnapshot(vCtx, g, entityID)
+			if ebpfPlugin != nil {
+				ebpfPlugin.EnrichSnapshot(entityID, &snap)
+			}
+			return snap
 		}))
 	if cfg.Detection.IncidentCooldown > 0 {
 		eng.WithCooldown(cfg.Detection.IncidentCooldown)
@@ -296,6 +302,18 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	} else {
 		log.Printf("no kubernetes cluster detected (%v); running API/core in standalone mode", restErr)
 	}
+
+	var ebpfK8s k8s.Interface
+	if restErr == nil {
+		if kc, kErr := k8s.NewForConfig(restCfg); kErr == nil {
+			ebpfK8s = kc
+		}
+	}
+	ebpfPlugin = ebpf.New(cfg.EBPF, ebpfK8s).WithChangeChecker(g, cfg.Detection.RolloutRecency)
+	if err := reg.Register(ebpfPlugin); err != nil {
+		return err
+	}
+	_ = ebpfPlugin.Start(ctx, g)
 
 	probeTargets := append([]config.ProbeTargetConfig(nil), cfg.Probes...)
 	if restErr == nil {

@@ -17,6 +17,7 @@ var reqTotal atomic.Int64
 //   - "healthy" / "ok" (default): /healthz -> 200, / and /checkout -> 200
 //   - "crash": exits immediately with code 1 (triggers CrashLoopBackOff)
 //   - "http500": /healthz -> 200 (passes readiness!), / and /checkout -> 500 + logs panic
+//   - "silent502": /healthz -> 200 (passes readiness!), / and /checkout and /pay -> 502 with ZERO logs
 //   - "oom": allocates memory until OOMKilled by kernel cgroup limit
 func main() {
 	mode := os.Getenv("MODE")
@@ -65,10 +66,17 @@ func main() {
 			_, _ = fmt.Fprintln(w, "internal error")
 			return
 		}
+		if mode == "silent502" {
+			// Intentionally write NO error logs — tests kernel-level eBPF silent-5xx detection.
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = fmt.Fprintln(w, "bad gateway")
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprintln(w, "checkout ok")
 	}
 	mux.HandleFunc("/checkout", handleWork)
+	mux.HandleFunc("/pay", handleWork)
 	mux.HandleFunc("/", handleWork)
 
 	srv := &http.Server{

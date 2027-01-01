@@ -106,9 +106,42 @@ rbac:
   enableGitOpsWrites: false
   gitOpsNamespaces: ["flux-system", "argocd"]
 
-# Optional Tier 2 telemetry: eBPF auto-instrumentation (opt-in only).
+# Zero-code HTTP/gRPC golden-signals via OpenTelemetry eBPF Instrumentation (OBI, Apache-2.0).
+# Enabled by default for one-command installs; degrades honestly where eBPF is unavailable
+# (e.g. GKE Autopilot, restricted PodSecurity Admission, or missing kernel BTF).
+# Set ebpf.enabled=false to disable the DaemonSet completely.
 ebpf:
-  enabled: false
+  enabled: true
+  image:
+    repository: otel/ebpf-instrument
+    tag: v1.0.1
+    pullPolicy: IfNotPresent
+  metricsPort: 8999
+  metricsPath: /metrics
+  scrapeInterval: 5s
+  scrapeTimeout: 4s
+  excludeNamespaces:
+    - kube-system
+  # Explicit sensitivity policy for baseline-learned error-rate and latency anomaly detection.
+  sensitivity:
+    minWarmupWindows: 3
+    minRequestsPerWindow: 5
+    errorRateMultiplier: 3.0
+    errorRateSigma: 3.0
+    zeroBaselineErrorRate: 0.05
+    coldStartErrorRate: 0.25
+    latencyMultiplier: 3.0
+    latencySigma: 3.0
+    consecutiveAnomalies: 2
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 300m
+      memory: 256Mi
+  tolerations:
+    - operator: Exists
 
 service:
   type: ClusterIP

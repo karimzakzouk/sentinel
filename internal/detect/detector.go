@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"time"
 
 	"github.com/karimzakzouk/sentinel/internal/config"
@@ -76,6 +77,22 @@ func (d *Detector) Evaluate(ctx context.Context, s core.Signal) (*Detection, err
 			Signal:        s,
 			RecentChanges: recentChanges,
 			Summary:       fmt.Sprintf("hard failure %s on %s: %s", s.Name, s.EntityID, s.Message),
+			DetectedAt:    now,
+		}, nil
+	}
+
+	// 1b. Baseline-learned golden-signal anomaly (e.g. eBPF HTTP/gRPC 5xx or latency regression).
+	if s.Kind == core.SignalMetricSample && s.Labels["baseline_anomaly"] == "true" {
+		z, _ := strconv.ParseFloat(s.Labels["z_score"], 64)
+		bm, _ := strconv.ParseFloat(s.Labels["baseline_mean"], 64)
+		return &Detection{
+			EntityID:      s.EntityID,
+			Kind:          "golden_signal_anomaly",
+			Signal:        s,
+			ZScore:        z,
+			BaselineMean:  bm,
+			RecentChanges: recentChanges,
+			Summary:       fmt.Sprintf("%s on %s: %s", s.Name, s.EntityID, s.Message),
 			DetectedAt:    now,
 		}, nil
 	}

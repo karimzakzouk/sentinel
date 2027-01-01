@@ -1,0 +1,35 @@
+{{- if (.Values.ebpf).enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-sentinel-ebpf-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sentinel
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: ebpf-agent
+    app.kubernetes.io/part-of: sentinel
+data:
+  obi-config.yaml: |
+    # OpenTelemetry eBPF Instrumentation (OBI, Apache-2.0) configuration.
+    # Privacy: Prometheus HTTP/gRPC duration histograms only — no traces, no bodies,
+    # no headers, no query strings (only status code, method, route template, and latency).
+    prometheus_export:
+      port: {{ (.Values.ebpf).metricsPort | default 8999 }}
+      path: {{ (.Values.ebpf).metricsPath | default "/metrics" | quote }}
+      instrumentations:
+        - http
+        - grpc
+      ttl: 5m
+    attributes:
+      kubernetes:
+        enable: true
+    ebpf:
+      context_propagation: disabled
+    discovery:
+      instrument:
+        - k8s_namespace: "*"
+      exclude_instrument:
+        - k8s_pod_labels:
+            app.kubernetes.io/component: ebpf-agent
+{{- end }}

@@ -98,8 +98,22 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(dashboardHTML))
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": "3.0.0-alpha"})
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	resp := map[string]any{"status": "ok", "version": "3.0.0-alpha"}
+	if s.registry != nil {
+		pluginHealth := make(map[string]string)
+		for name, err := range s.registry.HealthAll(r.Context()) {
+			if err != nil {
+				pluginHealth[name] = err.Error()
+			} else {
+				pluginHealth[name] = "ok"
+			}
+		}
+		if len(pluginHealth) > 0 {
+			resp["plugins"] = pluginHealth
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleListIncidents(w http.ResponseWriter, r *http.Request) {

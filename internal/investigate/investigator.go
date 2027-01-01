@@ -56,7 +56,7 @@ func (inv *Investigator) RegisterReadOnlyTool(def llm.ToolDef, fn ToolFunc) {
 }
 
 func (inv *Investigator) Investigate(ctx context.Context, incidentID string, det detect.Detection, podLogs string, newPodsOnly bool) (core.InvestigationResult, error) {
-	if det.Kind == "hard_failure" && (newPodsOnly || det.Signal.Labels["new_revision"] == "true") && len(det.RecentChanges) > 0 {
+	if (det.Kind == "hard_failure" || det.Kind == "golden_signal_anomaly") && (newPodsOnly || det.Signal.Labels["new_revision"] == "true") && len(det.RecentChanges) > 0 {
 		if chg, target, actionID, ok := selectFastPathChange(inv.graph, inv.registry, det); ok {
 			res := core.InvestigationResult{
 				Summary:       fmt.Sprintf("fast-path reflex: %s immediately after %s (%s)", det.Signal.Name, chg.Kind, chg.Summary),

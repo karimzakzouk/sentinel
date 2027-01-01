@@ -26,6 +26,7 @@ type Config struct {
 	PinnedRecipes  map[string]PinnedRecipeConfig `yaml:"pinned_recipes,omitempty" json:"pinned_recipes,omitempty"`
 	ServiceRepoMap map[string]RepoRef            `yaml:"service_repo_map,omitempty" json:"service_repo_map,omitempty"`
 	Probes         []ProbeTargetConfig           `yaml:"probes,omitempty" json:"probes,omitempty"`
+	EBPF           EBPFConfig                    `yaml:"ebpf,omitempty" json:"ebpf,omitempty"`
 }
 
 type StorageConfig struct {
@@ -217,6 +218,36 @@ type MCPServerConfig struct {
 	AuthHeaderEnv string   `yaml:"auth_header_env,omitempty" json:"auth_header_env,omitempty"`
 }
 
+
+type EBPFConfig struct {
+	Enabled               *bool         `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	ScrapeInterval        time.Duration `yaml:"scrape_interval,omitempty" json:"scrape_interval,omitempty"`
+	ScrapeTimeout         time.Duration `yaml:"scrape_timeout,omitempty" json:"scrape_timeout,omitempty"`
+	AgentNamespace        string        `yaml:"agent_namespace,omitempty" json:"agent_namespace,omitempty"`
+	AgentLabelSelector    string        `yaml:"agent_label_selector,omitempty" json:"agent_label_selector,omitempty"`
+	MetricsPort           int           `yaml:"metrics_port,omitempty" json:"metrics_port,omitempty"`
+	MetricsPath           string        `yaml:"metrics_path,omitempty" json:"metrics_path,omitempty"`
+	StaticTargets         []string      `yaml:"static_targets,omitempty" json:"static_targets,omitempty"`
+	ExcludeNamespaces     []string      `yaml:"exclude_namespaces,omitempty" json:"exclude_namespaces,omitempty"`
+	MinWarmupWindows      int           `yaml:"min_warmup_windows,omitempty" json:"min_warmup_windows,omitempty"`
+	MinRequestsPerWindow  int           `yaml:"min_requests_per_window,omitempty" json:"min_requests_per_window,omitempty"`
+	ErrorRateMultiplier   float64       `yaml:"error_rate_multiplier,omitempty" json:"error_rate_multiplier,omitempty"`
+	ErrorRateSigma        float64       `yaml:"error_rate_sigma,omitempty" json:"error_rate_sigma,omitempty"`
+	ZeroBaselineErrorRate float64       `yaml:"zero_baseline_error_rate,omitempty" json:"zero_baseline_error_rate,omitempty"`
+	ColdStartErrorRate    float64       `yaml:"cold_start_error_rate,omitempty" json:"cold_start_error_rate,omitempty"`
+	LatencyMultiplier     float64       `yaml:"latency_multiplier,omitempty" json:"latency_multiplier,omitempty"`
+	LatencySigma          float64       `yaml:"latency_sigma,omitempty" json:"latency_sigma,omitempty"`
+	ConsecutiveAnomalies  int           `yaml:"consecutive_anomalies,omitempty" json:"consecutive_anomalies,omitempty"`
+}
+
+// ShouldEnable returns true by default (nil) unless explicitly disabled.
+func (c EBPFConfig) ShouldEnable() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
 type ProbeTargetConfig struct {
 	EntityID       string        `yaml:"entity_id" json:"entity_id"`
 	URL            string        `yaml:"url" json:"url"`
@@ -286,6 +317,12 @@ func Default() Config {
 			Driver:         "local",
 			Namespace:      "sentinel-sandbox",
 			DefaultTimeout: 5 * time.Minute,
+		},
+		EBPF: EBPFConfig{
+			ScrapeInterval: 5 * time.Second,
+			ScrapeTimeout:  4 * time.Second,
+			MetricsPort:    8999,
+			MetricsPath:    "/metrics",
 		},
 	}
 }
