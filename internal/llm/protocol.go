@@ -123,8 +123,11 @@ func (OpenAIProtocolAdapter) ParseResponse(raw []byte) (ChatResponse, error) {
 			} `json:"message"`
 		} `json:"choices"`
 		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
+			PromptTokens        int `json:"prompt_tokens"`
+			CompletionTokens    int `json:"completion_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -136,7 +139,11 @@ func (OpenAIProtocolAdapter) ParseResponse(raw []byte) (ChatResponse, error) {
 	m := parsed.Choices[0].Message
 	out := ChatResponse{
 		Message: Message{Role: RoleAssistant, Content: m.Content},
-		Usage:   Usage{PromptTokens: parsed.Usage.PromptTokens, CompletionTokens: parsed.Usage.CompletionTokens},
+		Usage: Usage{
+			PromptTokens:       parsed.Usage.PromptTokens,
+			CompletionTokens:   parsed.Usage.CompletionTokens,
+			CachedPromptTokens: min(parsed.Usage.PromptTokensDetails.CachedTokens, parsed.Usage.PromptTokens),
+		},
 	}
 	for _, tc := range m.ToolCalls {
 		out.Message.ToolCalls = append(out.Message.ToolCalls, ToolCall{

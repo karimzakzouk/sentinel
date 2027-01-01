@@ -61,6 +61,12 @@ type LLMEndpointConfig struct {
 	Timeout             time.Duration     `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 	MaxTokensPerRequest int               `yaml:"max_tokens_per_request,omitempty" json:"max_tokens_per_request,omitempty"`
 	Limits              LLMEndpointLimits `yaml:"limits,omitempty" json:"limits,omitempty"`
+	// Optional pricing override (USD per 1M tokens), used only when the endpoint's own /models API
+	// does not advertise pricing (e.g. Azure OpenAI, self-hosted gateways). Discovery wins when present.
+	PromptPricePer1M     *float64 `yaml:"prompt_price_per_1m,omitempty" json:"prompt_price_per_1m,omitempty"`
+	CompletionPricePer1M *float64 `yaml:"completion_price_per_1m,omitempty" json:"completion_price_per_1m,omitempty"`
+	// Optional cached-input price; when unset, cached prompt tokens are billed at the prompt price.
+	CachedPromptPricePer1M *float64 `yaml:"cached_prompt_price_per_1m,omitempty" json:"cached_prompt_price_per_1m,omitempty"`
 }
 
 type LLMConfig struct {

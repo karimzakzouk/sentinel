@@ -6,10 +6,21 @@ probes:
 
 llm:
   apiKeySecretName: sentinel-llm-forge
-  maxBudgetUSD: 1.0
+  maxBudgetUSD: 0.10
   maxTokensPerRun: 120000
   maxSteps: 14
+  dailyMaxUSD: 2.0
   endpoints:
+    - name: azure-gpt-4.1-mini
+      protocol: openai
+      base_url: https://sentinel-aoai-kz.openai.azure.com/openai/v1/chat/completions
+      model: gpt-4.1-mini
+      api_key_env: AZURE_OPENAI_API_KEY
+      secret_ref: sentinel-llm-forge
+      # Azure /openai/v1/models advertises no pricing; GlobalStandard pay-per-token list prices (USD per 1M).
+      prompt_price_per_1m: 0.40
+      completion_price_per_1m: 1.60
+      cached_prompt_price_per_1m: 0.10
     - name: groq-120b
       protocol: openai
       base_url: https://api.groq.com/openai/v1/chat/completions

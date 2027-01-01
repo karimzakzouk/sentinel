@@ -46,9 +46,11 @@ type Message struct {
 }
 
 type Usage struct {
-	PromptTokens     int     `json:"prompt_tokens"`
-	CompletionTokens int     `json:"completion_tokens"`
-	EstimatedUSD     float64 `json:"estimated_usd"`
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	// CachedPromptTokens is the subset of PromptTokens served from the provider's prompt cache.
+	CachedPromptTokens int     `json:"cached_prompt_tokens,omitempty"`
+	EstimatedUSD       float64 `json:"estimated_usd"`
 }
 
 type ChatRequest struct {
@@ -121,20 +123,34 @@ func (b *BudgetTracker) Check() error {
 }
 
 func (b *BudgetTracker) Record(u Usage) Usage {
-	return b.RecordWithPricing(u, 0, 0, false)
+	return b.RecordWithPricing(u, 0, 0, 0, false)
+}
+
+// usageCost computes USD cost, billing the cached subset of prompt tokens at the cached price.
+func usageCost(u Usage, inP, outP, cachedP float64) float64 {
+	cached := u.CachedPromptTokens
+	if cached < 0 {
+		cached = 0
+	}
+	if cached > u.PromptTokens {
+		cached = u.PromptTokens
+	}
+	return (float64(u.PromptTokens-cached)/1e6)*inP + (float64(cached)/1e6)*cachedP + (float64(u.CompletionTokens)/1e6)*outP
 }
 
 // RecordWithPricing records token usage using dynamically discovered per-1M pricing when
 // hasDiscoveredPricing is true (including $0.00 for free models), falling back to default pricing otherwise.
-func (b *BudgetTracker) RecordWithPricing(u Usage, priceInPer1M, priceOutPer1M float64, hasDiscoveredPricing bool) Usage {
+func (b *BudgetTracker) RecordWithPricing(u Usage, priceInPer1M, priceOutPer1M, cachedPricePer1M float64, hasDiscoveredPricing bool) Usage {
 	if b == nil {
 		return u
 	}
 	inP, outP := b.priceInPer1M, b.priceOutPer1M
+	cachedP := inP
 	if hasDiscoveredPricing {
 		inP, outP = priceInPer1M, priceOutPer1M
+		cachedP = cachedPricePer1M
 	}
-	cost := (float64(u.PromptTokens)/1e6)*inP + (float64(u.CompletionTokens)/1e6)*outP
+	cost := usageCost(u, inP, outP, cachedP)
 	u.EstimatedUSD = cost
 	b.mu.Lock()
 	b.usedTokens += u.PromptTokens + u.CompletionTokens
@@ -395,7 +411,7 @@ func (c *HTTPClient) chatOnce(ctx context.Context, req ChatRequest) (ChatRespons
 			c.lastModel = epReq.Model
 			c.mu.Unlock()
 
-			resp.Usage = c.recordUsageWithCaps(ctx, resp.Usage, caps)
+			resp.Usage = c.recordUsageWithCaps(ctx, resp.Usage, caps, ep.cfg)
 			resp.Endpoint = ep.cfg.Name
 			resp.Model = epReq.Model
 			return resp, nil
@@ -574,18 +590,30 @@ func (c *HTTPClient) checkBudgets(ctx context.Context) error {
 	return c.daily.Check(ctx)
 }
 
-func (c *HTTPClient) recordUsageWithCaps(ctx context.Context, u Usage, caps *ModelCapabilities) Usage {
-	hasPricing := caps != nil && caps.PricingDiscovered
-	inP, outP := 0.0, 0.0
-	if hasPricing {
-		inP, outP = caps.PromptPricePer1M, caps.ComplPricePer1M
+// resolvePricing picks per-1M USD prices for an endpoint: prices discovered from the provider's
+// /models API win; otherwise the endpoint's optional configured price override is used; otherwise
+// the caller's conservative defaults apply (hasPricing=false).
+func resolvePricing(caps *ModelCapabilities, ep *config.LLMEndpointConfig) (inP, outP, cachedP float64, hasPricing bool) {
+	if caps != nil && caps.PricingDiscovered {
+		inP, outP, hasPricing = caps.PromptPricePer1M, caps.ComplPricePer1M, true
+	} else if ep != nil && ep.PromptPricePer1M != nil && ep.CompletionPricePer1M != nil {
+		inP, outP, hasPricing = *ep.PromptPricePer1M, *ep.CompletionPricePer1M, true
 	}
+	cachedP = inP
+	if ep != nil && ep.CachedPromptPricePer1M != nil {
+		cachedP = *ep.CachedPromptPricePer1M
+	}
+	return inP, outP, cachedP, hasPricing
+}
+
+func (c *HTTPClient) recordUsageWithCaps(ctx context.Context, u Usage, caps *ModelCapabilities, epCfg config.LLMEndpointConfig) Usage {
+	inP, outP, cachedP, hasPricing := resolvePricing(caps, &epCfg)
 	if b := BudgetFromContext(ctx); b != nil {
-		u = b.RecordWithPricing(u, inP, outP, hasPricing)
+		u = b.RecordWithPricing(u, inP, outP, cachedP, hasPricing)
 	} else if c.budget != nil {
-		u = c.budget.RecordWithPricing(u, inP, outP, hasPricing)
+		u = c.budget.RecordWithPricing(u, inP, outP, cachedP, hasPricing)
 	} else if hasPricing {
-		u.EstimatedUSD = (float64(u.PromptTokens)/1e6)*inP + (float64(u.CompletionTokens)/1e6)*outP
+		u.EstimatedUSD = usageCost(u, inP, outP, cachedP)
 	}
 	if c.daily != nil {
 		_ = c.daily.Record(ctx, u)
