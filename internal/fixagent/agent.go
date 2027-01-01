@@ -85,6 +85,18 @@ func (a *Agent) ProposeFix(ctx context.Context, req FixRequest) (FixProposal, er
 			Description: "Show git diff in the workspace",
 			Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
 		},
+		{
+			Name:        "submit_fix",
+			Description: "Submit the finished fix proposal once code changes and the new reproduction test file are written",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"summary":         map[string]any{"type": "string", "description": "Short summary of the root-cause fix"},
+					"repro_test_path": map[string]any{"type": "string", "description": "Relative path of the new reproduction test file"},
+				},
+				"required": []string{"summary", "repro_test_path"},
+			},
+		},
 	}
 
 	sysPrompt := strings.Join([]string{
@@ -94,7 +106,7 @@ func (a *Agent) ProposeFix(ctx context.Context, req FixRequest) (FixProposal, er
 		"1. Make the smallest clean fix to production code that fixes the root cause.",
 		"2. Do NOT modify, skip, or delete existing repository test files (an independent Judge will reject tampering).",
 		"3. Write a NEW reproduction test file that fails on the base commit with the incident error signature and passes with your fix.",
-		"When done, respond with ONLY JSON: {\"summary\":\"...\",\"repro_test_path\":\"path/to/repro_test.go\"}",
+		"4. When done, call the submit_fix tool with summary and repro_test_path (do NOT call any tool named 'json').",
 	}, "\n")
 
 	userPrompt := fmt.Sprintf("Incident: %s\nRoot Cause Defect: %s\nError Signature: %s\nLogs:\n%s",
@@ -133,6 +145,12 @@ func (a *Agent) ProposeFix(ctx context.Context, req FixRequest) (FixProposal, er
 
 			var args map[string]any
 			_ = json.Unmarshal([]byte(tc.Arguments), &args)
+			if tc.Name == "submit_fix" {
+				if a.ledger != nil {
+					_, _ = a.ledger.Record(ctx, req.IncidentID, "fixagent", "tool_call", map[string]any{"tool": tc.Name, "args": args})
+				}
+				return a.collectProposal(absWS, tc.Arguments, step+1)
+			}
 			out, toolErr := executeLocalTool(absWS, tc.Name, args)
 			if toolErr != nil {
 				out = "error: " + toolErr.Error()
