@@ -173,11 +173,16 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 	}
 
 	var llmProv llm.Provider
+	var llmHTTP *llm.HTTPClient
 	var llmBudget *llm.BudgetTracker
-	if cfg.LLM.APIKeyEnv != "" && os.Getenv(cfg.LLM.APIKeyEnv) != "" {
+	if cfg.LLM.HasAnyKey() {
 		llmBudget = llm.NewBudgetTracker(cfg.LLM.MaxTokensPerRun, cfg.LLM.MaxBudgetUSD)
-		llmProv = llm.NewHTTPClient(cfg.LLM, llmBudget)
-		log.Printf("llm provider active: provider=%s model=%s base_url=%s", cfg.LLM.Provider, cfg.LLM.Model, cfg.LLM.BaseURL)
+		llmHTTP = llm.NewHTTPClient(cfg.LLM, llmBudget)
+		llmProv = llmHTTP
+		for _, ep := range cfg.LLM.ResolvedEndpoints() {
+			log.Printf("llm endpoint configured: name=%s protocol=%s model=%s base_url=%s key_set=%v",
+				ep.Name, ep.Protocol, ep.Model, ep.BaseURL, ep.APIKeyEnv != "" && os.Getenv(ep.APIKeyEnv) != "")
+		}
 	}
 
 	det := detect.New(cfg.Detection, st, g)
@@ -198,7 +203,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 		if cfg.Forge.TokenEnv != "" && os.Getenv(cfg.Forge.TokenEnv) != "" {
 			fg = forge.NewHTTPClient(cfg.Forge)
 		}
-		eng.WithFixPipeline(engine.NewFixPipeline(res, fa, jdg, fg, cfg.Forge, st, led, not, llmBudget))
+		eng.WithFixPipeline(engine.NewFixPipeline(res, fa, jdg, fg, cfg.Forge, st, led, not, llmBudget).WithEndpointReporter(llmHTTP))
 	}
 
 	g.OnSignal(func(sCtx context.Context, s core.Signal) {

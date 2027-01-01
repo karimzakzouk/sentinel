@@ -3,3 +3,22 @@ probes:
     url: http://checkout.live-fix.svc.cluster.local:8081/checkout?coupon=UNKNOWN
     metrics_url: http://checkout.live-fix.svc.cluster.local:8081/stats
     interval: 2s
+
+llm:
+  apiKeySecretName: sentinel-llm-forge
+  maxBudgetUSD: 1.0
+  maxTokensPerRun: 80000
+  maxSteps: 14
+  endpoints:
+    - name: groq-primary
+      protocol: openai
+      base_url: https://api.groq.com/openai/v1/chat/completions
+      model: openai/gpt-oss-120b
+      api_key_env: GROQ_API_KEY
+      secret_ref: sentinel-llm-forge
+    - name: openrouter-free
+      protocol: openai
+      base_url: https://openrouter.ai/api/v1/chat/completions
+      model: nvidia/nemotron-3-ultra-550b-a55b:free
+      api_key_env: OPENROUTER_API_KEY
+      secret_ref: sentinel-llm-forge

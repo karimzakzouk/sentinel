@@ -232,6 +232,8 @@ type Incident struct {
 	Checks           []CheckResult        `json:"checks,omitempty"`
 	PRURL            string               `json:"pr_url,omitempty"`
 	VerificationTier VerificationTier     `json:"verification_tier,omitempty"`
+	FixStatus        string               `json:"fix_status,omitempty"`
+	FixNextRetryAt   *time.Time           `json:"fix_next_retry_at,omitempty"`
 	OpenedAt         time.Time            `json:"opened_at"`
 	UpdatedAt        time.Time            `json:"updated_at"`
 }

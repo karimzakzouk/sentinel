@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -35,8 +36,10 @@ type FixPipeline struct {
 	store    store.Store
 	ledger   *ledger.Ledger
 	notifier notify.Notifier
-	budget   *llm.BudgetTracker
-	maxTries int
+	budget             *llm.BudgetTracker
+	maxTries           int
+	maxDeferredRetries int
+	endpointReporter   interface{ LastUsed() (string, string) }
 }
 
 func NewFixPipeline(
@@ -62,9 +65,20 @@ func NewFixPipeline(
 		store:    st,
 		ledger:   led,
 		notifier: not,
-		budget:   budget,
-		maxTries: 3,
+		budget:             budget,
+		maxTries:           3,
+		maxDeferredRetries: 2,
 	}
+}
+
+func (fp *FixPipeline) WithEndpointReporter(r interface{ LastUsed() (string, string) }) *FixPipeline {
+	fp.endpointReporter = r
+	return fp
+}
+
+func (fp *FixPipeline) WithMaxDeferredRetries(n int) *FixPipeline {
+	fp.maxDeferredRetries = n
+	return fp
 }
 
 // Run resolves the buggy commit, invokes the real LLM Fix Agent, verifies with the Independent Judge,
@@ -102,79 +116,147 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 
 	var approvedProp fixagent.FixProposal
 	var finalJudgment judge.Judgment
-	feedback := ""
 
-	for attempt := 1; attempt <= fp.maxTries; attempt++ {
-		agentDir, err := os.MkdirTemp("", "sentinel-agent-*")
-		if err != nil {
-			return
-		}
-		if err := judge.SnapshotBaseRepo(ctx, baseDir, agentDir); err != nil {
-			log.Printf("fix-pipeline[%s]: attempt %d snapshot base repo failed: %v", inc.ID, attempt, err)
-			_ = os.RemoveAll(agentDir)
-			return
-		}
-
-		logsWithFeedback := errorLogs
-		if feedback != "" {
-			logsWithFeedback = errorLogs + "\n\nPrevious Judge rejection feedback (fix this in your next attempt):\n" + feedback
-		}
-
-		prop, pErr := fp.agent.ProposeFix(ctx, fixagent.FixRequest{
-			IncidentID:      inc.ID,
-			WorkspaceDir:    agentDir,
-			RootCauseDefect: rootCause,
-			ErrorLogs:       logsWithFeedback,
-			ErrorSignature:  errSig,
-		})
-		_ = os.RemoveAll(agentDir)
-
-		if pErr != nil {
-			log.Printf("fix-pipeline[%s]: attempt %d agent error: %v", inc.ID, attempt, pErr)
-			feedback = "agent error: " + pErr.Error()
-			continue
-		}
-
-		jdg, jErr := fp.judge.Evaluate(ctx, judge.EvalRequest{
-			IncidentID:     inc.ID,
-			BaseRepoDir:    baseDir,
-			Proposal:       prop,
-			ErrorSignature: errSig,
-			TestCommand:    []string{"go", "test", "-v", "./..."},
-			Timeout:        2 * time.Minute,
-		})
-		if jErr != nil {
-			log.Printf("fix-pipeline[%s]: attempt %d judge error: %v", inc.ID, attempt, jErr)
-			feedback = "judge error: " + jErr.Error()
-			continue
-		}
-		finalJudgment = jdg
-		tokens, usd := 0, 0.0
+	for deferred := 0; deferred <= fp.maxDeferredRetries; deferred++ {
 		if fp.budget != nil {
-			tokens, usd = fp.budget.Totals()
-		}
-		log.Printf("fix-pipeline[%s]: attempt %d judge approved=%v tier=%s reasons=%v tokens=%d est_usd=%.4f",
-			inc.ID, attempt, jdg.Approved, jdg.Tier, jdg.Reasons, tokens, usd)
-		if fp.ledger != nil {
-			_, _ = fp.ledger.Record(ctx, inc.ID, "fix_pipeline", "attempt_result", map[string]any{
-				"attempt":  attempt,
-				"approved": jdg.Approved,
-				"tier":     jdg.Tier,
-				"reasons":  jdg.Reasons,
-				"tokens":   tokens,
-				"est_usd":  usd,
-			})
+			if bErr := fp.budget.Check(); bErr != nil {
+				log.Printf("fix-pipeline[%s]: budget exhausted before attempt: %v", inc.ID, bErr)
+				return
+			}
 		}
 
-		if jdg.Approved {
-			approvedProp = prop
+		var exhaustedErr *llm.AllEndpointsExhaustedError
+		feedback := ""
+		for attempt := 1; attempt <= fp.maxTries; attempt++ {
+			agentDir, err := os.MkdirTemp("", "sentinel-agent-*")
+			if err != nil {
+				return
+			}
+			if err := judge.SnapshotBaseRepo(ctx, baseDir, agentDir); err != nil {
+				log.Printf("fix-pipeline[%s]: attempt %d snapshot base repo failed: %v", inc.ID, attempt, err)
+				_ = os.RemoveAll(agentDir)
+				return
+			}
+
+			logsWithFeedback := errorLogs
+			if feedback != "" {
+				logsWithFeedback = errorLogs + "\n\nPrevious Judge rejection feedback (fix this in your next attempt):\n" + feedback
+			}
+
+			prop, pErr := fp.agent.ProposeFix(ctx, fixagent.FixRequest{
+				IncidentID:      inc.ID,
+				WorkspaceDir:    agentDir,
+				RootCauseDefect: rootCause,
+				ErrorLogs:       logsWithFeedback,
+				ErrorSignature:  errSig,
+			})
+			_ = os.RemoveAll(agentDir)
+
+			if pErr != nil {
+				if errors.As(pErr, &exhaustedErr) {
+					log.Printf("fix-pipeline[%s]: all LLM endpoints exhausted: %v", inc.ID, exhaustedErr)
+					break
+				}
+				log.Printf("fix-pipeline[%s]: attempt %d agent error: %v", inc.ID, attempt, pErr)
+				feedback = "agent error: " + pErr.Error()
+				continue
+			}
+
+			jdg, jErr := fp.judge.Evaluate(ctx, judge.EvalRequest{
+				IncidentID:     inc.ID,
+				BaseRepoDir:    baseDir,
+				Proposal:       prop,
+				ErrorSignature: errSig,
+				TestCommand:    []string{"go", "test", "-v", "./..."},
+				Timeout:        2 * time.Minute,
+			})
+			if jErr != nil {
+				log.Printf("fix-pipeline[%s]: attempt %d judge error: %v", inc.ID, attempt, jErr)
+				feedback = "judge error: " + jErr.Error()
+				continue
+			}
+			finalJudgment = jdg
+			tokens, usd := 0, 0.0
+			if fp.budget != nil {
+				tokens, usd = fp.budget.Totals()
+			}
+			epName, epModel := "", ""
+			if fp.endpointReporter != nil {
+				epName, epModel = fp.endpointReporter.LastUsed()
+			}
+			log.Printf("fix-pipeline[%s]: attempt %d judge approved=%v tier=%s endpoint=%s model=%s reasons=%v tokens=%d est_usd=%.4f",
+				inc.ID, attempt, jdg.Approved, jdg.Tier, epName, epModel, jdg.Reasons, tokens, usd)
+			if fp.ledger != nil {
+				_, _ = fp.ledger.Record(ctx, inc.ID, "fix_pipeline", "attempt_result", map[string]any{
+					"attempt":  attempt,
+					"approved": jdg.Approved,
+					"tier":     jdg.Tier,
+					"endpoint": epName,
+					"model":    epModel,
+					"reasons":  jdg.Reasons,
+					"tokens":   tokens,
+					"est_usd":  usd,
+				})
+			}
+
+			if jdg.Approved {
+				approvedProp = prop
+				break
+			}
+			feedback = strings.Join(jdg.Reasons, "; ")
+		}
+
+		if finalJudgment.Approved {
 			break
 		}
-		feedback = strings.Join(jdg.Reasons, "; ")
+		if exhaustedErr != nil {
+			nextRetry := exhaustedErr.NextRetryAt.UTC()
+			statusMsg := fmt.Sprintf("fix skipped: all LLM endpoints rate-limited, next retry at %s", nextRetry.Format(time.RFC3339))
+			saveCtx := context.WithoutCancel(ctx)
+			if latest, gErr := fp.store.GetIncident(saveCtx, inc.ID); gErr == nil {
+				latest.FixStatus = statusMsg
+				latest.FixNextRetryAt = &nextRetry
+				latest.UpdatedAt = time.Now().UTC()
+				_ = fp.store.SaveIncident(saveCtx, latest)
+			}
+			if fp.ledger != nil {
+				_, _ = fp.ledger.Record(saveCtx, inc.ID, "fix_pipeline", "fix_skipped_rate_limited", map[string]any{
+					"status":        statusMsg,
+					"next_retry_at": nextRetry,
+					"reasons":       exhaustedErr.Reasons,
+					"deferred_pass": deferred,
+				})
+			}
+			_ = fp.notifier.Notify(saveCtx, notify.Event{
+				Title:      "Fix skipped: all LLM endpoints rate-limited",
+				Severity:   inc.Severity,
+				IncidentID: inc.ID,
+				EntityID:   inc.EntityID,
+				State:      inc.State,
+				Summary:    statusMsg,
+			})
+			if deferred >= fp.maxDeferredRetries {
+				log.Printf("fix-pipeline[%s]: deferred retry cap (%d) reached; %s", inc.ID, fp.maxDeferredRetries, statusMsg)
+				return
+			}
+			wait := time.Until(nextRetry)
+			if wait < 0 {
+				wait = 0
+			}
+			log.Printf("fix-pipeline[%s]: scheduling deferred retry %d/%d in %v (%s)", inc.ID, deferred+1, fp.maxDeferredRetries, wait, statusMsg)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+				continue
+			}
+		}
+
+		log.Printf("fix-pipeline[%s]: all %d attempts rejected by Judge; no PR opened", inc.ID, fp.maxTries)
+		return
 	}
 
 	if !finalJudgment.Approved {
-		log.Printf("fix-pipeline[%s]: all %d attempts rejected by Judge; no PR opened", inc.ID, fp.maxTries)
 		return
 	}
 
@@ -241,6 +323,8 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 	if latest, gErr := fp.store.GetIncident(saveCtx, inc.ID); gErr == nil {
 		latest.PRURL = pr.URL
 		latest.VerificationTier = finalJudgment.Tier
+		latest.FixStatus = "pr_opened"
+		latest.FixNextRetryAt = nil
 		latest.UpdatedAt = time.Now().UTC()
 		_ = fp.store.SaveIncident(saveCtx, latest)
 	}
@@ -293,7 +377,7 @@ func parseGitHubOwnerRepo(repoURL string) (string, string, error) {
 
 func gitCloneAndCheckout(ctx context.Context, repoURL, commit, destDir string) error {
 	cloneURL := repoURL
-	if !strings.HasSuffix(cloneURL, ".git") {
+	if (strings.HasPrefix(cloneURL, "https://") || strings.HasPrefix(cloneURL, "http://")) && !strings.HasSuffix(cloneURL, ".git") {
 		cloneURL += ".git"
 	}
 	cmd := exec.CommandContext(ctx, "git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "clone", cloneURL, destDir)

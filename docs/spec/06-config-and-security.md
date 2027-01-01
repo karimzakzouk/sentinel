@@ -31,3 +31,33 @@
 
 ### 4. Sandbox Isolation
 - In-cluster sandbox runs in a dedicated temporary namespace with a default-deny `NetworkPolicy` blocking all egress (DNS/metadata/cluster-internal/internet) and non-root, read-only rootfs security context.
+
+## Multi-Endpoint LLM Routing & Failover
+
+Sentinel configures LLMs as an **ordered list of explicit endpoints** (`llm.endpoints`), never per-provider conditionals:
+
+```yaml
+llm:
+  max_budget_usd: 2.0
+  max_tokens_per_run: 120000
+  max_steps: 16
+  endpoints:
+    - name: groq-primary
+      protocol: openai          # "openai" | "anthropic" | custom registered ProtocolAdapter plugin
+      base_url: https://api.groq.com/openai/v1/chat/completions  # full explicit URL; no /v1 suffix guessing
+      model: openai/gpt-oss-120b
+      api_key_env: GROQ_API_KEY
+      secret_ref: sentinel-llm-forge
+      limits:
+        requests_per_day: 100
+    - name: openrouter-free
+      protocol: openai
+      base_url: https://openrouter.ai/api/v1/chat/completions
+      model: nvidia/nemotron-3-ultra-550b-a55b:free
+      api_key_env: OPENROUTER_API_KEY
+      secret_ref: sentinel-llm-forge
+```
+
+- **Pluggable `ProtocolAdapter` interface (`internal/llm/protocol.go`):** Translates `ChatRequest`/`ChatResponse` to wire format. Built-in adapters cover `openai` and `anthropic`; additional protocols (AWS Bedrock, Gemini native, etc.) register via `llm.RegisterProtocol` without changing router code.
+- **Ordered failover & per-endpoint cooldown:** Endpoints are tried in order. On HTTP `429` (honoring `Retry-After` and `X-Should-Retry`), `5xx`, `401`/`403`/`404`, or transport timeouts, Sentinel records `cooldownUntil` on that endpoint so it is not hammered, and immediately fails over to the next endpoint.
+- **Explicit exhausted state & deferred retry:** If all endpoints are exhausted, Sentinel records `fix_status: "fix skipped: all LLM endpoints rate-limited, next retry at <RFC3339>"` and `fix_next_retry_at` on the incident, appends `fix_skipped_rate_limited` to the SHA-256 Ledger, dispatches a notification, and schedules a bounded deferred retry within the token/USD budget once the earliest cooldown expires.

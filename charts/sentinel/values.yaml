@@ -46,11 +46,19 @@ notify:
 probes: []
 
 llm:
-  provider: openai
-  baseURL: ""
+  # Ordered list of explicit LLM endpoints for automatic failover (429/5xx/timeout).
+  # Each entry uses an explicit full base_url (no /v1 suffix guessing).
+  # Example:
+  # endpoints:
+  #   - name: groq-primary
+  #     protocol: openai
+  #     base_url: https://api.groq.com/openai/v1/chat/completions
+  #     model: openai/gpt-oss-120b
+  #     api_key_env: GROQ_API_KEY
+  #     secret_ref: sentinel-llm-forge
+  endpoints: []
+  # Optional single K8s Secret mounted via envFrom (in addition to any endpoint secret_ref).
   apiKeySecretName: ""
-  apiKeySecretKey: OPENAI_API_KEY
-  model: gpt-4o
   maxBudgetUSD: 2.0
   maxTokensPerRun: 120000
   maxSteps: 16

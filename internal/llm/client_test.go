@@ -2,6 +2,8 @@ package llm_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -24,7 +26,14 @@ func TestAnthropicProviderAndToolUse(t *testing.T) {
 	defer srv.Close()
 
 	b := llm.NewBudgetTracker(10000, 1.0)
-	c := llm.NewHTTPClient(config.LLMConfig{Provider: "anthropic", BaseURL: srv.URL, Model: "claude-sonnet"}, b)
+	c := llm.NewHTTPClient(config.LLMConfig{
+		Endpoints: []config.LLMEndpointConfig{{
+			Name:     "anthropic-test",
+			Protocol: "anthropic",
+			BaseURL:  srv.URL + "/v1/messages",
+			Model:    "claude-sonnet",
+		}},
+	}, b)
 	resp, err := c.Chat(context.Background(), llm.ChatRequest{
 		Messages: []llm.Message{
 			{Role: llm.RoleSystem, Content: "sys"},
@@ -45,7 +54,7 @@ func TestAnthropicProviderAndToolUse(t *testing.T) {
 	}
 }
 
-func TestLLMClient5xxRetryAnd400NoRetry(t *testing.T) {
+func TestLLMClient400NoRetryAndNoFailover(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
@@ -54,12 +63,135 @@ func TestLLMClient5xxRetryAnd400NoRetry(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := llm.NewHTTPClient(config.LLMConfig{Provider: "openai", BaseURL: srv.URL, Model: "gpt-4o"}, nil).
-		WithRetryConfig(3, time.Millisecond)
+	c := llm.NewHTTPClient(config.LLMConfig{
+		Endpoints: []config.LLMEndpointConfig{{
+			Name:     "ep1",
+			Protocol: "openai",
+			BaseURL:  srv.URL + "/v1/chat/completions",
+			Model:    "gpt-4o",
+		}},
+	}, nil)
 	if _, err := c.Chat(context.Background(), llm.ChatRequest{Messages: []llm.Message{{Role: llm.RoleUser, Content: "x"}}}); err == nil {
 		t.Fatal("expected 400 error")
 	}
 	if hits.Load() != 1 {
 		t.Fatalf("expected 400 not to retry, got %d hits", hits.Load())
+	}
+}
+
+func TestLLMRouter_FailoverOn429AndSkipsCooledDownEndpoint(t *testing.T) {
+	var ep1Hits, ep2Hits atomic.Int32
+
+	ep1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		ep1Hits.Add(1)
+		w.Header().Set("Retry-After", "120")
+		w.Header().Set("X-Should-Retry", "false")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"RPD limit reached"}}`))
+	}))
+	defer ep1.Close()
+
+	ep2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		ep2Hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok from backup"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+	}))
+	defer ep2.Close()
+
+	c := llm.NewHTTPClient(config.LLMConfig{
+		Endpoints: []config.LLMEndpointConfig{
+			{Name: "groq-primary", Protocol: "openai", BaseURL: ep1.URL + "/chat/completions", Model: "primary-model"},
+			{Name: "openrouter-backup", Protocol: "openai", BaseURL: ep2.URL + "/chat/completions", Model: "backup-model"},
+		},
+	}, llm.NewBudgetTracker(10000, 1.0))
+
+	// Call 1: hits ep1 -> 429 -> immediately fails over to ep2.
+	resp1, err := c.Chat(context.Background(), llm.ChatRequest{Messages: []llm.Message{{Role: llm.RoleUser, Content: "first"}}})
+	if err != nil {
+		t.Fatalf("expected failover to succeed, got err=%v", err)
+	}
+	if resp1.Endpoint != "openrouter-backup" || resp1.Model != "backup-model" || resp1.Message.Content != "ok from backup" {
+		t.Fatalf("unexpected failover response: %+v", resp1)
+	}
+
+	// Call 2: ep1 is in cooldown -> MUST NOT be hammered; goes straight to ep2!
+	resp2, err := c.Chat(context.Background(), llm.ChatRequest{Messages: []llm.Message{{Role: llm.RoleUser, Content: "second"}}})
+	if err != nil {
+		t.Fatalf("second call failed: %v", err)
+	}
+	if resp2.Endpoint != "openrouter-backup" {
+		t.Fatalf("expected second call on backup, got %+v", resp2)
+	}
+	if ep1Hits.Load() != 1 || ep2Hits.Load() != 2 {
+		t.Fatalf("expected ep1 hammered once (cooldown honored) and ep2 hit twice; got ep1=%d ep2=%d", ep1Hits.Load(), ep2Hits.Load())
+	}
+}
+
+func TestLLMRouter_AllEndpointsExhaustedReturnsEarliestRetryAt(t *testing.T) {
+	ep1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte("ep1 rate limited"))
+	}))
+	defer ep1.Close()
+
+	ep2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte("ep2 rate limited"))
+	}))
+	defer ep2.Close()
+
+	c := llm.NewHTTPClient(config.LLMConfig{
+		Endpoints: []config.LLMEndpointConfig{
+			{Name: "ep1", Protocol: "openai", BaseURL: ep1.URL, Model: "m1"},
+			{Name: "ep2", Protocol: "openai", BaseURL: ep2.URL, Model: "m2"},
+		},
+	}, nil)
+
+	before := time.Now().UTC()
+	_, err := c.Chat(context.Background(), llm.ChatRequest{Messages: []llm.Message{{Role: llm.RoleUser, Content: "hi"}}})
+	if err == nil {
+		t.Fatal("expected AllEndpointsExhaustedError")
+	}
+	var ex *llm.AllEndpointsExhaustedError
+	if !errors.As(err, &ex) {
+		t.Fatalf("expected *AllEndpointsExhaustedError, got %T: %v", err, err)
+	}
+	delta := ex.NextRetryAt.Sub(before)
+	if delta < 25*time.Second || delta > 40*time.Second {
+		t.Fatalf("expected earliest NextRetryAt ~30s (from ep2), got delta=%v (%s)", delta, ex.NextRetryAt)
+	}
+}
+
+type mockCustomAdapter struct{}
+
+func (mockCustomAdapter) Name() string { return "mock-bedrock" }
+func (mockCustomAdapter) BuildRequest(req llm.ChatRequest, _ string) ([]byte, map[string]string, error) {
+	b, err := json.Marshal(map[string]any{"custom_model": req.Model})
+	return b, map[string]string{"Content-Type": "application/json"}, err
+}
+func (mockCustomAdapter) ParseResponse(raw []byte) (llm.ChatResponse, error) {
+	return llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, Content: "custom:" + string(raw)}}, nil
+}
+
+func TestLLMRouter_CustomProtocolPluginRegistration(t *testing.T) {
+	llm.RegisterProtocol(mockCustomAdapter{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	c := llm.NewHTTPClient(config.LLMConfig{
+		Endpoints: []config.LLMEndpointConfig{{
+			Name:     "bedrock-ep",
+			Protocol: "mock-bedrock",
+			BaseURL:  srv.URL + "/invoke",
+			Model:    "anthropic.claude-v3",
+		}},
+	}, nil)
+	resp, err := c.Chat(context.Background(), llm.ChatRequest{Messages: []llm.Message{{Role: llm.RoleUser, Content: "hi"}}})
+	if err != nil || resp.Message.Content != "custom:ok" || resp.Endpoint != "bedrock-ep" {
+		t.Fatalf("custom protocol failed: resp=%+v err=%v", resp, err)
 	}
 }

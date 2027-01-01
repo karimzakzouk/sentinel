@@ -3,9 +3,9 @@ package llm
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -55,15 +55,30 @@ type ChatRequest struct {
 	Messages    []Message `json:"messages"`
 	Tools       []ToolDef `json:"tools,omitempty"`
 	Temperature float64   `json:"temperature,omitempty"`
+	MaxTokens   int       `json:"max_tokens,omitempty"`
 }
 
 type ChatResponse struct {
-	Message Message `json:"message"`
-	Usage   Usage   `json:"usage"`
+	Message  Message `json:"message"`
+	Usage    Usage   `json:"usage"`
+	Endpoint string  `json:"endpoint,omitempty"`
+	Model    string  `json:"model,omitempty"`
 }
 
 type Provider interface {
 	Chat(ctx context.Context, req ChatRequest) (ChatResponse, error)
+}
+
+// AllEndpointsExhaustedError is returned when every configured LLM endpoint is rate-limited
+// or temporarily unavailable, carrying the earliest time any endpoint will leave cooldown.
+type AllEndpointsExhaustedError struct {
+	NextRetryAt time.Time
+	Reasons     []string
+}
+
+func (e *AllEndpointsExhaustedError) Error() string {
+	return fmt.Sprintf("all LLM endpoints exhausted (next retry at %s): %s",
+		e.NextRetryAt.UTC().Format(time.RFC3339), strings.Join(e.Reasons, "; "))
 }
 
 type BudgetTracker struct {
@@ -122,43 +137,57 @@ func (b *BudgetTracker) Totals() (tokens int, usd float64) {
 	return b.usedTokens, b.usedUSD
 }
 
+type endpointState struct {
+	cfg           config.LLMEndpointConfig
+	apiKey        string
+	httpClient    *http.Client
+	cooldownUntil time.Time
+	lastErr       string
+}
+
+// HTTPClient is an ordered multi-endpoint LLM router that dispatches via pluggable ProtocolAdapters,
+// fails over automatically on 429 (honoring Retry-After and X-Should-Retry), 5xx, and timeouts,
+// and tracks per-endpoint cooldowns so rate-limited endpoints are never hammered.
 type HTTPClient struct {
-	provider   string
-	baseURL    string
-	apiKey     string
-	model      string
-	httpClient *http.Client
-	maxRetries int
-	baseDelay  time.Duration
-	budget     *BudgetTracker
+	mu              sync.Mutex
+	endpoints       []*endpointState
+	budget          *BudgetTracker
+	maxRetries      int
+	baseDelay       time.Duration
+	defaultCooldown time.Duration
+	nowFn           func() time.Time
+	lastEndpoint    string
+	lastModel       string
 }
 
 func NewHTTPClient(cfg config.LLMConfig, budget *BudgetTracker) *HTTPClient {
-	prov := strings.ToLower(cfg.Provider)
-	if prov == "" {
-		prov = "openai"
-	}
-	baseURL := strings.TrimRight(cfg.BaseURL, "/")
-	if baseURL == "" {
-		if prov == "anthropic" {
-			baseURL = "https://api.anthropic.com"
-		} else {
-			baseURL = "https://api.openai.com"
+	resolved := cfg.ResolvedEndpoints()
+	eps := make([]*endpointState, 0, len(resolved))
+	for i, ep := range resolved {
+		if ep.Name == "" {
+			ep.Name = fmt.Sprintf("endpoint-%d", i+1)
 		}
-	}
-	apiKey := ""
-	if cfg.APIKeyEnv != "" {
-		apiKey = os.Getenv(cfg.APIKeyEnv)
+		apiKey := ""
+		if ep.APIKeyEnv != "" {
+			apiKey = os.Getenv(ep.APIKeyEnv)
+		}
+		timeout := ep.Timeout
+		if timeout <= 0 {
+			timeout = 90 * time.Second
+		}
+		eps = append(eps, &endpointState{
+			cfg:        ep,
+			apiKey:     apiKey,
+			httpClient: &http.Client{Timeout: timeout},
+		})
 	}
 	return &HTTPClient{
-		provider:   prov,
-		baseURL:    baseURL,
-		apiKey:     apiKey,
-		model:      cfg.Model,
-		httpClient: &http.Client{Timeout: 90 * time.Second},
-		maxRetries: 4,
-		baseDelay:  200 * time.Millisecond,
-		budget:     budget,
+		endpoints:       eps,
+		budget:          budget,
+		maxRetries:      1,
+		baseDelay:       250 * time.Millisecond,
+		defaultCooldown: 30 * time.Second,
+		nowFn:           time.Now,
 	}
 }
 
@@ -170,268 +199,182 @@ func (c *HTTPClient) WithRetryConfig(maxRetries int, baseDelay time.Duration) *H
 	return c
 }
 
+func (c *HTTPClient) WithDefaultCooldown(d time.Duration) *HTTPClient {
+	c.defaultCooldown = d
+	return c
+}
+
+func (c *HTTPClient) LastUsed() (endpoint, model string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastEndpoint, c.lastModel
+}
+
 func (c *HTTPClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse, error) {
 	if err := c.budget.Check(); err != nil {
 		return ChatResponse{}, err
 	}
-	if req.Model == "" {
-		req.Model = c.model
+	if len(c.endpoints) == 0 {
+		return ChatResponse{}, fmt.Errorf("no LLM endpoints configured")
 	}
 
-	var (
-		endpoint string
-		body     []byte
-		headers  map[string]string
-		err      error
-	)
-	if c.provider == "anthropic" {
-		endpoint = c.baseURL + "/v1/messages"
-		body, err = buildAnthropicBody(req)
-		headers = map[string]string{
-			"Content-Type":      "application/json",
-			"x-api-key":         c.apiKey,
-			"anthropic-version": "2023-06-01",
+	now := c.nowFn().UTC()
+	var exhaustedReasons []string
+	var earliestRetry time.Time
+
+	for _, ep := range c.endpoints {
+		// Skip endpoints whose APIKeyEnv is declared but unset in the environment.
+		if ep.cfg.APIKeyEnv != "" && ep.apiKey == "" {
+			exhaustedReasons = append(exhaustedReasons, fmt.Sprintf("%s: missing env %s", ep.cfg.Name, ep.cfg.APIKeyEnv))
+			continue
 		}
-	} else {
-		if strings.HasSuffix(c.baseURL, "/v1") {
-			endpoint = c.baseURL + "/chat/completions"
-		} else {
-			endpoint = c.baseURL + "/v1/chat/completions"
+
+		c.mu.Lock()
+		cd := ep.cooldownUntil
+		lastErr := ep.lastErr
+		c.mu.Unlock()
+
+		if now.Before(cd) {
+			exhaustedReasons = append(exhaustedReasons, fmt.Sprintf("%s: in cooldown until %s (%s)", ep.cfg.Name, cd.UTC().Format(time.RFC3339), lastErr))
+			if earliestRetry.IsZero() || cd.Before(earliestRetry) {
+				earliestRetry = cd
+			}
+			continue
 		}
-		body, err = buildOpenAIBody(req)
-		headers = map[string]string{
-			"Content-Type":  "application/json",
-			"Authorization": "Bearer " + c.apiKey,
+
+		adapter, err := GetProtocol(ep.cfg.Protocol)
+		if err != nil {
+			exhaustedReasons = append(exhaustedReasons, fmt.Sprintf("%s: %v", ep.cfg.Name, err))
+			continue
+		}
+
+		epReq := req
+		epReq.Model = ep.cfg.Model
+		if epReq.Model == "" {
+			epReq.Model = req.Model
+		}
+		if ep.cfg.MaxTokensPerRequest > 0 && (epReq.MaxTokens == 0 || epReq.MaxTokens > ep.cfg.MaxTokensPerRequest) {
+			epReq.MaxTokens = ep.cfg.MaxTokensPerRequest
+		}
+
+		body, headers, err := adapter.BuildRequest(epReq, ep.apiKey)
+		if err != nil {
+			return ChatResponse{}, fmt.Errorf("endpoint %s build request: %w", ep.cfg.Name, err)
+		}
+
+		resp, failover, cooldown, callErr := c.callEndpoint(ctx, ep, adapter, body, headers)
+		if callErr == nil {
+			c.mu.Lock()
+			ep.cooldownUntil = time.Time{}
+			ep.lastErr = ""
+			c.lastEndpoint = ep.cfg.Name
+			c.lastModel = epReq.Model
+			c.mu.Unlock()
+
+			resp.Usage = c.budget.Record(resp.Usage)
+			resp.Endpoint = ep.cfg.Name
+			resp.Model = epReq.Model
+			return resp, nil
+		}
+
+		if !failover {
+			// Deterministic client-side 4xx (e.g. HTTP 400 malformed request): do not fail over.
+			return ChatResponse{}, callErr
+		}
+
+		retryAt := c.nowFn().UTC().Add(cooldown)
+		c.mu.Lock()
+		ep.cooldownUntil = retryAt
+		ep.lastErr = callErr.Error()
+		c.mu.Unlock()
+
+		log.Printf("llm router: endpoint %s (%s) unavailable, failing over (cooldown until %s): %v",
+			ep.cfg.Name, ep.cfg.Model, retryAt.Format(time.RFC3339), callErr)
+		exhaustedReasons = append(exhaustedReasons, fmt.Sprintf("%s: %v", ep.cfg.Name, callErr))
+		if earliestRetry.IsZero() || retryAt.Before(earliestRetry) {
+			earliestRetry = retryAt
 		}
 	}
+
+	if earliestRetry.IsZero() {
+		earliestRetry = c.nowFn().UTC().Add(c.defaultCooldown)
+	}
+	return ChatResponse{}, &AllEndpointsExhaustedError{
+		NextRetryAt: earliestRetry,
+		Reasons:     exhaustedReasons,
+	}
+}
+
+func (c *HTTPClient) callEndpoint(ctx context.Context, ep *endpointState, adapter ProtocolAdapter, body []byte, headers map[string]string) (respOut ChatResponse, failover bool, cooldown time.Duration, err error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.cfg.BaseURL, bytes.NewReader(body))
 	if err != nil {
-		return ChatResponse{}, err
+		return ChatResponse{}, false, 0, err
+	}
+	for k, v := range headers {
+		httpReq.Header.Set(k, v)
 	}
 
-	var lastErr error
-	for attempt := 0; attempt <= c.maxRetries; attempt++ {
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			return ChatResponse{}, err
+	resp, err := ep.httpClient.Do(httpReq)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ChatResponse{}, false, 0, ctx.Err()
 		}
-		for k, v := range headers {
-			httpReq.Header.Set(k, v)
+		return ChatResponse{}, true, c.defaultCooldown, fmt.Errorf("transport error: %w", err)
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return ChatResponse{}, true, c.defaultCooldown, fmt.Errorf("read response: %w", readErr)
+	}
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		parsed, pErr := adapter.ParseResponse(raw)
+		if pErr != nil {
+			return ChatResponse{}, true, c.defaultCooldown, fmt.Errorf("parse response: %w", pErr)
 		}
-		resp, err := c.httpClient.Do(httpReq)
-		if err != nil {
-			lastErr = err
-		} else {
-			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-			_ = resp.Body.Close()
-			if readErr != nil {
-				lastErr = readErr
-			} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				var parsed ChatResponse
-				if c.provider == "anthropic" {
-					parsed, err = parseAnthropicResp(raw)
-				} else {
-					parsed, err = parseOpenAIResp(raw)
-				}
-				if err != nil {
-					return ChatResponse{}, err
-				}
-				parsed.Usage = c.budget.Record(parsed.Usage)
-				return parsed, nil
-			} else if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-				lastErr = fmt.Errorf("llm HTTP %d: %s", resp.StatusCode, string(raw))
-				if strings.EqualFold(resp.Header.Get("X-Should-Retry"), "false") {
-					return ChatResponse{}, lastErr
-				}
-				delay := c.baseDelay << attempt
-				if ra := resp.Header.Get("Retry-After"); ra != "" {
-					if secs, convErr := strconv.Atoi(ra); convErr == nil && secs > 0 {
-						if secs > 60 {
-							return ChatResponse{}, lastErr
-						}
-						delay = time.Duration(secs) * time.Second
-					}
-				}
-				select {
-				case <-ctx.Done():
-					return ChatResponse{}, ctx.Err()
-				case <-time.After(delay):
-					continue
-				}
+		return parsed, false, 0, nil
+	}
+
+	httpErr := fmt.Errorf("llm HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	switch {
+	case resp.StatusCode == http.StatusTooManyRequests:
+		cd := parseRetryAfter(resp.Header.Get("Retry-After"), c.nowFn().UTC())
+		if cd <= 0 {
+			if strings.EqualFold(resp.Header.Get("X-Should-Retry"), "false") {
+				cd = 15 * time.Minute
 			} else {
-				return ChatResponse{}, fmt.Errorf("llm HTTP %d: %s", resp.StatusCode, string(raw))
+				cd = 60 * time.Second
 			}
 		}
+		return ChatResponse{}, true, cd, httpErr
 
-		if attempt < c.maxRetries {
-			select {
-			case <-ctx.Done():
-				return ChatResponse{}, ctx.Err()
-			case <-time.After(c.baseDelay << attempt):
-			}
+	case resp.StatusCode >= 500:
+		cd := parseRetryAfter(resp.Header.Get("Retry-After"), c.nowFn().UTC())
+		if cd <= 0 {
+			cd = c.defaultCooldown
 		}
+		return ChatResponse{}, true, cd, httpErr
+
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound:
+		// Endpoint-specific auth/model error: cool down this endpoint and fail over to the next one.
+		return ChatResponse{}, true, 15 * time.Minute, httpErr
+
+	default:
+		// HTTP 400 etc.: deterministic request error.
+		return ChatResponse{}, false, 0, httpErr
 	}
-	return ChatResponse{}, fmt.Errorf("llm request failed after %d retries: %w", c.maxRetries, lastErr)
 }
 
-func buildOpenAIBody(req ChatRequest) ([]byte, error) {
-	msgs := make([]map[string]any, 0, len(req.Messages))
-	for _, m := range req.Messages {
-		item := map[string]any{"role": string(m.Role), "content": m.Content}
-		if m.ToolCallID != "" {
-			item["tool_call_id"] = m.ToolCallID
-		}
-		if len(m.ToolCalls) > 0 {
-			tcs := make([]map[string]any, 0, len(m.ToolCalls))
-			for _, tc := range m.ToolCalls {
-				tcs = append(tcs, map[string]any{
-					"id":   tc.ID,
-					"type": "function",
-					"function": map[string]any{
-						"name":      tc.Name,
-						"arguments": tc.Arguments,
-					},
-				})
-			}
-			item["tool_calls"] = tcs
-		}
-		msgs = append(msgs, item)
+func parseRetryAfter(val string, now time.Time) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
 	}
-	payload := map[string]any{"model": req.Model, "messages": msgs}
-	if len(req.Tools) > 0 {
-		tools := make([]map[string]any, 0, len(req.Tools))
-		for _, t := range req.Tools {
-			tools = append(tools, map[string]any{
-				"type": "function",
-				"function": map[string]any{
-					"name":        t.Name,
-					"description": t.Description,
-					"parameters":  t.Parameters,
-				},
-			})
-		}
-		payload["tools"] = tools
+	if secs, err := strconv.Atoi(val); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
 	}
-	return json.Marshal(payload)
-}
-
-func parseOpenAIResp(raw []byte) (ChatResponse, error) {
-	var parsed struct {
-		Choices []struct {
-			Message struct {
-				Role      string `json:"role"`
-				Content   string `json:"content"`
-				ToolCalls []struct {
-					ID       string `json:"id"`
-					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
-		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-		} `json:"usage"`
+	if t, err := http.ParseTime(val); err == nil && t.After(now) {
+		return t.Sub(now)
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return ChatResponse{}, err
-	}
-	if len(parsed.Choices) == 0 {
-		return ChatResponse{}, fmt.Errorf("empty choices in OpenAI response")
-	}
-	m := parsed.Choices[0].Message
-	out := ChatResponse{
-		Message: Message{Role: RoleAssistant, Content: m.Content},
-		Usage:   Usage{PromptTokens: parsed.Usage.PromptTokens, CompletionTokens: parsed.Usage.CompletionTokens},
-	}
-	for _, tc := range m.ToolCalls {
-		out.Message.ToolCalls = append(out.Message.ToolCalls, ToolCall{
-			ID:        tc.ID,
-			Name:      tc.Function.Name,
-			Arguments: tc.Function.Arguments,
-		})
-	}
-	return out, nil
-}
-
-func buildAnthropicBody(req ChatRequest) ([]byte, error) {
-	var system string
-	var msgs []map[string]any
-	for _, m := range req.Messages {
-		if m.Role == RoleSystem {
-			system = m.Content
-			continue
-		}
-		if m.Role == RoleTool {
-			msgs = append(msgs, map[string]any{
-				"role": "user",
-				"content": []map[string]any{{
-					"type":        "tool_result",
-					"tool_use_id": m.ToolCallID,
-					"content":     m.Content,
-				}},
-			})
-			continue
-		}
-		msgs = append(msgs, map[string]any{"role": string(m.Role), "content": m.Content})
-	}
-	payload := map[string]any{
-		"model":      req.Model,
-		"max_tokens": 4096,
-		"messages":   msgs,
-	}
-	if system != "" {
-		payload["system"] = system
-	}
-	if len(req.Tools) > 0 {
-		tools := make([]map[string]any, 0, len(req.Tools))
-		for _, t := range req.Tools {
-			tools = append(tools, map[string]any{
-				"name":         t.Name,
-				"description":  t.Description,
-				"input_schema": t.Parameters,
-			})
-		}
-		payload["tools"] = tools
-	}
-	return json.Marshal(payload)
-}
-
-func parseAnthropicResp(raw []byte) (ChatResponse, error) {
-	var parsed struct {
-		Content []struct {
-			Type  string          `json:"type"`
-			Text  string          `json:"text"`
-			ID    string          `json:"id"`
-			Name  string          `json:"name"`
-			Input json.RawMessage `json:"input"`
-		} `json:"content"`
-		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return ChatResponse{}, err
-	}
-	out := ChatResponse{
-		Message: Message{Role: RoleAssistant},
-		Usage:   Usage{PromptTokens: parsed.Usage.InputTokens, CompletionTokens: parsed.Usage.OutputTokens},
-	}
-	var texts []string
-	for _, blk := range parsed.Content {
-		switch blk.Type {
-		case "text":
-			texts = append(texts, blk.Text)
-		case "tool_use":
-			out.Message.ToolCalls = append(out.Message.ToolCalls, ToolCall{
-				ID:        blk.ID,
-				Name:      blk.Name,
-				Arguments: string(blk.Input),
-			})
-		}
-	}
-	out.Message.Content = strings.Join(texts, "\n")
-	return out, nil
+	return 0
 }

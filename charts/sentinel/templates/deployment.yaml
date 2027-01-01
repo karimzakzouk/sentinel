@@ -35,10 +35,21 @@ spec:
             httpGet:
               path: /healthz
               port: http
+          {{- $secrets := list }}
           {{- if .Values.llm.apiKeySecretName }}
+            {{- $secrets = append $secrets .Values.llm.apiKeySecretName }}
+          {{- end }}
+          {{- range .Values.llm.endpoints }}
+            {{- if and .secret_ref (not (has .secret_ref $secrets)) }}
+              {{- $secrets = append $secrets .secret_ref }}
+            {{- end }}
+          {{- end }}
+          {{- if $secrets }}
           envFrom:
+            {{- range $secrets }}
             - secretRef:
-                name: {{ .Values.llm.apiKeySecretName }}
+                name: {{ . }}
+            {{- end }}
           {{- end }}
           volumeMounts:
             - name: config

@@ -38,15 +38,103 @@ type PolicyFileConfig struct {
 	WatchCRDs   bool   `yaml:"watch_crds,omitempty" json:"watch_crds,omitempty"`
 }
 
+// LLMEndpointLimits documents optional advisory rate/token limits for an endpoint.
+type LLMEndpointLimits struct {
+	RequestsPerMinute int `yaml:"requests_per_minute,omitempty" json:"requests_per_minute,omitempty"`
+	RequestsPerDay    int `yaml:"requests_per_day,omitempty" json:"requests_per_day,omitempty"`
+	TokensPerMinute   int `yaml:"tokens_per_minute,omitempty" json:"tokens_per_minute,omitempty"`
+}
+
+// LLMEndpointConfig defines a single explicit LLM endpoint in the ordered failover chain.
+// BaseURL MUST be the full explicit request URL (e.g. "https://api.groq.com/openai/v1/chat/completions")
+// — Sentinel never guesses or mutates /v1 suffixes on configured endpoints.
+type LLMEndpointConfig struct {
+	Name                string            `yaml:"name" json:"name"`
+	Protocol            string            `yaml:"protocol" json:"protocol"` // "openai" | "anthropic" (extensible via ProtocolAdapter registry)
+	BaseURL             string            `yaml:"base_url" json:"base_url"`
+	Model               string            `yaml:"model" json:"model"`
+	APIKeyEnv           string            `yaml:"api_key_env,omitempty" json:"api_key_env,omitempty"`
+	SecretRef           string            `yaml:"secret_ref,omitempty" json:"secret_ref,omitempty"`
+	Timeout             time.Duration     `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	MaxTokensPerRequest int               `yaml:"max_tokens_per_request,omitempty" json:"max_tokens_per_request,omitempty"`
+	Limits              LLMEndpointLimits `yaml:"limits,omitempty" json:"limits,omitempty"`
+}
+
 type LLMConfig struct {
-	Provider        string  `yaml:"provider" json:"provider"` // "openai" | "anthropic"
-	BaseURL         string  `yaml:"base_url,omitempty" json:"base_url,omitempty"`
-	APIKeyEnv       string  `yaml:"api_key_env,omitempty" json:"api_key_env,omitempty"`
-	Model           string  `yaml:"model" json:"model"`
-	FixModel        string  `yaml:"fix_model,omitempty" json:"fix_model,omitempty"`
-	MaxBudgetUSD    float64 `yaml:"max_budget_usd" json:"max_budget_usd"`
-	MaxTokensPerRun int     `yaml:"max_tokens_per_run" json:"max_tokens_per_run"`
-	MaxSteps        int     `yaml:"max_steps" json:"max_steps"`
+	Endpoints       []LLMEndpointConfig `yaml:"endpoints,omitempty" json:"endpoints,omitempty"`
+	MaxBudgetUSD    float64             `yaml:"max_budget_usd" json:"max_budget_usd"`
+	MaxTokensPerRun int                 `yaml:"max_tokens_per_run" json:"max_tokens_per_run"`
+	MaxSteps        int                 `yaml:"max_steps" json:"max_steps"`
+
+	// Legacy single-endpoint fields (normalized into Endpoints[0] only when Endpoints is empty).
+	Provider  string `yaml:"provider,omitempty" json:"provider,omitempty"`
+	BaseURL   string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	APIKeyEnv string `yaml:"api_key_env,omitempty" json:"api_key_env,omitempty"`
+	Model     string `yaml:"model,omitempty" json:"model,omitempty"`
+	FixModel  string `yaml:"fix_model,omitempty" json:"fix_model,omitempty"`
+}
+
+// ResolvedEndpoints returns the ordered list of LLM endpoints. When Endpoints is configured,
+// entries are returned verbatim with their explicit full BaseURL. Only legacy single-endpoint
+// configs (Endpoints empty) are normalized for backward compatibility.
+func (c LLMConfig) ResolvedEndpoints() []LLMEndpointConfig {
+	if len(c.Endpoints) > 0 {
+		out := make([]LLMEndpointConfig, len(c.Endpoints))
+		copy(out, c.Endpoints)
+		return out
+	}
+	if c.Model == "" && c.BaseURL == "" && c.APIKeyEnv == "" && c.Provider == "" {
+		return nil
+	}
+	proto := c.Provider
+	if proto == "" || proto == "openai-compatible" {
+		proto = "openai"
+	}
+	url := c.BaseURL
+	if url == "" {
+		if proto == "anthropic" {
+			url = "https://api.anthropic.com/v1/messages"
+		} else {
+			url = "https://api.openai.com/v1/chat/completions"
+		}
+	} else {
+		// Legacy single-endpoint callers (e.g. unit tests passing httptest.Server.URL) pass a bare host.
+		if proto == "anthropic" && len(url) > 0 && url[len(url)-1] != '/' && !containsPath(url, "/messages") {
+			url += "/v1/messages"
+		} else if proto != "anthropic" && !containsPath(url, "/chat/completions") {
+			if len(url) >= 3 && url[len(url)-3:] == "/v1" {
+				url += "/chat/completions"
+			} else {
+				url += "/v1/chat/completions"
+			}
+		}
+	}
+	return []LLMEndpointConfig{{
+		Name:      "default",
+		Protocol:  proto,
+		BaseURL:   url,
+		Model:     c.Model,
+		APIKeyEnv: c.APIKeyEnv,
+	}}
+}
+
+// HasAnyKey reports whether at least one resolved endpoint has an API key available in env.
+func (c LLMConfig) HasAnyKey() bool {
+	for _, ep := range c.ResolvedEndpoints() {
+		if ep.APIKeyEnv != "" && os.Getenv(ep.APIKeyEnv) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func containsPath(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
 }
 
 type DetectionConfig struct {
