@@ -7,7 +7,7 @@ probes:
 llm:
   apiKeySecretName: sentinel-llm-forge
   maxBudgetUSD: 1.0
-  maxTokensPerRun: 160000
+  maxTokensPerRun: 120000
   maxSteps: 14
   endpoints:
     - name: groq-120b

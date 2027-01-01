@@ -206,3 +206,90 @@ func TestFixPipeline_AllEndpointsExhaustedRecordsStateNotifiesAndRetries(t *test
 		t.Fatalf("expected incident FixStatus & FixNextRetryAt set, got status=%q next=%v", gotInc.FixStatus, gotInc.FixNextRetryAt)
 	}
 }
+
+func TestFixPipeline_BudgetExceededStopsImmediatelyAndRecordsState(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repoDir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", repoDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	_ = os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0644)
+	_ = os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package demo\nfunc Len(s *string) int { return len(*s) }\n"), 0644)
+	runGit("add", ".")
+	runGit("commit", "-m", "buggy")
+	sha := runGit("rev-parse", "HEAD")
+
+	var serverCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		serverCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(ctx, config.StorageConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "b.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	led := ledger.New(st)
+	not := &recordingNotifier{}
+	// Exhaust the budget BEFORE attempt 1 so Check() returns ErrBudgetExceeded immediately.
+	budget := llm.NewBudgetTracker(10, 1.0)
+	budget.Record(llm.Usage{PromptTokens: 20})
+	client := llm.NewHTTPClient(config.LLMConfig{
+		Endpoints: []config.LLMEndpointConfig{
+			{Name: "ep1", Protocol: "openai", BaseURL: srv.URL, Model: "m1"},
+		},
+	}, budget)
+
+	inc := core.Incident{
+		ID: "inc-budget", EntityID: "k8s://prod/deployment/demo", Scope: "prod",
+		State: core.IncidentResolved, Severity: core.SeverityCritical, Title: "panic",
+		OpenedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	if err := st.SaveIncident(ctx, inc); err != nil {
+		t.Fatal(err)
+	}
+
+	res := resolver.New(map[string]config.RepoRef{"prod/demo": {RepoURL: "file://" + repoDir, BaseBranch: "main"}})
+	fp := engine.NewFixPipeline(res, fixagent.New(client, led, 4), judge.New(sandbox.NewLocal(), led), nil, config.ForgeConfig{}, st, led, not, budget)
+	fp.Run(ctx, inc, core.Entity{
+		ID: "k8s://prod/deployment/demo", Name: "demo", Scope: "prod",
+		Annotations: map[string]string{"org.opencontainers.image.source": "file://" + repoDir, "org.opencontainers.image.revision": sha},
+	}, "demo:v2", "panic")
+
+	if serverCalls.Load() != 0 {
+		t.Fatalf("expected 0 HTTP calls when budget already exceeded, got %d", serverCalls.Load())
+	}
+	gotInc, err := st.GetIncident(ctx, inc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotInc.FixStatus, "fix skipped: incident LLM budget exceeded") {
+		t.Fatalf("expected FixStatus recorded, got %q", gotInc.FixStatus)
+	}
+	entries, err := st.ListLedger(ctx, inc.ID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawSkipped int
+	for _, e := range entries {
+		if e.Kind == "fix_skipped_budget_exceeded" {
+			sawSkipped++
+		}
+	}
+	if sawSkipped != 1 {
+		t.Fatalf("expected exactly 1 fix_skipped_budget_exceeded ledger entry (no wasted attempts 2/3), got %d", sawSkipped)
+	}
+}

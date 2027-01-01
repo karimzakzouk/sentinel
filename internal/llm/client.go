@@ -3,6 +3,7 @@ package llm
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -69,6 +70,9 @@ type Provider interface {
 	Chat(ctx context.Context, req ChatRequest) (ChatResponse, error)
 }
 
+// ErrBudgetExceeded is returned when the configured token or USD budget is exhausted.
+var ErrBudgetExceeded = errors.New("llm budget exceeded")
+
 // AllEndpointsExhaustedError is returned when every configured LLM endpoint is rate-limited
 // or temporarily unavailable, carrying the earliest time any endpoint will leave cooldown.
 type AllEndpointsExhaustedError struct {
@@ -107,10 +111,10 @@ func (b *BudgetTracker) Check() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.maxTokens > 0 && b.usedTokens >= b.maxTokens {
-		return fmt.Errorf("llm token budget exceeded (%d/%d)", b.usedTokens, b.maxTokens)
+		return fmt.Errorf("%w: tokens (%d/%d)", ErrBudgetExceeded, b.usedTokens, b.maxTokens)
 	}
 	if b.maxUSD > 0 && b.usedUSD >= b.maxUSD {
-		return fmt.Errorf("llm cost budget exceeded ($%.4f/$%.4f)", b.usedUSD, b.maxUSD)
+		return fmt.Errorf("%w: cost ($%.4f/$%.4f)", ErrBudgetExceeded, b.usedUSD, b.maxUSD)
 	}
 	return nil
 }

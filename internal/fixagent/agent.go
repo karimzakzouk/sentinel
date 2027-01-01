@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,8 +33,8 @@ type FixProposal struct {
 	StepsUsed        int    `json:"steps_used"`
 }
 
-// Agent runs a bounded ReAct loop with strictly local code/git tools (ZERO cluster-write tools)
-// and a stuck-loop detector.
+// Agent runs a bounded ReAct loop with strictly local code/git tools (ZERO cluster-write tools),
+// history compaction to prevent O(N^2) token blowup, and a stuck-loop detector.
 type Agent struct {
 	provider llm.Provider
 	ledger   *ledger.Ledger
@@ -64,12 +65,12 @@ func (a *Agent) ProposeFix(ctx context.Context, req FixRequest) (FixProposal, er
 		},
 		{
 			Name:        "read_file",
-			Description: "Read a file relative to the repository root",
+			Description: "Read raw file contents relative to the repository root (no line-number prefixes)",
 			Parameters:  map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"}},
 		},
 		{
 			Name:        "edit_file",
-			Description: "Replace old_string with new_string in a repository file (or write full file if old_string is empty)",
+			Description: "Replace unique old_string with new_string in a repository file (tolerates tab/space indentation differences when uniquely matched; pass empty old_string to create or overwrite a file)",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -78,6 +79,20 @@ func (a *Agent) ProposeFix(ctx context.Context, req FixRequest) (FixProposal, er
 					"new_string": map[string]any{"type": "string"},
 				},
 				"required": []string{"path", "new_string"},
+			},
+		},
+		{
+			Name:        "replace_lines",
+			Description: "Replace an inclusive 1-indexed line range [start_line, end_line] in a file with new_content",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":        map[string]any{"type": "string"},
+					"start_line":  map[string]any{"type": "integer"},
+					"end_line":    map[string]any{"type": "integer"},
+					"new_content": map[string]any{"type": "string"},
+				},
+				"required": []string{"path", "start_line", "end_line", "new_content"},
 			},
 		},
 		{
@@ -121,14 +136,13 @@ func (a *Agent) ProposeFix(ctx context.Context, req FixRequest) (FixProposal, er
 	repeatCount := 0
 
 	for step := 0; step < a.maxSteps; step++ {
-		resp, err := a.provider.Chat(ctx, llm.ChatRequest{Messages: msgs, Tools: tools})
+		resp, err := a.provider.Chat(ctx, llm.ChatRequest{Messages: compactHistory(msgs), Tools: tools})
 		if err != nil {
 			return FixProposal{}, err
 		}
 		msgs = append(msgs, resp.Message)
 
 		if len(resp.Message.ToolCalls) == 0 {
-			// Single, schema-validated completion channel: do NOT silently parse arbitrary assistant prose.
 			msgs = append(msgs, llm.Message{
 				Role:    llm.RoleUser,
 				Content: `You did not call submit_fix. Call the submit_fix tool with {"summary":"...","repro_test_path":"path/to/new_repro_test.go"} once your fix and new reproduction test are written.`,
@@ -158,11 +172,13 @@ func (a *Agent) ProposeFix(ctx context.Context, req FixRequest) (FixProposal, er
 				if valErr == nil {
 					return prop, nil
 				}
+				log.Printf("fixagent[%s] step=%d submit_fix rejected: %v", req.IncidentID, step+1, valErr)
 				msgs = append(msgs, llm.Message{Role: llm.RoleTool, ToolCallID: tc.ID, Content: "error: submit_fix validation failed: " + valErr.Error()})
 				continue
 			}
 			out, toolErr := executeLocalTool(absWS, tc.Name, args)
 			if toolErr != nil {
+				log.Printf("fixagent[%s] step=%d tool=%s err=%v", req.IncidentID, step+1, tc.Name, toolErr)
 				out = "error: " + toolErr.Error()
 			}
 			if a.ledger != nil {
@@ -172,6 +188,26 @@ func (a *Agent) ProposeFix(ctx context.Context, req FixRequest) (FixProposal, er
 		}
 	}
 	return FixProposal{}, fmt.Errorf("fixagent exceeded max steps (%d)", a.maxSteps)
+}
+
+// compactHistory bounds prompt token growth from O(N^2) to O(1) by keeping the system prompt,
+// initial user prompt, and the most recent 6 messages verbatim while compacting older large
+// tool outputs to a short byte-count summary.
+func compactHistory(msgs []llm.Message) []llm.Message {
+	const recentWindow = 6
+	const maxOldToolChars = 300
+	if len(msgs) <= 2+recentWindow {
+		return msgs
+	}
+	cutoff := len(msgs) - recentWindow
+	out := make([]llm.Message, len(msgs))
+	copy(out, msgs)
+	for i := 2; i < cutoff; i++ {
+		if out[i].Role == llm.RoleTool && len(out[i].Content) > maxOldToolChars {
+			out[i].Content = fmt.Sprintf("[compacted previous tool output: %d bytes]", len(out[i].Content))
+		}
+	}
+	return out
 }
 
 func (a *Agent) validateAndCollectSubmitFix(absWS, rawArgs string, steps int) (FixProposal, error) {
@@ -270,16 +306,37 @@ func executeLocalTool(absWS, name string, args map[string]any) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		orig := string(b)
-		if !strings.Contains(orig, oldStr) {
-			snippet := orig
-			if len(snippet) > 4096 {
-				snippet = snippet[:4096] + "\n...(truncated)"
-			}
-			return "", fmt.Errorf("old_string not found in %s (whitespace/tabs must match verbatim, or pass empty old_string to write the full file). Current file contents:\n%s", args["path"], snippet)
+		updated, err := applyEdit(string(b), oldStr, newStr, fmt.Sprint(args["path"]))
+		if err != nil {
+			return "", err
 		}
-		updated := strings.Replace(orig, oldStr, newStr, 1)
 		return "edited file", os.WriteFile(p, []byte(updated), 0644)
+
+	case "replace_lines":
+		p, err := safeJoin(absWS, fmt.Sprint(args["path"]))
+		if err != nil {
+			return "", err
+		}
+		startLine, ok1 := asInt(args["start_line"])
+		endLine, ok2 := asInt(args["end_line"])
+		newContent, _ := args["new_content"].(string)
+		if !ok1 || !ok2 || startLine < 1 || endLine < startLine {
+			return "", fmt.Errorf("invalid line range [%v, %v]", args["start_line"], args["end_line"])
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return "", err
+		}
+		lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
+		if endLine > len(lines) {
+			return "", fmt.Errorf("end_line %d exceeds file length %d", endLine, len(lines))
+		}
+		replacement := strings.Split(strings.ReplaceAll(newContent, "\r\n", "\n"), "\n")
+		outLines := make([]string, 0, len(lines)-(endLine-startLine+1)+len(replacement))
+		outLines = append(outLines, lines[:startLine-1]...)
+		outLines = append(outLines, replacement...)
+		outLines = append(outLines, lines[endLine:]...)
+		return fmt.Sprintf("replaced lines %d-%d", startLine, endLine), os.WriteFile(p, []byte(strings.Join(outLines, "\n")), 0644)
 
 	case "git_diff":
 		out, err := exec.Command("git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", absWS, "diff").CombinedOutput()
@@ -290,11 +347,79 @@ func executeLocalTool(absWS, name string, args map[string]any) (string, error) {
 	}
 }
 
+// applyEdit replaces oldStr with newStr in orig:
+// 1) Normalizes CRLF to LF for matching.
+// 2) Tries exact substring match (failing closed if ambiguous / multiple matches).
+// 3) Falls back to whitespace-trimmed line-block matching (fixes Go tab vs space indentation),
+//    requiring a strictly unique match.
+func applyEdit(orig, oldStr, newStr, displayPath string) (string, error) {
+	normOrig := strings.ReplaceAll(orig, "\r\n", "\n")
+	normOld := strings.ReplaceAll(oldStr, "\r\n", "\n")
+	normNew := strings.ReplaceAll(newStr, "\r\n", "\n")
+
+	if count := strings.Count(normOrig, normOld); count == 1 {
+		return strings.Replace(normOrig, normOld, normNew, 1), nil
+	} else if count > 1 {
+		return "", fmt.Errorf("old_string matches %d locations in %s; provide more surrounding context or use replace_lines", count, displayPath)
+	}
+
+	// Whitespace-normalized line-block match (unique match required).
+	origLines := strings.Split(normOrig, "\n")
+	oldLines := strings.Split(strings.TrimSuffix(normOld, "\n"), "\n")
+	if len(oldLines) == 0 {
+		return "", fmt.Errorf("old_string not found in %s", displayPath)
+	}
+	var matches []int
+	for i := 0; i+len(oldLines) <= len(origLines); i++ {
+		ok := true
+		for j := range oldLines {
+			if strings.TrimSpace(origLines[i+j]) != strings.TrimSpace(oldLines[j]) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			matches = append(matches, i)
+		}
+	}
+	if len(matches) == 1 {
+		idx := matches[0]
+		newLines := strings.Split(strings.TrimSuffix(normNew, "\n"), "\n")
+		out := make([]string, 0, len(origLines)-len(oldLines)+len(newLines))
+		out = append(out, origLines[:idx]...)
+		out = append(out, newLines...)
+		out = append(out, origLines[idx+len(oldLines):]...)
+		return strings.Join(out, "\n"), nil
+	}
+	if len(matches) > 1 {
+		return "", fmt.Errorf("old_string matches %d whitespace-normalized locations in %s; provide more context or use replace_lines", len(matches), displayPath)
+	}
+	return "", fmt.Errorf("old_string not found in %s (use read_file to inspect exact lines, or use replace_lines with 1-indexed start_line/end_line)", displayPath)
+}
+
+func asInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int(n), true
+	case int:
+		return n, true
+	case json.Number:
+		i, err := n.Int64()
+		return int(i), err == nil
+	default:
+		return 0, false
+	}
+}
+
 // safeJoin prevents path traversal outside the isolated workspace directory.
 func safeJoin(base, rel string) (string, error) {
-	joined := filepath.Clean(filepath.Join(base, rel))
-	if joined != base && !strings.HasPrefix(joined, base+string(os.PathSeparator)) {
+	clean := filepath.Clean(rel)
+	if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
 		return "", fmt.Errorf("path %q escapes workspace", rel)
 	}
-	return joined, nil
+	full := filepath.Join(base, clean)
+	if !strings.HasPrefix(full, base+string(os.PathSeparator)) && full != base {
+		return "", fmt.Errorf("path %q escapes workspace", rel)
+	}
+	return full, nil
 }

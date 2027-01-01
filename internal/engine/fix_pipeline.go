@@ -120,9 +120,9 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 	for deferred := 0; deferred <= fp.maxDeferredRetries; deferred++ {
 		if fp.budget != nil {
 			if bErr := fp.budget.Check(); bErr != nil {
-				log.Printf("fix-pipeline[%s]: budget exhausted before attempt: %v", inc.ID, bErr)
-				return
-			}
+			fp.recordBudgetExceeded(ctx, inc, bErr)
+			return
+		}
 		}
 
 		var exhaustedErr *llm.AllEndpointsExhaustedError
@@ -153,6 +153,10 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 			_ = os.RemoveAll(agentDir)
 
 			if pErr != nil {
+				if errors.Is(pErr, llm.ErrBudgetExceeded) {
+					fp.recordBudgetExceeded(ctx, inc, pErr)
+					return
+				}
 				if errors.As(pErr, &exhaustedErr) {
 					log.Printf("fix-pipeline[%s]: all LLM endpoints exhausted: %v", inc.ID, exhaustedErr)
 					break
@@ -450,4 +454,30 @@ func truncateStr(s string, max int) string {
 		return s
 	}
 	return s[:max]
+}
+
+func (fp *FixPipeline) recordBudgetExceeded(ctx context.Context, inc core.Incident, bErr error) {
+	statusMsg := fmt.Sprintf("fix skipped: incident LLM budget exceeded (%v)", bErr)
+	log.Printf("fix-pipeline[%s]: %s", inc.ID, statusMsg)
+	saveCtx := context.WithoutCancel(ctx)
+	if fp.store != nil {
+		if latest, gErr := fp.store.GetIncident(saveCtx, inc.ID); gErr == nil {
+			latest.FixStatus = statusMsg
+			latest.UpdatedAt = time.Now().UTC()
+			_ = fp.store.SaveIncident(saveCtx, latest)
+		}
+	}
+	if fp.ledger != nil {
+		_, _ = fp.ledger.Record(saveCtx, inc.ID, "fix_pipeline", "fix_skipped_budget_exceeded", map[string]any{"status": statusMsg})
+	}
+	if fp.notifier != nil {
+		_ = fp.notifier.Notify(saveCtx, notify.Event{
+			Title:      "Fix skipped: LLM budget exceeded",
+			Severity:   inc.Severity,
+			IncidentID: inc.ID,
+			EntityID:   inc.EntityID,
+			State:      inc.State,
+			Summary:    statusMsg,
+		})
+	}
 }

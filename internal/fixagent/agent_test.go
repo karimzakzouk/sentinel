@@ -218,3 +218,89 @@ func TestFixAgent_StrictSubmitFixValidationAndNoSilentFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestFixAgent_EditFileTabVsSpaceCRLFReplaceLinesAndCompaction(t *testing.T) {
+	ws := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", ws}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	// Tab-indented Go file with a repeated line to test ambiguous match rejection + space-indented old_string!
+	src := "package checkout\n\nfunc A() int {\n\treturn 0\n}\n\nfunc Apply(c *int) int {\n\treturn *c\n}\n"
+	if err := os.WriteFile(filepath.Join(ws, "checkout.go"), []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	bigFile := strings.Repeat("// padding line for history compaction test\n", 40)
+	if err := os.WriteFile(filepath.Join(ws, "big.go"), []byte("package checkout\n"+bigFile), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	var sawCompacted bool
+	var turn int
+	prov := &funcProvider{fn: func(_ context.Context, req llm.ChatRequest) (llm.ChatResponse, error) {
+		turn++
+		for _, m := range req.Messages {
+			if m.Role == llm.RoleTool && strings.Contains(m.Content, "[compacted previous tool output:") {
+				sawCompacted = true
+			}
+		}
+		switch turn {
+		case 1:
+			// Read big.go so it sits in history long enough to be compacted later.
+			return llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+				{ID: "r1", Name: "read_file", Arguments: `{"path":"big.go"}`},
+			}}}, nil
+		case 2:
+			// Space-indented + CRLF old_string against tab-indented Go file -> MUST succeed via unique whitespace-normalized match!
+			return llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+				{ID: "e1", Name: "edit_file", Arguments: `{"path":"checkout.go","old_string":"func Apply(c *int) int {\r\n    return *c\r\n}","new_string":"func Apply(c *int) int {\n\tif c == nil { return 0 }\n\treturn *c\n}"}`},
+			}}}, nil
+		case 3:
+			// Use replace_lines on line 4 of checkout.go and write repro_test.go.
+			return llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+				{ID: "rl1", Name: "replace_lines", Arguments: `{"path":"checkout.go","start_line":4,"end_line":4,"new_content":"\treturn 1"}`},
+				{ID: "w1", Name: "edit_file", Arguments: `{"path":"repro_test.go","old_string":"","new_string":"package checkout\nimport \"testing\"\nfunc TestNil(t *testing.T){ if Apply(nil) != 0 { t.Fatal() } }\n"}`},
+			}}}, nil
+		case 4:
+			return llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+				{ID: "gd", Name: "git_diff", Arguments: `{}`},
+			}}}, nil
+		case 5:
+			return llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+				{ID: "lf", Name: "list_files", Arguments: `{}`},
+			}}}, nil
+		default:
+			return llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+				{ID: "sub", Name: "submit_fix", Arguments: `{"summary":"guard nil pointer","repro_test_path":"repro_test.go"}`},
+			}}}, nil
+		}
+	}}
+
+	ag := fixagent.New(prov, nil, 8)
+	prop, err := ag.ProposeFix(context.Background(), fixagent.FixRequest{IncidentID: "inc-edit", WorkspaceDir: ws})
+	if err != nil {
+		t.Fatalf("ProposeFix failed: %v", err)
+	}
+	if !strings.Contains(prop.CodePatch, "if c == nil") || !strings.Contains(prop.CodePatch, "return 1") {
+		t.Fatalf("expected both tab-normalized edit_file and replace_lines in patch, got:\n%s", prop.CodePatch)
+	}
+	if !sawCompacted {
+		t.Fatal("expected old large tool output (big.go) to be compacted in later turns to bound context tokens")
+	}
+}
+
+type funcProvider struct {
+	fn func(ctx context.Context, req llm.ChatRequest) (llm.ChatResponse, error)
+}
+
+func (f *funcProvider) Chat(ctx context.Context, req llm.ChatRequest) (llm.ChatResponse, error) {
+	return f.fn(ctx, req)
+}
