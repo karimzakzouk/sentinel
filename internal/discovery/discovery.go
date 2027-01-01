@@ -317,14 +317,19 @@ func (d *Discoverer) Discover(ctx context.Context, incidentID, repoKey, baseRepo
 		// Freeze the command in a form whose output reports how many tests ran, so the
 		// baseline count and the judge's anti-gaming check see the same observable output.
 		cand.TestCommand = ObservableTestCommand(cand.TestCommand)
-		verified, count, discoveredFiles, reason := d.verifyCandidate(ctx, fmt.Sprintf("%s-disc-%d", incidentID, idx), baseRepoDir, cand, timeout)
+		verified, count, discoveredFiles, reason, setupFailed := d.verifyCandidate(ctx, fmt.Sprintf("%s-disc-%d", incidentID, idx), baseRepoDir, cand, timeout)
 		if verified {
+			setup := cand.SetupCommands
+			if setupFailed {
+				// The suite ran without these setup steps, so they are not part of the verified recipe.
+				setup = nil
+			}
 			recipe := FrozenRecipe{
 				RepoKey:             repoKey,
 				EvidenceHash:        bundle.EvidenceHash,
 				Verified:            true,
 				Source:              cand.Source,
-				SetupCommands:       cand.SetupCommands,
+				SetupCommands:       setup,
 				TestCommand:         cand.TestCommand,
 				ListCommand:         cand.ListCommand,
 				SandboxImage:        cand.SandboxImage,
@@ -378,22 +383,26 @@ func (d *Discoverer) storeAndRecord(ctx context.Context, incidentID, cacheKey st
 	}
 }
 
-func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir string, cand RecipeCandidate, timeout time.Duration) (bool, int, []string, string) {
+// verifyCandidate empirically runs a candidate on the base commit. setupFailed reports that a proposed
+// setup command failed but the test suite still ran successfully without it.
+func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir string, cand RecipeCandidate, timeout time.Duration) (bool, int, []string, string, bool) {
 	if d.sandbox == nil {
-		return false, 0, nil, "no sandbox plugin configured"
+		return false, 0, nil, "no sandbox plugin configured", false
 	}
 	if d.sandbox.Info().Name == "sandbox-local" {
 		if _, err := exec.LookPath(cand.TestCommand[0]); err != nil {
-			return false, 0, nil, fmt.Sprintf("command %q not available in local sandbox", cand.TestCommand[0])
+			return false, 0, nil, fmt.Sprintf("command %q not available in local sandbox", cand.TestCommand[0]), false
 		}
 	}
+	var setupFailures []string
 	for i, setup := range cand.SetupCommands {
 		if len(setup) == 0 {
 			continue
 		}
 		if d.sandbox.Info().Name == "sandbox-local" {
 			if _, err := exec.LookPath(setup[0]); err != nil {
-				return false, 0, nil, fmt.Sprintf("setup command %q not available in local sandbox", setup[0])
+				setupFailures = append(setupFailures, fmt.Sprintf("setup command %q not available in local sandbox", setup[0]))
+				continue
 			}
 		}
 		res, err := d.sandbox.Run(ctx, core.SandboxRunRequest{
@@ -406,7 +415,10 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 			NetworkEgress: false,
 		})
 		if err != nil || res.ExitCode != 0 {
-			return false, 0, nil, fmt.Sprintf("setup command %v failed (exit=%d err=%v)", setup, res.ExitCode, err)
+			// A proposed setup step (e.g. a package install) may be unnecessary or impossible in the
+			// sandbox (no egress, non-root). The empirical test run below decides: if the suite runs
+			// and reports tests, the setup was not needed; otherwise the setup failure is reported.
+			setupFailures = append(setupFailures, fmt.Sprintf("setup command %v failed (exit=%d err=%v)", setup, res.ExitCode, err))
 		}
 	}
 
@@ -419,16 +431,22 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 		Timeout:       timeout,
 		NetworkEgress: false,
 	})
+	withSetup := func(reason string) string {
+		if len(setupFailures) > 0 {
+			return reason + "; " + strings.Join(setupFailures, "; ")
+		}
+		return reason
+	}
 	if err != nil {
-		return false, 0, nil, fmt.Sprintf("sandbox execution error: %v", err)
+		return false, 0, nil, withSetup(fmt.Sprintf("sandbox execution error: %v", err)), false
 	}
 	out := res.Stdout + "\n" + res.Stderr
 	count, ok := ParseTestCount(out)
 	if !ok || count <= 0 {
-		return false, 0, nil, fmt.Sprintf("executed 0 parseable tests (exit=%d)", res.ExitCode)
+		return false, 0, nil, withSetup(fmt.Sprintf("executed 0 parseable tests (exit=%d)", res.ExitCode)), false
 	}
 	if res.ExitCode != 0 {
-		return false, count, nil, fmt.Sprintf("base commit test command exited %d (tests=%d)", res.ExitCode, count)
+		return false, count, nil, withSetup(fmt.Sprintf("base commit test command exited %d (tests=%d)", res.ExitCode, count)), false
 	}
 
 	// Discover test files from optional list_command, runner-native listing, or runner output (never a hardcoded substring list).
@@ -459,7 +477,7 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 			discoveredFiles = mergeUnique(discoveredFiles, extractTestFilesFromOutput(baseRepoDir, lRes.Stdout+"\n"+lRes.Stderr))
 		}
 	}
-	return true, count, discoveredFiles, ""
+	return true, count, discoveredFiles, "", len(setupFailures) > 0
 }
 
 // ExtractDeterministicCandidates parses CI workflows, Makefiles, package.json, and Dockerfiles

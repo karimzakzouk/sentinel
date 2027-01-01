@@ -1,8 +1,14 @@
 package discovery
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
+
+	"github.com/karimzakzouk/sentinel/plugins/sandbox"
 )
 
 func TestObservableTestCommandAddsJSONOnlyToPlainGoTest(t *testing.T) {
@@ -41,5 +47,32 @@ func TestParseTestCountReadsGoTestJSON(t *testing.T) {
 	}
 	if _, ok := ParseTestCount("ok  \tx/checkout\t0.003s\n"); ok {
 		t.Fatalf("non-verbose go test output must not be counted as parseable")
+	}
+}
+
+func TestDiscover_LLMCandidatePlainGoTestWithFailingSetupStillVerifies(t *testing.T) {
+	repo := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/minimal\n\ngo 1.24\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "calc.go"), []byte("package minimal\nfunc Add(a, b int) int { return a + b }\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "calc_test.go"), []byte("package minimal\nimport \"testing\"\nfunc TestAdd(t *testing.T){ if Add(1,2)!=3 { t.Fatal() } }\n"), 0o644)
+
+	// Mirrors the live CI case: non-verbose `go test` plus an unnecessary package install that
+	// cannot run in the sandbox.
+	prov := &stubDiscoveryLLM{
+		reply: `{"candidates":[{"setup_commands":[["sentinel-nonexistent-setup-tool","install"]],"test_command":["go","test","./..."]}]}`,
+	}
+	d := New(sandbox.NewLocal(), prov, nil)
+	recipe, err := d.Discover(context.Background(), "inc-obs", "repo-obs", repo, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !recipe.Verified || recipe.BaselineTestCount != 1 {
+		t.Fatalf("expected verified recipe with 1 baseline test, got %+v", recipe)
+	}
+	if !reflect.DeepEqual(recipe.TestCommand, []string{"go", "test", "-json", "./..."}) {
+		t.Fatalf("expected frozen command to request JSON output, got %v", recipe.TestCommand)
+	}
+	if len(recipe.SetupCommands) != 0 {
+		t.Fatalf("failed unnecessary setup must not be frozen into the recipe, got %v", recipe.SetupCommands)
 	}
 }
