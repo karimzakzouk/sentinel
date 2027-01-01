@@ -32,4 +32,7 @@ data:
       exclude_instrument:
         - k8s_pod_labels:
             app.kubernetes.io/component: ebpf-agent
+        {{- range ((.Values.ebpf).excludeNamespaces | default (list "kube-system")) }}
+        - k8s_namespace: {{ . | quote }}
+        {{- end }}
 {{- end }}

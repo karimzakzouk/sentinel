@@ -456,3 +456,23 @@ jobs:
           cat <<'EOF' | kubectl apply -f -
           apiVersion: sentinel.io/v1alpha1
           kind: SentinelPolicy
+          metadata:
+            name: auto-live-fix
+            namespace: live-fix
+          spec:
+            defaultMode: auto
+          EOF
+          sleep 3
+
+      - name: Run Live Groq Fix Agent + Anti-Gaming Judge + Real GitHub PR E2E
+        run: |
+          kubectl -n sentinel-system port-forward svc/sentinel-sentinel 18080:8080 &
+          PF=$!
+          trap "kill $PF 2>/dev/null || true" EXIT
+          sleep 3
+          curl -fsS http://127.0.0.1:18080/healthz
+          if ! go test -v -tags=livefix -count=1 -timeout=8m ./test/livefix/...; then
+            echo "=== SENTINEL POD LOGS ==="
+            kubectl -n sentinel-system logs deployment/sentinel-sentinel --tail=250 || true
+            exit 1
+          fi
