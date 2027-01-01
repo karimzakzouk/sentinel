@@ -66,8 +66,9 @@ type FixProposal struct {
 // Agent runs a bounded ReAct loop with strictly local code/git tools (ZERO cluster-write tools),
 // history compaction to prevent O(N^2) token blowup, and a stuck-loop detector.
 // When a sandbox TestRunner is provided, Agent runs a two-phase feedback-driven loop:
-//   Phase 1: establish and freeze a reproduction test that compiles and FAILS on base with ErrorSignature.
-//   Phase 2: fix production code so the frozen repro test + baseline suite PASS (cannot edit frozen tests).
+//
+//	Phase 1: establish and freeze a reproduction test that compiles and FAILS on base with ErrorSignature.
+//	Phase 2: fix production code so the frozen repro test + baseline suite PASS (cannot edit frozen tests).
 type Agent struct {
 	provider llm.Provider
 	ledger   *ledger.Ledger
@@ -774,6 +775,9 @@ func (a *Agent) validateAndCollectSubmitFix(absWS, rawArgs string, steps int) (F
 	if err != nil {
 		return FixProposal{}, fmt.Errorf("invalid repro_test_path: %w", err)
 	}
+	if isTrackedGitFile(absWS, filepath.ToSlash(filepath.Clean(meta.ReproTestPath))) {
+		return FixProposal{}, fmt.Errorf("repro_test_path %q is an existing repository file; the reproduction test must be a new file", meta.ReproTestPath)
+	}
 	reproBytes, err := os.ReadFile(reproAbs)
 	if err != nil {
 		return FixProposal{}, fmt.Errorf("repro_test_path %q does not exist: %w", meta.ReproTestPath, err)
@@ -798,7 +802,6 @@ func (a *Agent) validateAndCollectSubmitFix(absWS, rawArgs string, steps int) (F
 		StepsUsed:        steps,
 	}, nil
 }
-
 
 func gitTrackedDiff(absWS string) (string, error) {
 	cmd := exec.Command("git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", absWS, "diff")

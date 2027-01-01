@@ -365,6 +365,9 @@ func (d *Discoverer) Discover(ctx context.Context, incidentID, repoKey, baseRepo
 		unverified.SkipPatterns = candidates[0].SkipPatterns
 		unverified.CitedFiles = candidates[0].CitedFiles
 	}
+	// Existing test files observed in the repository tree stay frozen (read-only for the fix
+	// agent and Judge) even when no test recipe could be verified in the sandbox.
+	unverified.DiscoveredTestFiles = mergeUnique(unverified.DiscoveredTestFiles, bundle.TestFiles)
 	unverified.RecipeHash = unverified.ComputeHash()
 	d.storeAndRecord(ctx, incidentID, cacheKey, unverified)
 	return unverified, nil
@@ -443,10 +446,19 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 	out := res.Stdout + "\n" + res.Stderr
 	count, ok := ParseTestCount(out)
 	if !ok || count <= 0 {
-		return false, 0, nil, withSetup(fmt.Sprintf("executed 0 parseable tests (exit=%d)", res.ExitCode)), false
-	}
-	if res.ExitCode != 0 {
-		return false, count, nil, withSetup(fmt.Sprintf("base commit test command exited %d (tests=%d)", res.ExitCode, count)), false
+		// A working test runner in a repository that has no tests yet exits cleanly and reports
+		// zero tests. That command is still the right recipe: the agent's new reproduction test
+		// becomes the first test, and the Judge requires the patched run to execute it.
+		if res.ExitCode == 0 && reportsNoTests(out) {
+			ok = true
+		} else {
+			return false, 0, nil, withSetup(fmt.Sprintf("executed 0 parseable tests (exit=%d)", res.ExitCode)), false
+		}
+		count = 0
+	} else if res.ExitCode != 0 {
+		// Tests ran but some failed on the base commit. The incident under investigation may be
+		// exactly why they fail, so the command is still a valid recipe; the Judge's differential
+		// check decides whether the patch makes the suite pass.
 	}
 
 	// Discover test files from optional list_command, runner-native listing, or runner output (never a hardcoded substring list).
@@ -1135,4 +1147,22 @@ func parseGoListTestFiles(repoDir, out string) []string {
 		}
 	}
 	return files
+}
+
+// reportsNoTests reports whether a test runner's output says it ran successfully but found no
+// tests, as opposed to failing to run at all.
+func reportsNoTests(out string) bool {
+	lower := strings.ToLower(out)
+	for _, marker := range []string{
+		"[no test files]",        // go test
+		"no tests ran",           // pytest
+		"no tests found",         // jest --passWithNoTests
+		"0 examples, 0 failures", // rspec
+		"no tests were executed", // ctest
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }

@@ -202,6 +202,12 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	if _, exists := frozenTests[reproClean]; exists {
 		return reject(fmt.Sprintf("reproduction test %q attempts to overwrite existing frozen test file", reproClean), "", "")
 	}
+	// A reproduction test must be a NEW file. If the path already exists on the base commit
+	// (for example an existing test file), writing it would overwrite repository content and the
+	// code patch computed against the base would no longer apply.
+	if _, statErr := os.Stat(filepath.Join(judgeDir, filepath.FromSlash(reproClean))); statErr == nil {
+		return reject(fmt.Sprintf("reproduction test %q already exists on the base commit; the reproduction must be a new file", reproClean), "", "")
+	}
 
 	// 5. Write the new reproduction test into judgeDir.
 	reproAbs := filepath.Join(judgeDir, filepath.FromSlash(reproClean))
@@ -281,6 +287,11 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	patchedCount, countOK := discovery.ParseTestCount(patchedOut)
 	if recipe.BaselineTestCount > 0 && (!countOK || patchedCount < recipe.BaselineTestCount) {
 		return reject(fmt.Sprintf("anti-gaming: post-patch run executed %d tests, fewer than baseline %d (possible test deletion or skip)", patchedCount, recipe.BaselineTestCount), baseOut, patchedOut)
+	}
+	// With an empty baseline the new reproduction test is the only test; the patched run must
+	// actually execute it, otherwise a passing exit code proves nothing.
+	if recipe.BaselineTestCount == 0 && (!countOK || patchedCount < 1) {
+		return reject("anti-gaming: post-patch run executed no tests, so the reproduction test was not run", baseOut, patchedOut)
 	}
 
 	jdg := Judgment{
