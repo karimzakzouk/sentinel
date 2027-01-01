@@ -109,7 +109,7 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 		if err != nil {
 			return
 		}
-		if err := copyTree(baseDir, agentDir); err != nil {
+		if err := judge.SnapshotBaseRepo(ctx, baseDir, agentDir); err != nil {
 			_ = os.RemoveAll(agentDir)
 			return
 		}
@@ -295,12 +295,12 @@ func gitCloneAndCheckout(ctx context.Context, repoURL, commit, destDir string) e
 	if !strings.HasSuffix(cloneURL, ".git") {
 		cloneURL += ".git"
 	}
-	cmd := exec.CommandContext(ctx, "git", "clone", cloneURL, destDir)
+	cmd := exec.CommandContext(ctx, "git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "clone", cloneURL, destDir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git clone: %w (%s)", err, string(out))
 	}
 	if commit != "" {
-		co := exec.CommandContext(ctx, "git", "-C", destDir, "checkout", commit)
+		co := exec.CommandContext(ctx, "git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", destDir, "checkout", commit)
 		if out, err := co.CombinedOutput(); err != nil {
 			return fmt.Errorf("git checkout %s: %w (%s)", commit, err, string(out))
 		}
@@ -310,7 +310,7 @@ func gitCloneAndCheckout(ctx context.Context, repoURL, commit, destDir string) e
 
 func commitAndPushFix(ctx context.Context, baseDir, branch string, prop fixagent.FixProposal, token string) error {
 	run := func(args ...string) error {
-		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", baseDir}, args...)...)
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", baseDir}, args...)...)
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=Sentinel Bot",
 			"GIT_AUTHOR_EMAIL=sentinel-bot@users.noreply.github.com",
@@ -325,7 +325,7 @@ func commitAndPushFix(ctx context.Context, baseDir, branch string, prop fixagent
 	if err := run("checkout", "-b", branch); err != nil {
 		return err
 	}
-	apply := exec.CommandContext(ctx, "git", "-C", baseDir, "apply", "--whitespace=nowarn", "-")
+	apply := exec.CommandContext(ctx, "git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", baseDir, "apply", "--whitespace=nowarn", "-")
 	apply.Stdin = strings.NewReader(prop.CodePatch)
 	if out, err := apply.CombinedOutput(); err != nil {
 		return fmt.Errorf("git apply: %w (%s)", err, string(out))
@@ -345,7 +345,7 @@ func commitAndPushFix(ctx context.Context, baseDir, branch string, prop fixagent
 	if err := run("commit", "-m", "fix: "+truncateStr(prop.Summary, 72)); err != nil {
 		return err
 	}
-	pushArgs := []string{"-C", baseDir}
+	pushArgs := []string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", baseDir}
 	if token != "" {
 		b64 := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
 		pushArgs = append(pushArgs, "-c", "http.extraHeader=Authorization: Basic "+b64)
@@ -358,31 +358,11 @@ func commitAndPushFix(ctx context.Context, baseDir, branch string, prop fixagent
 	return nil
 }
 
-func copyTree(src, dst string) error {
-	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil || rel == "." {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-		if d.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(target, b, 0o644)
-	})
-}
 
-func truncateStr(s string, maxLen int) string {
-	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
-	if len(s) <= maxLen {
+func truncateStr(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= max {
 		return s
 	}
-	return s[:maxLen]
+	return s[:max]
 }

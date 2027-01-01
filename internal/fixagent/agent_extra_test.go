@@ -3,6 +3,7 @@ package fixagent_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -27,9 +28,21 @@ func (s *scriptedProvider) Chat(_ context.Context, _ llm.ChatRequest) (llm.ChatR
 
 func TestFixAgent_AllLocalToolsAndPathTraversalGuard(t *testing.T) {
 	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n// BUG here\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
 
 	prov := &scriptedProvider{
 		turns: []llm.ChatResponse{
@@ -42,8 +55,11 @@ func TestFixAgent_AllLocalToolsAndPathTraversalGuard(t *testing.T) {
 			}}},
 			{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
 				{ID: "6", Name: "edit_file", Arguments: `{"path":"main.go","old_string":"// BUG here","new_string":"// FIXED"}`},
+				{ID: "7", Name: "edit_file", Arguments: `{"path":"repro_test.go","old_string":"","new_string":"package main\nimport \"testing\"\nfunc TestRepro(t *testing.T){}\n"}`},
 			}}},
-			{Message: llm.Message{Role: llm.RoleAssistant, Content: `{"summary":"fixed bug","repro_test_command":["go","test","./..."]}`}},
+			{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+				{ID: "8", Name: "submit_fix", Arguments: `{"summary":"fixed bug","repro_test_path":"repro_test.go"}`},
+			}}},
 		},
 	}
 

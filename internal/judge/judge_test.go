@@ -125,3 +125,87 @@ func TestJudgeAntiGamingAndGenuineTierAProof(t *testing.T) {
 		t.Fatalf("expected genuine fix to be APPROVED at Tier A, got %+v err=%v", realRes, err)
 	}
 }
+
+func TestSnapshotBaseRepo_ExactAndConcurrentGitSafe(t *testing.T) {
+	ctx := context.Background()
+	src := t.TempDir()
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", dir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run(src, "init")
+	run(src, "config", "user.email", "judge@example.com")
+	run(src, "config", "user.name", "Judge")
+	if err := os.WriteFile(filepath.Join(src, "go.mod"), []byte("module snaptest\n\ngo 1.24\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "app.go"), []byte("package snaptest\nfunc V() int { return 1 }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run(src, "add", ".")
+	run(src, "commit", "-m", "v1")
+	v1SHA := run(src, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(src, "app.go"), []byte("package snaptest\nfunc V() int { return 2 }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run(src, "add", ".")
+	run(src, "commit", "-m", "v2")
+	// Detach HEAD at v1 so snapshot must materialize the exact detached commit, not branch tip.
+	run(src, "checkout", "--detach", v1SHA)
+
+	// Concurrently mutate transient .git lockfiles while SnapshotBaseRepo runs.
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		lockPath := filepath.Join(src, ".git", "objects", "maintenance.lock")
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = os.WriteFile(lockPath, []byte("lock"), 0600)
+				_ = os.Remove(lockPath)
+			}
+		}
+	}()
+
+	for i := 0; i < 6; i++ {
+		dst := t.TempDir()
+		if err := judge.SnapshotBaseRepo(ctx, src, dst); err != nil {
+			close(stop)
+			<-done
+			t.Fatalf("SnapshotBaseRepo iter %d failed: %v", i, err)
+		}
+		gotSHA := run(dst, "rev-parse", "HEAD")
+		if gotSHA != v1SHA {
+			close(stop)
+			<-done
+			t.Fatalf("snapshot HEAD=%s, want exact detached commit %s", gotSHA, v1SHA)
+		}
+		gotBytes, err := os.ReadFile(filepath.Join(dst, "app.go"))
+		if err != nil {
+			close(stop)
+			<-done
+			t.Fatalf("read snapshot app.go: %v", err)
+		}
+		if string(gotBytes) != "package snaptest\nfunc V() int { return 1 }\n" {
+			close(stop)
+			<-done
+			t.Fatalf("snapshot app.go mismatch: got %q", string(gotBytes))
+		}
+	}
+	close(stop)
+	<-done
+
+	// Missing source directory MUST fail closed.
+	if err := judge.SnapshotBaseRepo(ctx, filepath.Join(src, "does-not-exist"), t.TempDir()); err == nil {
+		t.Fatal("expected SnapshotBaseRepo on nonexistent src to fail closed")
+	}
+}

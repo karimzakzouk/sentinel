@@ -653,8 +653,13 @@ func TestE2E_I_FixAgentAndAntiGamingJudge(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{{"message": map[string]any{
-				"role":    "assistant",
-				"content": `{"summary":"guard nil discount code","repro_test_path":"repro_test.go"}`,
+				"role": "assistant",
+				"tool_calls": []map[string]any{
+					{"id": "sub", "type": "function", "function": map[string]any{
+						"name":      "submit_fix",
+						"arguments": `{"summary":"guard nil discount code","repro_test_path":"repro_test.go"}`,
+					}},
+				},
 			}}},
 		})
 	}))

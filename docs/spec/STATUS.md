@@ -56,7 +56,8 @@ Sentinel is built into a container image, `kind load`ed, and installed with a **
 4. **Short `dt` scrapes in `CollectSnapshot` clobbered `tickTarget`'s 2s RPS measurement** (`plugins/prober/prober.go`).
 5. **K8s sandbox pod `RunAsNonRoot: true` lacked explicit `RunAsUser`** (`plugins/sandbox/k8s.go`).
 6. **Argo CD 2.x default `app.kubernetes.io/instance` label vs 3.x `argocd.argoproj.io/tracking-id` annotation** (`pkg/plugin/adapter.go`, `plugins/gitops/adapters.go`, `plugins/gitops/k8s_patcher.go`, `plugins/gitops/adapters/argocd.yaml`) — solved generically via data-driven YAML `nameFromLabels`, `nameSplitBefore`, `ObjectExists` verification (preventing Helm collisions), and `statusResourcesPath` fallback.
-7. **Judge `copyDir` flaked on transient `.git/objects/maintenance.lock` files** (`internal/judge/judge.go`) — fixed by ignoring `os.IsNotExist` during directory walk/open.
+7. **Raw-copying live `.git` directories raced with git background maintenance** (`internal/judge/judge.go`, `internal/engine/fix_pipeline.go`) — replaced raw tree copies with `judge.SnapshotBaseRepo` (`git -c gc.auto=0 -c maintenance.auto=false clone --no-hardlinks --local --no-checkout` + `checkout --detach <HEAD>`), fail-closed on every error (zero `os.IsNotExist` swallowing).
+8. **OpenAI-compatible tool-calling models emitted `tool_use_failed` (`attempted to call tool 'json'`) when prompted for plain-text JSON completion** (`internal/fixagent/agent.go`) — replaced plain-text JSON parsing with a single, strictly schema-validated `submit_fix` tool (`DisallowUnknownFields`, verifying repro test file existence and non-empty tracked `git diff`, zero silent plain-text fallback).
 
 ## Honest Remaining Items
 1. **Local box container runtime:** This Linux sandbox lacks kernel/cgroup privileges for Docker/kind, so real-cluster E2E runs in GitHub Actions (`ubuntu-latest` + `kind` + Calico).

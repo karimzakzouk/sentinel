@@ -129,8 +129,13 @@ func TestFixAgentEditsWorkspaceAndProducesProposal(t *testing.T) {
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{
-					"role":    "assistant",
-					"content": `{"summary":"guard nil coupon pointer","repro_test_path":"repro_test.go"}`,
+					"role": "assistant",
+					"tool_calls": []map[string]any{
+						{"id": "c3", "type": "function", "function": map[string]any{
+							"name":      "submit_fix",
+							"arguments": `{"summary":"guard nil coupon pointer","repro_test_path":"repro_test.go"}`,
+						}},
+					},
 				}}},
 			})
 		}
@@ -151,4 +156,65 @@ func TestFixAgentEditsWorkspaceAndProducesProposal(t *testing.T) {
 	if !strings.Contains(prop.CodePatch, "if c == nil") || prop.ReproTestPath != "repro_test.go" || !strings.Contains(prop.ReproTestContent, "TestReproNilCoupon") {
 		t.Fatalf("unexpected fix proposal: %+v", prop)
 	}
+}
+
+func TestFixAgent_StrictSubmitFixValidationAndNoSilentFallback(t *testing.T) {
+	ws := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", ws}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(ws, "coupon.go"), []byte("package coupon\nfunc Apply(c *string) int { return len(*c) }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "initial")
+
+	t.Run("no_silent_plaintext_fallback", func(t *testing.T) {
+		prov := &scriptedProvider{
+			turns: []llm.ChatResponse{
+				{Message: llm.Message{Role: llm.RoleAssistant, Content: `{"summary":"fake","repro_test_path":"repro_test.go"}`}},
+				{Message: llm.Message{Role: llm.RoleAssistant, Content: `{"summary":"still no tool call","repro_test_path":"repro_test.go"}`}},
+			},
+		}
+		ag := fixagent.New(prov, nil, 2)
+		if _, err := ag.ProposeFix(context.Background(), fixagent.FixRequest{IncidentID: "inc-no-tool", WorkspaceDir: ws}); err == nil {
+			t.Fatal("expected ProposeFix to fail closed when model never calls submit_fix")
+		}
+	})
+
+	t.Run("strict_submit_fix_validation", func(t *testing.T) {
+		prov := &scriptedProvider{
+			turns: []llm.ChatResponse{
+				{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+					{ID: "bad1", Name: "submit_fix", Arguments: `{"summary":"x","repro_test_path":"repro_test.go","extra":true}`},
+				}}},
+				{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+					{ID: "bad2", Name: "submit_fix", Arguments: `{"summary":"x","repro_test_path":"missing_test.go"}`},
+				}}},
+				{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+					{ID: "w1", Name: "edit_file", Arguments: `{"path":"repro_test.go","old_string":"","new_string":"package coupon\nimport \"testing\"\nfunc TestNil(t *testing.T){}\n"}`},
+					{ID: "bad3", Name: "submit_fix", Arguments: `{"summary":"x","repro_test_path":"repro_test.go"}`},
+				}}},
+				{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+					{ID: "w2", Name: "edit_file", Arguments: `{"path":"coupon.go","old_string":"return len(*c)","new_string":"if c == nil { return 0 }; return len(*c)"}`},
+					{ID: "ok1", Name: "submit_fix", Arguments: `{"summary":"guard nil coupon","repro_test_path":"repro_test.go"}`},
+				}}},
+			},
+		}
+		ag := fixagent.New(prov, nil, 6)
+		prop, err := ag.ProposeFix(context.Background(), fixagent.FixRequest{IncidentID: "inc-val", WorkspaceDir: ws})
+		if err != nil {
+			t.Fatalf("expected valid submit_fix after feedback, got err=%v", err)
+		}
+		if prop.Summary != "guard nil coupon" || prop.ReproTestPath != "repro_test.go" || !strings.Contains(prop.CodePatch, "if c == nil") {
+			t.Fatalf("unexpected proposal: %+v", prop)
+		}
+	})
 }

@@ -86,14 +86,14 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		return reject("anti-gaming diff critic rejected proposal: "+reason, "", "")
 	}
 
-	// 2. Copy baseRepoDir into a fresh Judge-owned temp directory (isolated from Fix Agent).
+	// 2. Materialize an exact, isolated snapshot of baseRepoDir into a Judge-owned temp directory.
 	judgeDir, err := os.MkdirTemp("", "sentinel-judge-*")
 	if err != nil {
 		return Judgment{}, err
 	}
 	defer func() { _ = os.RemoveAll(judgeDir) }()
-	if err := copyDir(req.BaseRepoDir, judgeDir); err != nil {
-		return Judgment{}, fmt.Errorf("copy base repo: %w", err)
+	if err := SnapshotBaseRepo(ctx, req.BaseRepoDir, judgeDir); err != nil {
+		return Judgment{}, fmt.Errorf("snapshot base repo: %w", err)
 	}
 
 	// 3. Freeze hashes of all existing repository test files.
@@ -139,7 +139,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	}
 
 	// 5. Differential Step B: Apply CodePatch via git apply -> verify frozen tests untouched -> MUST PASS.
-	applyCmd := exec.CommandContext(ctx, "git", "-C", judgeDir, "apply", "--whitespace=nowarn", "-")
+	applyCmd := exec.CommandContext(ctx, "git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", judgeDir, "apply", "--whitespace=nowarn", "-")
 	applyCmd.Stdin = strings.NewReader(req.Proposal.CodePatch)
 	if out, err := applyCmd.CombinedOutput(); err != nil {
 		return reject(fmt.Sprintf("git apply code patch failed: %v (%s)", err, string(out)), baseOut, "")
@@ -237,12 +237,45 @@ func hashExistingTestFiles(root string) (map[string]string, error) {
 	return hashes, err
 }
 
-func copyDir(src, dst string) error {
+// SnapshotBaseRepo creates an exact, isolated snapshot of src into dst.
+// For git repositories it uses git's object-database clone protocol at the exact HEAD commit
+// with auto-gc/auto-maintenance disabled, so concurrent git maintenance in src cannot race
+// with the snapshot. Every error fails closed (no files are ever silently skipped).
+func SnapshotBaseRepo(ctx context.Context, src, dst string) error {
+	if _, err := os.Stat(src); err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(src, ".git")); err == nil {
+		gitNoMaint := func(args ...string) *exec.Cmd {
+			full := append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false"}, args...)
+			return exec.CommandContext(ctx, "git", full...)
+		}
+		headOut, err := gitNoMaint("-C", src, "rev-parse", "HEAD").CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("resolve HEAD in %s: %w (%s)", src, err, strings.TrimSpace(string(headOut)))
+		}
+		headSHA := strings.TrimSpace(string(headOut))
+		// git clone requires dst to be empty or non-existent; remove empty dir created by os.MkdirTemp if present.
+		if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("prepare snapshot target %s: %w", dst, err)
+		}
+		if out, err := gitNoMaint("clone", "--no-local", "--no-checkout", src, dst).CombinedOutput(); err != nil {
+			return fmt.Errorf("git clone snapshot: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		if out, err := gitNoMaint("-C", dst, "checkout", "--detach", headSHA).CombinedOutput(); err != nil {
+			return fmt.Errorf("git checkout %s: %w (%s)", headSHA, err, strings.TrimSpace(string(out)))
+		}
+		_, _ = gitNoMaint("-C", dst, "config", "gc.auto", "0").CombinedOutput()
+		_, _ = gitNoMaint("-C", dst, "config", "maintenance.auto", "false").CombinedOutput()
+		return nil
+	}
+	// Non-git directory fallback: strict fail-closed copy.
+	return copyNonGitDirStrict(src, dst)
+}
+
+func copyNonGitDirStrict(src, dst string) error {
 	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
 			return err
 		}
 		rel, err := filepath.Rel(src, path)
@@ -255,9 +288,6 @@ func copyDir(src, dst string) error {
 		}
 		in, err := os.Open(path)
 		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
 			return err
 		}
 		defer func() { _ = in.Close() }()

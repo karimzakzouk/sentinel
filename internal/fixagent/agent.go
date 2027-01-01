@@ -128,7 +128,12 @@ func (a *Agent) ProposeFix(ctx context.Context, req FixRequest) (FixProposal, er
 		msgs = append(msgs, resp.Message)
 
 		if len(resp.Message.ToolCalls) == 0 {
-			return a.collectProposal(absWS, resp.Message.Content, step+1)
+			// Single, schema-validated completion channel: do NOT silently parse arbitrary assistant prose.
+			msgs = append(msgs, llm.Message{
+				Role:    llm.RoleUser,
+				Content: `You did not call submit_fix. Call the submit_fix tool with {"summary":"...","repro_test_path":"path/to/new_repro_test.go"} once your fix and new reproduction test are written.`,
+			})
+			continue
 		}
 
 		for _, tc := range resp.Message.ToolCalls {
@@ -149,7 +154,12 @@ func (a *Agent) ProposeFix(ctx context.Context, req FixRequest) (FixProposal, er
 				if a.ledger != nil {
 					_, _ = a.ledger.Record(ctx, req.IncidentID, "fixagent", "tool_call", map[string]any{"tool": tc.Name, "args": args})
 				}
-				return a.collectProposal(absWS, tc.Arguments, step+1)
+				prop, valErr := a.validateAndCollectSubmitFix(absWS, tc.Arguments, step+1)
+				if valErr == nil {
+					return prop, nil
+				}
+				msgs = append(msgs, llm.Message{Role: llm.RoleTool, ToolCallID: tc.ID, Content: "error: submit_fix validation failed: " + valErr.Error()})
+				continue
 			}
 			out, toolErr := executeLocalTool(absWS, tc.Name, args)
 			if toolErr != nil {
@@ -164,37 +174,51 @@ func (a *Agent) ProposeFix(ctx context.Context, req FixRequest) (FixProposal, er
 	return FixProposal{}, fmt.Errorf("fixagent exceeded max steps (%d)", a.maxSteps)
 }
 
-func (a *Agent) collectProposal(absWS, content string, steps int) (FixProposal, error) {
+func (a *Agent) validateAndCollectSubmitFix(absWS, rawArgs string, steps int) (FixProposal, error) {
 	var meta struct {
 		Summary       string `json:"summary"`
 		ReproTestPath string `json:"repro_test_path"`
 	}
-	if start, end := strings.Index(content, "{"), strings.LastIndex(content, "}"); start >= 0 && end > start {
-		_ = json.Unmarshal([]byte(content[start:end+1]), &meta)
+	dec := json.NewDecoder(strings.NewReader(rawArgs))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&meta); err != nil {
+		return FixProposal{}, fmt.Errorf("invalid submit_fix JSON arguments: %w", err)
 	}
+	meta.Summary = strings.TrimSpace(meta.Summary)
+	meta.ReproTestPath = strings.TrimSpace(meta.ReproTestPath)
 	if meta.Summary == "" {
-		meta.Summary = strings.TrimSpace(content)
+		return FixProposal{}, fmt.Errorf("summary must be non-empty")
 	}
-
-	var reproContent string
-	if meta.ReproTestPath != "" {
-		p, err := safeJoin(absWS, meta.ReproTestPath)
-		if err == nil {
-			if b, rErr := os.ReadFile(p); rErr == nil {
-				reproContent = string(b)
-			}
-		}
+	if meta.ReproTestPath == "" {
+		return FixProposal{}, fmt.Errorf("repro_test_path must be non-empty")
+	}
+	reproAbs, err := safeJoin(absWS, meta.ReproTestPath)
+	if err != nil {
+		return FixProposal{}, fmt.Errorf("invalid repro_test_path: %w", err)
+	}
+	reproBytes, err := os.ReadFile(reproAbs)
+	if err != nil {
+		return FixProposal{}, fmt.Errorf("repro_test_path %q does not exist: %w", meta.ReproTestPath, err)
+	}
+	if strings.TrimSpace(string(reproBytes)) == "" {
+		return FixProposal{}, fmt.Errorf("repro_test_path %q is empty", meta.ReproTestPath)
 	}
 
 	// Capture git diff of tracked files (code patch separate from untracked repro test).
-	cmd := exec.Command("git", "-C", absWS, "diff")
-	diffOut, _ := cmd.Output()
+	cmd := exec.Command("git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", absWS, "diff")
+	diffOut, err := cmd.Output()
+	if err != nil {
+		return FixProposal{}, fmt.Errorf("git diff failed: %w", err)
+	}
+	if strings.TrimSpace(string(diffOut)) == "" {
+		return FixProposal{}, fmt.Errorf("no tracked code changes found in git diff; edit the buggy production file before calling submit_fix")
+	}
 
 	return FixProposal{
 		Summary:          meta.Summary,
 		CodePatch:        string(diffOut),
 		ReproTestPath:    meta.ReproTestPath,
-		ReproTestContent: reproContent,
+		ReproTestContent: string(reproBytes),
 		StepsUsed:        steps,
 	}, nil
 }
@@ -254,7 +278,7 @@ func executeLocalTool(absWS, name string, args map[string]any) (string, error) {
 		return "edited file", os.WriteFile(p, []byte(updated), 0644)
 
 	case "git_diff":
-		out, err := exec.Command("git", "-C", absWS, "diff").CombinedOutput()
+		out, err := exec.Command("git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", absWS, "diff").CombinedOutput()
 		return string(out), err
 
 	default:
