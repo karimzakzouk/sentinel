@@ -564,7 +564,7 @@ func TestBlackBox_9_LiveInClusterSandboxWithCalicoNetworkPolicy(t *testing.T) {
 			ExitCode int    `json:"exit_code"`
 			Stdout   string `json:"stdout"`
 		}
-		Error  string `json:"error"`
+		Error string `json:"error"`
 	}
 	runViaSentinel := func(runID, script string, egress bool) (runResp, bool, bool) {
 		body, _ := json.Marshal(map[string]any{
