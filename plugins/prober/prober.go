@@ -212,6 +212,19 @@ func (p *Prober) scrapeRPS(ctx context.Context, st *targetState, now time.Time) 
 		minWindow = 0.02
 	}
 	if dt < minWindow {
+		// Too soon to re-measure a rate without clobbering the last full-window measurement.
+		// But the counter itself is exact: if user requests (excluding our own probes) arrived
+		// since the last accepted sample, traffic is present even if the previous window saw none.
+		// Report that evidence instead of a stale 0, without moving the window anchor.
+		if st.observedRPS == 0 {
+			if userDelta := (count - st.lastReqCount) - st.probesSinceScrape; userDelta > 0 {
+				elapsed := dt
+				if elapsed < minWindow/2 {
+					elapsed = minWindow / 2
+				}
+				return float64(userDelta) / elapsed
+			}
+		}
 		return st.observedRPS
 	}
 	delta := count - st.lastReqCount
