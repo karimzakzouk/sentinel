@@ -306,63 +306,95 @@ func (c *HTTPClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse, e
 }
 
 func (c *HTTPClient) callEndpoint(ctx context.Context, ep *endpointState, adapter ProtocolAdapter, body []byte, headers map[string]string) (respOut ChatResponse, failover bool, cooldown time.Duration, err error) {
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.cfg.BaseURL, bytes.NewReader(body))
-	if err != nil {
-		return ChatResponse{}, false, 0, err
+	retries := 0
+	if len(c.endpoints) == 1 && c.maxRetries > 0 {
+		retries = c.maxRetries
 	}
-	for k, v := range headers {
-		httpReq.Header.Set(k, v)
-	}
-
-	resp, err := ep.httpClient.Do(httpReq)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ChatResponse{}, false, 0, ctx.Err()
+	for attempt := 0; attempt <= retries; attempt++ {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.cfg.BaseURL, bytes.NewReader(body))
+		if err != nil {
+			return ChatResponse{}, false, 0, err
 		}
-		return ChatResponse{}, true, c.defaultCooldown, fmt.Errorf("transport error: %w", err)
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	_ = resp.Body.Close()
-	if readErr != nil {
-		return ChatResponse{}, true, c.defaultCooldown, fmt.Errorf("read response: %w", readErr)
-	}
-
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		parsed, pErr := adapter.ParseResponse(raw)
-		if pErr != nil {
-			return ChatResponse{}, true, c.defaultCooldown, fmt.Errorf("parse response: %w", pErr)
+		for k, v := range headers {
+			httpReq.Header.Set(k, v)
 		}
-		return parsed, false, 0, nil
-	}
 
-	httpErr := fmt.Errorf("llm HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-	switch {
-	case resp.StatusCode == http.StatusTooManyRequests:
-		cd := parseRetryAfter(resp.Header.Get("Retry-After"), c.nowFn().UTC())
-		if cd <= 0 {
-			if strings.EqualFold(resp.Header.Get("X-Should-Retry"), "false") {
-				cd = 15 * time.Minute
-			} else {
-				cd = 60 * time.Second
+		resp, err := ep.httpClient.Do(httpReq)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ChatResponse{}, false, 0, ctx.Err()
 			}
+			if attempt < retries {
+				select {
+				case <-ctx.Done():
+					return ChatResponse{}, false, 0, ctx.Err()
+				case <-time.After(c.baseDelay << attempt):
+					continue
+				}
+			}
+			return ChatResponse{}, true, c.defaultCooldown, fmt.Errorf("transport error: %w", err)
 		}
-		return ChatResponse{}, true, cd, httpErr
-
-	case resp.StatusCode >= 500:
-		cd := parseRetryAfter(resp.Header.Get("Retry-After"), c.nowFn().UTC())
-		if cd <= 0 {
-			cd = c.defaultCooldown
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return ChatResponse{}, true, c.defaultCooldown, fmt.Errorf("read response: %w", readErr)
 		}
-		return ChatResponse{}, true, cd, httpErr
 
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound:
-		// Endpoint-specific auth/model error: cool down this endpoint and fail over to the next one.
-		return ChatResponse{}, true, 15 * time.Minute, httpErr
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			parsed, pErr := adapter.ParseResponse(raw)
+			if pErr != nil {
+				return ChatResponse{}, true, c.defaultCooldown, fmt.Errorf("parse response: %w", pErr)
+			}
+			return parsed, false, 0, nil
+		}
 
-	default:
-		// HTTP 400 etc.: deterministic request error.
-		return ChatResponse{}, false, 0, httpErr
+		httpErr := fmt.Errorf("llm HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		switch {
+		case resp.StatusCode == http.StatusTooManyRequests:
+			ra := parseRetryAfter(resp.Header.Get("Retry-After"), c.nowFn().UTC())
+			noRetry := strings.EqualFold(resp.Header.Get("X-Should-Retry"), "false")
+			if attempt < retries && !noRetry && ra == 0 {
+				select {
+				case <-ctx.Done():
+					return ChatResponse{}, false, 0, ctx.Err()
+				case <-time.After(c.baseDelay << attempt):
+					continue
+				}
+			}
+			cd := ra
+			if cd <= 0 {
+				if noRetry {
+					cd = 15 * time.Minute
+				} else {
+					cd = 60 * time.Second
+				}
+			}
+			return ChatResponse{}, true, cd, httpErr
+
+		case resp.StatusCode >= 500:
+			ra := parseRetryAfter(resp.Header.Get("Retry-After"), c.nowFn().UTC())
+			if attempt < retries && ra == 0 {
+				select {
+				case <-ctx.Done():
+					return ChatResponse{}, false, 0, ctx.Err()
+				case <-time.After(c.baseDelay << attempt):
+					continue
+				}
+			}
+			cd := ra
+			if cd <= 0 {
+				cd = c.defaultCooldown
+			}
+			return ChatResponse{}, true, cd, httpErr
+
+		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound:
+			return ChatResponse{}, true, 15 * time.Minute, httpErr
+
+		default:
+			return ChatResponse{}, false, 0, httpErr
+		}
 	}
+	return ChatResponse{}, true, c.defaultCooldown, fmt.Errorf("endpoint %s retries exhausted", ep.cfg.Name)
 }
 
 func parseRetryAfter(val string, now time.Time) time.Duration {

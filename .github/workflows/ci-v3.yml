@@ -435,7 +435,6 @@ jobs:
             --set verification.shortHorizon=20s \
             --set verification.pollInterval=2s \
             --set verification.minTrafficFloor=1.0 \
-
             --set forge.provider=github \
             --set forge.tokenEnv=SENTINEL_FORGE_TOKEN \
             --set forge.baseBranch=main \
