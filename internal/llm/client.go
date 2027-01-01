@@ -159,6 +159,7 @@ type HTTPClient struct {
 	maxRetries      int
 	baseDelay       time.Duration
 	defaultCooldown time.Duration
+	maxInCallWait   time.Duration
 	nowFn           func() time.Time
 	lastEndpoint    string
 	lastModel       string
@@ -191,6 +192,7 @@ func NewHTTPClient(cfg config.LLMConfig, budget *BudgetTracker) *HTTPClient {
 		maxRetries:      1,
 		baseDelay:       250 * time.Millisecond,
 		defaultCooldown: 30 * time.Second,
+		maxInCallWait:   25 * time.Second,
 		nowFn:           time.Now,
 	}
 }
@@ -208,6 +210,13 @@ func (c *HTTPClient) WithDefaultCooldown(d time.Duration) *HTTPClient {
 	return c
 }
 
+// WithMaxInCallWait sets the maximum short cooldown duration (e.g. TPM bucket refill)
+// that Chat() will wait in-place before returning AllEndpointsExhaustedError.
+func (c *HTTPClient) WithMaxInCallWait(d time.Duration) *HTTPClient {
+	c.maxInCallWait = d
+	return c
+}
+
 func (c *HTTPClient) LastUsed() (endpoint, model string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -222,6 +231,36 @@ func (c *HTTPClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse, e
 		return ChatResponse{}, fmt.Errorf("no LLM endpoints configured")
 	}
 
+	const maxInCallWaits = 3
+	for waitRound := 0; waitRound <= maxInCallWaits; waitRound++ {
+		resp, err := c.chatOnce(ctx, req)
+		if err == nil {
+			return resp, nil
+		}
+		var exhausted *AllEndpointsExhaustedError
+		if !errors.As(err, &exhausted) {
+			return ChatResponse{}, err
+		}
+		wait := exhausted.NextRetryAt.Sub(c.nowFn().UTC())
+		if waitRound < maxInCallWaits && c.maxInCallWait > 0 && wait <= c.maxInCallWait {
+			if wait < 0 {
+				wait = 0
+			}
+			wait += 250 * time.Millisecond
+			log.Printf("llm router: all endpoints in short cooldown, waiting %s for earliest retry at %s", wait, exhausted.NextRetryAt.Format(time.RFC3339))
+			select {
+			case <-ctx.Done():
+				return ChatResponse{}, ctx.Err()
+			case <-time.After(wait):
+				continue
+			}
+		}
+		return ChatResponse{}, exhausted
+	}
+	return ChatResponse{}, fmt.Errorf("llm router: exhausted in-call waits")
+}
+
+func (c *HTTPClient) chatOnce(ctx context.Context, req ChatRequest) (ChatResponse, error) {
 	now := c.nowFn().UTC()
 	var exhaustedReasons []string
 	var earliestRetry time.Time

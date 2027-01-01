@@ -133,7 +133,7 @@ func TestFixPipeline_AllEndpointsExhaustedRecordsStateNotifiesAndRetries(t *test
 			{Name: "ep1", Protocol: "openai", BaseURL: ep1.URL, Model: "m1"},
 			{Name: "ep2", Protocol: "openai", BaseURL: ep2.URL, Model: "m2"},
 		},
-	}, budget)
+	}, budget).WithMaxInCallWait(0)
 
 	inc := core.Incident{
 		ID:       "inc-exhaust",

@@ -195,3 +195,37 @@ func TestLLMRouter_CustomProtocolPluginRegistration(t *testing.T) {
 		t.Fatalf("custom protocol failed: resp=%+v err=%v", resp, err)
 	}
 }
+
+func TestLLMRouter_WaitsInPlaceForShortTPMCooldownWithoutAborting(t *testing.T) {
+	var calls atomic.Int32
+	ep := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte("short TPM limit"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "recovered after TPM wait"}}},
+		})
+	}))
+	defer ep.Close()
+
+	// Disable single-endpoint retries so the 429 goes through the router's short in-call wait path.
+	c := llm.NewHTTPClient(config.LLMConfig{
+		Endpoints: []config.LLMEndpointConfig{
+			{Name: "ep1", Protocol: "openai", BaseURL: ep.URL, Model: "m1"},
+			{Name: "ep2", Protocol: "openai", BaseURL: ep.URL, Model: "m2"},
+		},
+	}, nil).WithMaxInCallWait(3 * time.Second)
+
+	resp, err := c.Chat(context.Background(), llm.ChatRequest{Messages: []llm.Message{{Role: llm.RoleUser, Content: "hi"}}})
+	if err != nil {
+		t.Fatalf("expected short TPM cooldown to wait in-place and succeed, got %v", err)
+	}
+	if resp.Message.Content != "recovered after TPM wait" {
+		t.Fatalf("unexpected content: %q", resp.Message.Content)
+	}
+}
