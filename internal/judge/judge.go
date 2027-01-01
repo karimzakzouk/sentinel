@@ -137,6 +137,7 @@ func (j *Judge) RunInSandbox(ctx context.Context, runID, repoDir string, recipe 
 	}
 	return j.sandbox.Run(ctx, core.SandboxRunRequest{
 		RunID:         runID,
+		SessionKey:    sessionKeyFromRunID(runID),
 		RepoDir:       repoDir,
 		Image:         recipe.SandboxImage,
 		Command:       recipe.TestCommand,
@@ -340,6 +341,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		runner := func(rCtx context.Context, wsDir string) (fixagent.TestRunResult, error) {
 			res, rErr := j.sandbox.Run(rCtx, core.SandboxRunRequest{
 				RunID:         req.IncidentID + "-lastgood",
+				SessionKey:    req.IncidentID,
 				RepoDir:       wsDir,
 				Image:         recipe.SandboxImage,
 				Command:       recipe.TestCommand,

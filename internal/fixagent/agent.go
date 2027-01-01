@@ -374,6 +374,7 @@ func (a *Agent) runReproPhase(ctx context.Context, absWS string, req FixRequest,
 					msgs = append(msgs, llm.Message{Role: llm.RoleTool, ToolCallID: tc.ID, Content: feedback})
 					continue
 				}
+				var matchedFacts []string
 				if req.CorrespondenceCheck != nil {
 					corr := req.CorrespondenceCheck(ctx, runRes.Output)
 					if !corr.Matched {
@@ -399,15 +400,7 @@ func (a *Agent) runReproPhase(ctx context.Context, absWS string, req FixRequest,
 						msgs = append(msgs, llm.Message{Role: llm.RoleTool, ToolCallID: tc.ID, Content: feedback})
 						continue
 					}
-					emitRepro(core.ReproAttemptRecord{
-						Step:         step + 1,
-						TestPath:     normPath,
-						TestSource:   content,
-						ExitCode:     runRes.ExitCode,
-						Output:       runRes.Output,
-						Accepted:     true,
-						MatchedFacts: corr.MatchedFacts,
-					})
+					matchedFacts = corr.MatchedFacts
 				} else if req.ErrorSignature != "" && !sigMatch(runRes.Output, req.ErrorSignature) {
 					lastFailure = fmt.Sprintf("base commit failure did not match error signature %q", req.ErrorSignature)
 					emitRepro(core.ReproAttemptRecord{
@@ -428,15 +421,6 @@ func (a *Agent) runReproPhase(ctx context.Context, absWS string, req FixRequest,
 					log.Printf("fixagent[%s] repro step=%d wrong failure on base (%s)", req.IncidentID, step+1, normPath)
 					msgs = append(msgs, llm.Message{Role: llm.RoleTool, ToolCallID: tc.ID, Content: feedback})
 					continue
-				} else {
-					emitRepro(core.ReproAttemptRecord{
-						Step:       step + 1,
-						TestPath:   normPath,
-						TestSource: content,
-						ExitCode:   runRes.ExitCode,
-						Output:     runRes.Output,
-						Accepted:   true,
-					})
 				}
 
 				if strings.TrimSpace(req.LastGoodRevision) != "" && req.TestRunner != nil {
@@ -467,6 +451,15 @@ func (a *Agent) runReproPhase(ctx context.Context, absWS string, req FixRequest,
 					}
 				}
 
+				emitRepro(core.ReproAttemptRecord{
+					Step:         step + 1,
+					TestPath:     normPath,
+					TestSource:   content,
+					ExitCode:     runRes.ExitCode,
+					Output:       runRes.Output,
+					Accepted:     true,
+					MatchedFacts: matchedFacts,
+				})
 				log.Printf("fixagent[%s] repro phase verified & frozen at %s in %d steps", req.IncidentID, normPath, step+1)
 				return frozenRepro{
 					Path:       normPath,

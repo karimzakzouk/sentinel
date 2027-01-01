@@ -197,3 +197,34 @@ func TestGoPanicWithoutLogFrameMatchesProjectPanicAndRejectsTestFuncName(t *test
 		t.Fatalf("expected Go project-frame panic repro to match bare panic incident, got: %+v", res)
 	}
 }
+
+func TestLiveFixGoGoroutineStackAndSetupErrorRejection(t *testing.T) {
+	repoFiles := []string{"go.mod", "main.go", "checkout/checkout.go", "checkout/checkout_test.go"}
+	inc := core.Incident{
+		Signals: []core.Signal{{
+			Kind:    core.SignalLogError,
+			Message: "http: panic serving 10.0.0.1:44321: runtime error: invalid memory address or nil pointer dereference",
+		}},
+	}
+	rawLogs := "http: panic serving 10.0.0.1:44321: runtime error: invalid memory address or nil pointer dereference\ngoroutine 12 [running]:\nmain.handleCheckout(...)\n\t/app/main.go:40\ncheckout.ApplyDiscount(...)\n\t/app/checkout/checkout.go:27\n"
+	id := ExtractFromIncident(inc, rawLogs, repoFiles)
+
+	reproOut := "--- FAIL: TestApplyDiscount (0.00s)\npanic: runtime error: invalid memory address or nil pointer dereference [recovered]\n\t/work/checkout/checkout.go:27 +0x40\n"
+	res := Match(id, ExtractFromOutput(reproOut, repoFiles))
+	if !res.Matched {
+		t.Fatalf("expected Go goroutine panic repro to match, got: %+v (incident=%+v)", res, id)
+	}
+
+	// Negative: sandbox missing binary or dependency download timeout must be rejected as compile_or_setup_error.
+	for _, broken := range []string{
+		"--: 1: exec: pytest: not found",
+		"go: downloading github.com/google/uuid v1.6.0\ninternal/handler/charge.go:12:2: lookup proxy.golang.org: i/o timeout",
+		"[FATAL] Non-resolvable parent POM for com.marketly:shipping-api",
+	} {
+		outID := ExtractFromOutput(broken, repoFiles)
+		r := Match(id, outID)
+		if r.Matched || r.RejectedAs != "compile_or_setup_error" {
+			t.Fatalf("expected setup/download error to be rejected as compile_or_setup_error, got %+v for %q", r, broken)
+		}
+	}
+}

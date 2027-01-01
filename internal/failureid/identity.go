@@ -136,6 +136,13 @@ var (
 		regexp.MustCompile(`(?i)\bfatal error: [^\n]+: No such file or directory`),
 		regexp.MustCompile(`(?i)\berror TS\d{4}:`),
 		regexp.MustCompile(`(?i)\bERROR collecting\b`),
+		regexp.MustCompile(`(?i)\bcommand not found\b`),
+		regexp.MustCompile(`(?i)exec: [^:\n]+: not found`),
+		regexp.MustCompile(`(?i)\bsh: [^:\n]+: not found`),
+		regexp.MustCompile(`(?i)Non-resolvable parent POM`),
+		regexp.MustCompile(`(?i)Could not resolve host:`),
+		regexp.MustCompile(`(?i)lookup proxy\.golang\.org:`),
+		regexp.MustCompile(`(?i)Install missing gem executables`),
 	}
 )
 
@@ -445,6 +452,7 @@ func splitLogBlocks(text string) []logBlock {
 			strings.HasPrefix(trimmed, "File \"") ||
 			strings.HasPrefix(trimmed, "... ") ||
 			strings.HasPrefix(trimmed, "note:") ||
+			strings.HasPrefix(trimmed, "goroutine ") ||
 			reRustUnwrap.MatchString(trimmed)
 		if isContinuation && len(cur) > 0 {
 			cur = append(cur, raw)

@@ -143,7 +143,7 @@ func Match(incident FailureIdentity, repro OutputIdentity) CorrespondenceResult 
 				Reason:       fmt.Sprintf("repro matched incident failure family: %s", strings.Join(matched, ", ")),
 			}
 		}
-		if len(frameMatches) > 0 && (bothPanic || len(essenceMatches) > 0) {
+		if len(frameMatches) > 0 && (bothPanic || len(essenceMatches) > 0 || (len(incident.ErrorTypes) == 0 && len(incident.Families) == 0 && (len(repro.ErrorTypes) > 0 || len(repro.Families) > 0))) {
 			return CorrespondenceResult{
 				Matched:      true,
 				Confidence:   "high",
