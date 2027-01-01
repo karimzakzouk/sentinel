@@ -229,3 +229,56 @@ func TestArgoRolloutDiscoveryAndRollback(t *testing.T) {
 		t.Fatalf("expected rollout rolled back to web:v1, got %+v", containers)
 	}
 }
+
+func TestStatefulSetRollback_DeletesStuckUnreadyPodForForcedRollback(t *testing.T) {
+	ctx := context.Background()
+	replicas := int32(1)
+	stsUID := types.UID("sts-uid-stuck")
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "sts-crash", Namespace: "prod", UID: stsUID},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: &replicas,
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:v2-bad"}}},
+			},
+		},
+		Status: appsv1.StatefulSetStatus{UpdateRevision: "sts-crash-rev2"},
+	}
+	cr1 := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "sts-crash-rev1", Namespace: "prod",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "StatefulSet", Name: "sts-crash", UID: stsUID}},
+		},
+		Revision: 1,
+		Data:     crDataForImage(t, "app:v1-good"),
+	}
+	cr2 := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "sts-crash-rev2", Namespace: "prod",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "StatefulSet", Name: "sts-crash", UID: stsUID}},
+		},
+		Revision: 2,
+		Data:     crDataForImage(t, "app:v2-bad"),
+	}
+	stuckPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "sts-crash-0", Namespace: "prod",
+			Labels:          map[string]string{"controller-revision-hash": "sts-crash-rev2"},
+			OwnerReferences: []metav1.OwnerReference{{Kind: "StatefulSet", Name: "sts-crash", UID: stsUID}},
+		},
+		Status: corev1.PodStatus{
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+		},
+	}
+
+	kc := fake.NewSimpleClientset(sts, cr1, cr2, stuckPod)
+	kp := k8splugin.New(kc, "prod")
+	eid := k8splugin.EntityID("prod", "statefulset", "sts-crash")
+	res, err := kp.Execute(ctx, core.ActionRequest{IdempotencyKey: "k-stuck", ActionID: k8splugin.ActionWorkloadRollback, TargetEntity: eid})
+	if err != nil || !res.Succeeded {
+		t.Fatalf("execute failed: %+v err=%v", res, err)
+	}
+	if _, err := kc.CoreV1().Pods("prod").Get(ctx, "sts-crash-0", metav1.GetOptions{}); err == nil {
+		t.Fatalf("expected stuck unready pod sts-crash-0 to be deleted so StatefulSet controller recreates it")
+	}
+}

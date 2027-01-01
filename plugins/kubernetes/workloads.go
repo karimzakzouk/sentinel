@@ -421,12 +421,17 @@ func (p *Plugin) executeWorkload(ctx context.Context, req core.ActionRequest, ns
 			if err != nil {
 				return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
 			}
+			badRev := sts.Status.UpdateRevision
 			oldTplBytes, _ := json.Marshal(sts.Spec.Template)
 			sts.Spec.Template = *tpl.DeepCopy()
 			delete(sts.Spec.Template.Labels, "controller-revision-hash")
 			if _, err := p.client.AppsV1().StatefulSets(ns).Update(ctx, sts, metav1.UpdateOptions{}); err != nil {
 				return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
 			}
+			// Kubernetes OrderedReady StatefulSets will not recreate an unready/crashing pod after
+			// reverting spec.template ("forced rollback"); delete stuck unready pods owned by this
+			// StatefulSet so the controller immediately recreates them from the rolled-back revision.
+			p.deleteStuckStatefulSetPods(ctx, ns, name, sts.UID, badRev)
 			return core.ActionResult{
 				IdempotencyKey: req.IdempotencyKey,
 				Succeeded:      true,
@@ -698,4 +703,33 @@ func (p *Plugin) findPreviousRolloutReplicaSet(ctx context.Context, ns, rolloutN
 		return nil, fmt.Errorf("rollout %s/%s has no previous ReplicaSet to roll back to", ns, rolloutName)
 	}
 	return owned[1].rs, nil
+}
+
+func (p *Plugin) deleteStuckStatefulSetPods(ctx context.Context, ns, stsName string, stsUID types.UID, badRev string) {
+	pods, err := p.client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !isOwnedByRef(pod.OwnerReferences, stsUID, "StatefulSet", stsName) {
+			continue
+		}
+		if isPodReady(pod) {
+			continue
+		}
+		if badRev != "" && pod.Labels["controller-revision-hash"] != "" && pod.Labels["controller-revision-hash"] != badRev {
+			continue
+		}
+		_ = p.client.CoreV1().Pods(ns).Delete(ctx, pod.Name, metav1.DeleteOptions{})
+	}
+}
+
+func isPodReady(pod *corev1.Pod) bool {
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
