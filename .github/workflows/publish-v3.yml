@@ -15,6 +15,9 @@ permissions:
 concurrency:
   group: publish-v3
   cancel-in-progress: false
+  # Default queue is "single": a second push while one run is pending cancels the
+  # pending one. "max" lets every push wait its turn, so each commit is published.
+  queue: max
 
 env:
   IMAGE: ghcr.io/karimzakzouk/sentinel
