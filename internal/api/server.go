@@ -9,6 +9,7 @@ import (
 	"github.com/karimzakzouk/sentinel/internal/engine"
 	"github.com/karimzakzouk/sentinel/internal/graph"
 	"github.com/karimzakzouk/sentinel/internal/ledger"
+	"github.com/karimzakzouk/sentinel/internal/policy"
 	"github.com/karimzakzouk/sentinel/internal/store"
 	"github.com/karimzakzouk/sentinel/pkg/core"
 	"github.com/karimzakzouk/sentinel/pkg/plugin"
@@ -41,13 +42,14 @@ const dashboardHTML = `<!doctype html>
 </html>`
 
 type Server struct {
-	store    store.Store
-	ledger   *ledger.Ledger
-	graph    *graph.Graph
-	registry *plugin.Registry
-	engine   *engine.Engine
-	mux      *http.ServeMux
-	sandbox  SandboxAPI
+	store          store.Store
+	ledger         *ledger.Ledger
+	graph          *graph.Graph
+	registry       *plugin.Registry
+	engine         *engine.Engine
+	mux            *http.ServeMux
+	sandbox        SandboxAPI
+	policySnapshot func() policy.PolicySet
 }
 
 // SandboxAPI configures the optional sandbox execution endpoint.
@@ -75,6 +77,13 @@ func New(st store.Store, led *ledger.Ledger, g *graph.Graph, reg *plugin.Registr
 	s.mux.HandleFunc("GET /api/v1/ledger", s.handleListLedger)
 	s.mux.HandleFunc("GET /api/v1/ledger/verify", s.handleVerifyLedger)
 	s.mux.HandleFunc("POST /api/v1/sandbox/runs", s.handleSandboxRun)
+	s.mux.HandleFunc("GET /api/v1/policy/suggestions", s.handlePolicySuggestions)
+	return s
+}
+
+// WithPolicySnapshot attaches a reader for the active PolicySet so suggestions omit already-configured rules.
+func (s *Server) WithPolicySnapshot(fn func() policy.PolicySet) *Server {
+	s.policySnapshot = fn
 	return s
 }
 
