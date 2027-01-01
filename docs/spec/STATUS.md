@@ -148,3 +148,12 @@ Applied the deterministic-discovery-first principle across items 1–7 and 9–1
   - Node/JS (`sentinel-fixture-ts`): **9/10 Tier A** (median 43,973 tokens, $0.0127/fix, avg $0.0117).
   - Overall: **29/30 (96.7%) Tier A** across 3 languages & 3 bug classes.
   - Weak free-tier models (`openai/gpt-oss-20b`, `qwen/qwen3.8-27b` on Groq; OpenRouter free) hit immediate HTTP 429 rate/quota limits during benchmarking.
+
+
+### Stress-test of the fix harness on harder bugs (2027-01-01)
+- Added benchfix fixtures multifile-go, logic-py, and regression-ts, with logs captured from the running apps. The last-deploy diff is supplied as evidence when change tracking records the previous revision.
+- Harness fixes: repro filenames are renamed to the repository's own test-file convention; sandbox timeouts kill the process group; structured msg= diagnostics are preferred as signatures; binary files are excluded from tracked diffs.
+- Judge and agent now reject a reproduction test that fails on the last known good revision, because such a test is asserting the broken behavior. This closed false Tier A results on multifile-go, where gpt-4.1-mini wrote a repro that expected the error and then rewrote the error text.
+- gpt-4.1-mini after that check: multifile-go 10/10. Earlier multifile Tier A was 6/10, of which only 2/10 actually fixed the bug. logic-py 10/10 and regression-ts 9/10 were measured before the last-good check.
+- deepseek-v4-flash: 10/10 on all three harder fixtures, and the audited patches were real fixes.
+- phi-4-mini-instruct, the weak model available on pay-per-token, did not produce fixes: runs hit the 180s deadline or exhausted repro steps without submitting a reproduction. Model independence is not shown for a weak model.
