@@ -17,6 +17,7 @@ import (
 	"github.com/karimzakzouk/sentinel/internal/judge"
 	"github.com/karimzakzouk/sentinel/internal/ledger"
 	"github.com/karimzakzouk/sentinel/internal/llm"
+	"github.com/karimzakzouk/sentinel/internal/logs"
 	"github.com/karimzakzouk/sentinel/internal/notify"
 	"github.com/karimzakzouk/sentinel/internal/redact"
 	"github.com/karimzakzouk/sentinel/internal/resolver"
@@ -225,7 +226,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 		return
 	}
 
-	errSig := extractErrorSignature(errorLogs)
+	errSig := extractErrorSignature(inc, errorLogs)
 	rootCause := inc.Title
 	if inc.Investigation != nil && inc.Investigation.RootCauseDefect != "" {
 		rootCause = inc.Investigation.RootCauseDefect
@@ -468,20 +469,16 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 	log.Printf("fix-pipeline[%s]: opened REAL PR %s (tier=%s)", inc.ID, pr.URL, finalJudgment.Tier)
 }
 
-func extractErrorSignature(logsText string) string {
-	lower := strings.ToLower(logsText)
-	for _, sig := range []string{
-		"nil pointer dereference",
-		"index out of range",
-		"divide by zero",
-		"nullpointerexception",
-		"panic",
-	} {
-		if strings.Contains(lower, sig) {
-			return sig
+func extractErrorSignature(inc core.Incident, logsText string) string {
+	// Prefer learned Drain template captured on the incident's own triggering signals.
+	for _, s := range inc.Signals {
+		if tmpl := s.Labels["template"]; tmpl != "" {
+			if sig := logs.StableSignatureFromTemplate(tmpl); sig != "" {
+				return sig
+			}
 		}
 	}
-	return ""
+	return logs.ExtractSignatureFromLogs(logsText)
 }
 
 func gitCloneAndCheckout(ctx context.Context, repoURL string, candidateCommits []string, destDir, provider, token string) error {

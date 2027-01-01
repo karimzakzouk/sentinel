@@ -41,28 +41,31 @@ type crEntry struct {
 }
 
 type Plugin struct {
-	client    k8s.Interface
-	namespace string // "" watches all namespaces
-	drain     *logs.Drain
+	client      k8s.Interface
+	namespace   string // "" watches all namespaces
+	drain       *logs.Drain
+	logBaseline *logs.BaselineTracker
 
-	mu                   sync.Mutex
-	secretHashes         map[string]map[string]string // ns/name -> key -> sha256
-	cmHashes             map[string]map[string]string
-	depImages            map[string]string // ns/name -> joined images
-	depResources         map[string]string // ns/name -> serialized container resources
-	depSpecHash          map[string]string // ns/name -> pod template env/config/annotations hash
-	dynClient            dynamic.Interface
-	discoveredKinds      map[string]bool
-	depRevs              map[string]string  // ns/name -> current deployment revision
-	rsRevs               map[string]string  // ns/name -> replicaset revision
-	rsOwnerUID           map[string]string  // ns/rsName -> owner UID
-	workloadRevByUID     map[string]string  // workload UID -> current revision
-	crLatestRev          map[string]crEntry // ownerKey or UID -> latest ControllerRevision
-	podRestarts          map[string]int32   // ns/pod/container -> last seen restart count
-	crashWaitingReasons  map[string]bool    // config-driven waiting reasons (default CrashLoopBackOff/ImagePullBackOff/ErrImagePull)
-	crashIgnoreExitCodes map[int32]bool     // config-driven exit codes to ignore (default [0])
-	logErrorRegexes      []*regexp.Regexp   // config-driven error log patterns
-	stopCh               chan struct{}
+	mu                      sync.Mutex
+	secretHashes            map[string]map[string]string // ns/name -> key -> sha256
+	cmHashes                map[string]map[string]string
+	depImages               map[string]string // ns/name -> joined images
+	depResources            map[string]string // ns/name -> serialized container resources
+	depSpecHash             map[string]string // ns/name -> pod template env/config/annotations hash
+	dynClient               dynamic.Interface
+	discoveredKinds         map[string]bool
+	depRevs                 map[string]string  // ns/name -> current deployment revision
+	rsRevs                  map[string]string  // ns/name -> replicaset revision
+	rsOwnerUID              map[string]string  // ns/rsName -> owner UID
+	workloadRevByUID        map[string]string  // workload UID -> current revision
+	crLatestRev             map[string]crEntry // ownerKey or UID -> latest ControllerRevision
+	podRestarts             map[string]int32   // ns/pod/container -> last seen restart count
+	crashWaitingReasons     map[string]bool    // optional config override for waiting reasons
+	explicitWaitingReasons  bool               // true when user explicitly configured crashWaitingReasons
+	crashIgnoreExitCodes    map[int32]bool     // config-driven exit codes to ignore (default [0])
+	logErrorRegexes         []*regexp.Regexp   // optional cold-start/override error log patterns
+	explicitLogErrorRegexes bool
+	stopCh                  chan struct{}
 }
 
 func New(client k8s.Interface, namespace string) *Plugin {
@@ -70,6 +73,7 @@ func New(client k8s.Interface, namespace string) *Plugin {
 		client:           client,
 		namespace:        namespace,
 		drain:            logs.NewDrain(4, 0.5),
+		logBaseline:      logs.NewBaselineTracker(3),
 		secretHashes:     make(map[string]map[string]string),
 		cmHashes:         make(map[string]map[string]string),
 		depImages:        make(map[string]string),
@@ -106,6 +110,7 @@ func (p *Plugin) WithDetectionConfig(cfg config.DetectionConfig) *Plugin {
 		}
 		if len(m) > 0 {
 			p.crashWaitingReasons = m
+			p.explicitWaitingReasons = true
 		}
 	}
 	if len(cfg.CrashIgnoreExitCodes) > 0 {
@@ -124,6 +129,7 @@ func (p *Plugin) WithDetectionConfig(cfg config.DetectionConfig) *Plugin {
 		}
 		if len(compiled) > 0 {
 			p.logErrorRegexes = compiled
+			p.explicitLogErrorRegexes = true
 		}
 	}
 	return p
@@ -421,10 +427,10 @@ func (p *Plugin) handlePod(ctx context.Context, sink plugin.EventSink, pod *core
 
 	now := time.Now().UTC()
 	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.State.Waiting != nil {
+		if cs.State.Waiting != nil && pod.DeletionTimestamp == nil {
 			reason := cs.State.Waiting.Reason
 			p.mu.Lock()
-			isCrashReason := p.crashWaitingReasons[reason]
+			isCrashReason := isAbnormalWaitingReason(reason, p.explicitWaitingReasons, p.crashWaitingReasons)
 			p.mu.Unlock()
 			if isCrashReason {
 				_ = sink.EmitSignal(ctx, core.Signal{
@@ -483,7 +489,10 @@ func (p *Plugin) handlePod(ctx context.Context, sink plugin.EventSink, pod *core
 		p.mu.Lock()
 		ignoredExit := lastTerm != nil && p.crashIgnoreExitCodes[lastTerm.ExitCode]
 		p.mu.Unlock()
-		if cs.RestartCount > prevRestarts && lastTerm != nil && !ignoredExit && lastTerm.Reason != "OOMKilled" {
+		// Ignore graceful rollout/termination shutdown exits (SIGTERM 143 / SIGKILL 137 / 0) on deleting pods.
+		isRolloutShutdown := pod.DeletionTimestamp != nil && lastTerm != nil && lastTerm.Reason != "OOMKilled" &&
+			(lastTerm.ExitCode == 0 || lastTerm.ExitCode == 143 || lastTerm.ExitCode == 137)
+		if cs.RestartCount > prevRestarts && lastTerm != nil && !ignoredExit && !isRolloutShutdown && lastTerm.Reason != "OOMKilled" {
 			labels := map[string]string{"container": cs.Name, "namespace": pod.Namespace}
 			if p.isPodNewRevision(pod) {
 				labels["new_revision"] = "true"
@@ -1263,6 +1272,39 @@ func (p *Plugin) StartLogScanner(ctx context.Context, sink plugin.EventSink, int
 	}()
 }
 
+// isAbnormalWaitingReason treats any waiting state other than normal startup
+// (ContainerCreating, PodInitializing) as abnormal unless the user configured an explicit override list.
+func isAbnormalWaitingReason(reason string, explicit bool, override map[string]bool) bool {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return false
+	}
+	if explicit {
+		return override[reason]
+	}
+	switch reason {
+	case "ContainerCreating", "PodInitializing":
+		return false
+	default:
+		return true
+	}
+}
+
+func (p *Plugin) podOwnerKey(pod *corev1.Pod) string {
+	for _, ref := range pod.OwnerReferences {
+		if ref.Kind == "ReplicaSet" {
+			p.mu.Lock()
+			ownerUID := p.rsOwnerUID[string(ref.UID)]
+			p.mu.Unlock()
+			if ownerUID != "" {
+				return pod.Namespace + "/" + string(ownerUID)
+			}
+		}
+		return pod.Namespace + "/" + strings.ToLower(ref.Kind) + "/" + ref.Name
+	}
+	return pod.Namespace + "/pod/" + pod.Name
+}
+
 func (p *Plugin) scanPodLogsOnce(ctx context.Context, sink plugin.EventSink, sinceSec int64, excluded map[string]bool) {
 	pods, err := p.client.CoreV1().Pods(p.namespace).List(ctx, metav1.ListOptions{FieldSelector: "status.phase=Running"})
 	if err != nil {
@@ -1280,33 +1322,78 @@ func (p *Plugin) scanPodLogsOnce(ctx context.Context, sink plugin.EventSink, sin
 		if lErr != nil || strings.TrimSpace(txt) == "" {
 			continue
 		}
-		errCount := 0
-		var sample string
-		var tpl logs.TemplateResult
-		for _, line := range strings.Split(txt, "\n") {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" {
-				continue
+		p.EvaluatePodLogLines(ctx, sink, &pod, txt, now)
+	}
+}
+
+// EvaluatePodLogLines mines Drain templates over pod log text, compares them against the
+// workload's learned baseline, and emits SignalLogError for new or spiking templates.
+// During cold start (before baseline warmup), falls back to structured error levels or configured regex overrides.
+func (p *Plugin) EvaluatePodLogLines(ctx context.Context, sink plugin.EventSink, pod *corev1.Pod, txt string, now time.Time) {
+	byID := map[string]*logs.TemplateObservation{}
+	var order []string
+	coldErrCount := 0
+	var coldSample string
+	var coldTpl logs.TemplateResult
+
+	for _, line := range strings.Split(txt, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		tpl := p.drain.Add(trimmed)
+		obs, ok := byID[tpl.ID]
+		if !ok {
+			sample := trimmed
+			if len(sample) > 200 {
+				sample = sample[:200]
 			}
-			if p.matchesLogError(trimmed) {
-				errCount++
-				if sample == "" {
-					sample = trimmed
-					if len(sample) > 200 {
-						sample = sample[:200]
-					}
-					tpl = p.drain.Add(trimmed)
+			obs = &logs.TemplateObservation{ID: tpl.ID, Template: tpl.Template, Sample: sample}
+			byID[tpl.ID] = obs
+			order = append(order, tpl.ID)
+		}
+		obs.Template = tpl.Template
+		obs.Count++
+
+		if logs.IsStructuredErrorLine(trimmed) || p.matchesLogError(trimmed) {
+			coldErrCount++
+			if coldSample == "" {
+				coldSample = trimmed
+				if len(coldSample) > 200 {
+					coldSample = coldSample[:200]
 				}
+				coldTpl = tpl
 			}
 		}
-		if errCount == 0 {
-			continue
+	}
+	if len(order) == 0 {
+		return
+	}
+	obsList := make([]logs.TemplateObservation, 0, len(order))
+	for _, id := range order {
+		obsList = append(obsList, *byID[id])
+	}
+
+	isNewRev := p.isPodNewRevision(pod)
+	ownerKey := p.podOwnerKey(pod)
+	anomalies, warmedUp := p.logBaseline.ObserveWindow(ownerKey, isNewRev, obsList)
+
+	if warmedUp {
+		if len(anomalies) == 0 {
+			return
+		}
+		top := anomalies[0]
+		total := 0
+		for _, a := range anomalies {
+			total += a.Count
 		}
 		labels := map[string]string{
 			"namespace":       pod.Namespace,
-			"is_new_template": strconv.FormatBool(tpl.IsNew),
+			"is_new_template": strconv.FormatBool(top.Reason == "new_template"),
+			"anomaly_reason":  top.Reason,
+			"template":        top.Template,
 		}
-		if p.isPodNewRevision(&pod) {
+		if isNewRev {
 			labels["new_revision"] = "true"
 		}
 		_ = sink.EmitSignal(ctx, core.Signal{
@@ -1315,13 +1402,40 @@ func (p *Plugin) scanPodLogsOnce(ctx context.Context, sink plugin.EventSink, sin
 			Kind:       core.SignalLogError,
 			Name:       "pod_log_errors",
 			Severity:   core.SeverityWarning,
-			Value:      float64(errCount),
-			Message:    sample,
-			TemplateID: tpl.ID,
+			Value:      float64(total),
+			Message:    top.Sample,
+			TemplateID: top.ID,
 			Labels:     labels,
 			ObservedAt: now,
 		})
+		return
 	}
+
+	// Cold start (before baseline warmup): emit if structured error level or explicit/fallback regex matched.
+	if coldErrCount == 0 {
+		return
+	}
+	labels := map[string]string{
+		"namespace":       pod.Namespace,
+		"is_new_template": strconv.FormatBool(coldTpl.IsNew),
+		"anomaly_reason":  "cold_start",
+		"template":        coldTpl.Template,
+	}
+	if isNewRev {
+		labels["new_revision"] = "true"
+	}
+	_ = sink.EmitSignal(ctx, core.Signal{
+		ID:         uuid.NewString(),
+		EntityID:   EntityID(pod.Namespace, "pod", pod.Name),
+		Kind:       core.SignalLogError,
+		Name:       "pod_log_errors",
+		Severity:   core.SeverityWarning,
+		Value:      float64(coldErrCount),
+		Message:    coldSample,
+		TemplateID: coldTpl.ID,
+		Labels:     labels,
+		ObservedAt: now,
+	})
 }
 
 func (p *Plugin) matchesLogError(line string) bool {
