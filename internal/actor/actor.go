@@ -116,7 +116,9 @@ func (a *Actor) Execute(ctx context.Context, req core.ActionRequest, entity core
 	res, err := ap.Execute(ctx, req)
 	if err != nil {
 		if pauseTok != nil {
-			_ = a.gitops.Resume(ctx, pauseTok)
+			if resumeErr := a.gitops.Resume(ctx, pauseTok); resumeErr != nil {
+				err = errors.Join(err, fmt.Errorf("gitops resume after failed action: %w", resumeErr))
+			}
 		}
 		return ExecutionOutcome{Verdict: verdict, Preview: preview, Result: &res}, err
 	}
@@ -147,7 +149,16 @@ func (a *Actor) Undo(ctx context.Context, req core.ActionRequest, outcome Execut
 		return undoRes, err
 	}
 	if outcome.PauseToken != nil && a.gitops != nil {
-		_ = a.gitops.Resume(ctx, outcome.PauseToken)
+		if err := a.gitops.Resume(ctx, outcome.PauseToken); err != nil {
+			if a.ledger != nil {
+				_, _ = a.ledger.Record(ctx, req.IncidentID, "actor", "gitops_resume_failed", map[string]any{
+					"undo":        undoRes,
+					"pause_token": outcome.PauseToken,
+					"error":       err.Error(),
+				})
+			}
+			return undoRes, fmt.Errorf("workload action undone, but gitops resume failed: %w", err)
+		}
 	}
 	if a.ledger != nil {
 		_, _ = a.ledger.Record(ctx, req.IncidentID, "actor", "action_undone", undoRes)

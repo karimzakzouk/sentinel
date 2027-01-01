@@ -763,23 +763,33 @@ func (p *Plugin) Execute(ctx context.Context, req core.ActionRequest) (core.Acti
 	if kind != "deployment" {
 		return p.executeWorkload(ctx, req, ns, kind, name)
 	}
-	dep, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return core.ActionResult{}, err
-	}
-
 	now := time.Now().UTC()
+	failure := func(stage mutationStage, err error) (core.ActionResult, error) {
+		if stage == stageRead {
+			return core.ActionResult{}, err
+		}
+		return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+	}
 	switch req.ActionID {
 	case ActionDeploymentRollback, ActionWorkloadRollback:
-		prevRS, err := p.findPreviousReplicaSet(ctx, dep)
+		var prevRS *appsv1.ReplicaSet
+		var oldTplBytes []byte
+		stage, err := p.mutateDeployment(ctx, ns, name, func(dep *appsv1.Deployment) error {
+			var err error
+			prevRS, err = p.findPreviousReplicaSet(ctx, dep)
+			if err != nil {
+				return err
+			}
+			oldTplBytes, err = json.Marshal(dep.Spec.Template)
+			if err != nil {
+				return err
+			}
+			dep.Spec.Template = *prevRS.Spec.Template.DeepCopy()
+			delete(dep.Spec.Template.Labels, "pod-template-hash")
+			return nil
+		})
 		if err != nil {
-			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
-		}
-		oldTplBytes, _ := json.Marshal(dep.Spec.Template)
-		dep.Spec.Template = *prevRS.Spec.Template.DeepCopy()
-		delete(dep.Spec.Template.Labels, "pod-template-hash")
-		if _, err := p.client.AppsV1().Deployments(ns).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
-			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+			return failure(stage, err)
 		}
 		return core.ActionResult{
 			IdempotencyKey: req.IdempotencyKey,
@@ -790,19 +800,26 @@ func (p *Plugin) Execute(ctx context.Context, req core.ActionRequest) (core.Acti
 		}, nil
 
 	case ActionDeploymentScale, ActionWorkloadScale:
-		target, err := intParam(req.Params, "replicas")
+		var prev int32
+		var paramErr error
+		stage, err := p.mutateDeployment(ctx, ns, name, func(dep *appsv1.Deployment) error {
+			var target int
+			target, paramErr = intParam(req.Params, "replicas")
+			if paramErr != nil {
+				return paramErr
+			}
+			prev = currentReplicas(dep.Spec.Replicas)
+			r := int32(target)
+			dep.Spec.Replicas = &r
+			return nil
+		})
+		if paramErr != nil {
+			return core.ActionResult{}, paramErr
+		}
 		if err != nil {
-			return core.ActionResult{}, err
+			return failure(stage, err)
 		}
-		prev := int32(1)
-		if dep.Spec.Replicas != nil {
-			prev = *dep.Spec.Replicas
-		}
-		r := int32(target)
-		dep.Spec.Replicas = &r
-		if _, err := p.client.AppsV1().Deployments(ns).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
-			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
-		}
+		target, _ := intParam(req.Params, "replicas")
 		return core.ActionResult{
 			IdempotencyKey: req.IdempotencyKey,
 			Succeeded:      true,
@@ -812,12 +829,12 @@ func (p *Plugin) Execute(ctx context.Context, req core.ActionRequest) (core.Acti
 		}, nil
 
 	case ActionDeploymentRestart, ActionWorkloadRestart:
-		if dep.Spec.Template.Annotations == nil {
-			dep.Spec.Template.Annotations = make(map[string]string)
-		}
-		dep.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] = now.Format(time.RFC3339)
-		if _, err := p.client.AppsV1().Deployments(ns).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
-			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+		stage, err := p.mutateDeployment(ctx, ns, name, func(dep *appsv1.Deployment) error {
+			markRestart(&dep.Spec.Template, now)
+			return nil
+		})
+		if err != nil {
+			return failure(stage, err)
 		}
 		return core.ActionResult{
 			IdempotencyKey: req.IdempotencyKey,
@@ -826,6 +843,9 @@ func (p *Plugin) Execute(ctx context.Context, req core.ActionRequest) (core.Acti
 			ExecutedAt:     now,
 		}, nil
 	default:
+		if _, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{}); err != nil {
+			return core.ActionResult{}, err
+		}
 		return core.ActionResult{}, fmt.Errorf("unknown action %q", req.ActionID)
 	}
 }
@@ -842,23 +862,17 @@ func (p *Plugin) Undo(ctx context.Context, req core.ActionRequest, res core.Acti
 	if kind != "deployment" {
 		return p.undoWorkload(ctx, req, res, ns, kind, name)
 	}
-	dep, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return core.ActionResult{}, err
-	}
 	now := time.Now().UTC()
 	switch req.ActionID {
 	case ActionDeploymentRollback, ActionWorkloadRollback:
-		raw, _ := res.UndoToken["previous_template_json"].(string)
-		if raw == "" {
-			return core.ActionResult{}, fmt.Errorf("missing previous_template_json in undo token")
-		}
-		var tpl corev1.PodTemplateSpec
-		if err := json.Unmarshal([]byte(raw), &tpl); err != nil {
+		tpl, err := restoreTemplate(res.UndoToken)
+		if err != nil {
 			return core.ActionResult{}, err
 		}
-		dep.Spec.Template = tpl
-		if _, err := p.client.AppsV1().Deployments(ns).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
+		if _, err := p.mutateDeployment(ctx, ns, name, func(dep *appsv1.Deployment) error {
+			dep.Spec.Template = *tpl.DeepCopy()
+			return nil
+		}); err != nil {
 			return core.ActionResult{}, err
 		}
 		return core.ActionResult{
@@ -872,9 +886,11 @@ func (p *Plugin) Undo(ctx context.Context, req core.ActionRequest, res core.Acti
 		if err != nil {
 			return core.ActionResult{}, err
 		}
-		r := int32(prev)
-		dep.Spec.Replicas = &r
-		if _, err := p.client.AppsV1().Deployments(ns).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
+		if _, err := p.mutateDeployment(ctx, ns, name, func(dep *appsv1.Deployment) error {
+			r := int32(prev)
+			dep.Spec.Replicas = &r
+			return nil
+		}); err != nil {
 			return core.ActionResult{}, err
 		}
 		return core.ActionResult{
@@ -884,6 +900,9 @@ func (p *Plugin) Undo(ctx context.Context, req core.ActionRequest, res core.Acti
 			ExecutedAt:     now,
 		}, nil
 	default:
+		if _, err := p.client.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{}); err != nil {
+			return core.ActionResult{}, err
+		}
 		return core.ActionResult{}, fmt.Errorf("action %q does not support undo", req.ActionID)
 	}
 }

@@ -14,11 +14,14 @@ import (
 	"github.com/karimzakzouk/sentinel/pkg/plugin"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/util/retry"
 )
 
 const (
@@ -409,50 +412,59 @@ func (p *Plugin) previewWorkload(ctx context.Context, req core.ActionRequest, ns
 func (p *Plugin) executeWorkload(ctx context.Context, req core.ActionRequest, ns, kind, name string) (core.ActionResult, error) {
 	op := normalizeActionKind(req.ActionID)
 	now := time.Now().UTC()
-	switch strings.ToLower(kind) {
-	case "statefulset":
-		sts, err := p.client.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
+	failure := func(stage mutationStage, err error) (core.ActionResult, error) {
+		if stage == stageRead {
 			return core.ActionResult{}, err
 		}
+		return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+	}
+	switch strings.ToLower(kind) {
+	case "statefulset":
 		switch op {
 		case "rollback":
-			prevCR, tpl, err := p.findPreviousControllerRevision(ctx, ns, "StatefulSet", name, sts.UID)
+			var prevCR *appsv1.ControllerRevision
+			var oldTplBytes []byte
+			var badRev string
+			var uid types.UID
+			stage, err := p.mutateStatefulSet(ctx, ns, name, func(sts *appsv1.StatefulSet) error {
+				tpl, err := p.prepareControllerRollback(ctx, ns, "StatefulSet", name, sts.UID, &sts.Spec.Template, &prevCR, &oldTplBytes)
+				if err != nil {
+					return err
+				}
+				badRev = sts.Status.UpdateRevision
+				uid = sts.UID
+				sts.Spec.Template = tpl
+				return nil
+			})
 			if err != nil {
-				return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
-			}
-			badRev := sts.Status.UpdateRevision
-			oldTplBytes, _ := json.Marshal(sts.Spec.Template)
-			sts.Spec.Template = *tpl.DeepCopy()
-			delete(sts.Spec.Template.Labels, "controller-revision-hash")
-			if _, err := p.client.AppsV1().StatefulSets(ns).Update(ctx, sts, metav1.UpdateOptions{}); err != nil {
-				return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+				return failure(stage, err)
 			}
 			// Kubernetes OrderedReady StatefulSets will not recreate an unready/crashing pod after
 			// reverting spec.template ("forced rollback"); delete stuck unready pods owned by this
 			// StatefulSet so the controller immediately recreates them from the rolled-back revision.
-			p.deleteStuckStatefulSetPods(ctx, ns, name, sts.UID, badRev)
-			return core.ActionResult{
-				IdempotencyKey: req.IdempotencyKey,
-				Succeeded:      true,
-				Summary:        fmt.Sprintf("rolled back statefulset %s/%s to ControllerRevision %s (rev %d)", ns, name, prevCR.Name, prevCR.Revision),
-				UndoToken:      map[string]any{"previous_template_json": string(oldTplBytes), "workload_kind": "statefulset"},
-				ExecutedAt:     now,
-			}, nil
+			p.deleteStuckStatefulSetPods(ctx, ns, name, uid, badRev)
+			return controllerRollbackResult(req, "statefulset", ns, name, prevCR, oldTplBytes, now), nil
 		case "scale":
-			target, err := intParam(req.Params, "replicas")
+			var prev int32
+			var paramErr error
+			stage, err := p.mutateStatefulSet(ctx, ns, name, func(sts *appsv1.StatefulSet) error {
+				var target int
+				target, paramErr = intParam(req.Params, "replicas")
+				if paramErr != nil {
+					return paramErr
+				}
+				prev = currentReplicas(sts.Spec.Replicas)
+				r := int32(target)
+				sts.Spec.Replicas = &r
+				return nil
+			})
+			if paramErr != nil {
+				return core.ActionResult{}, paramErr
+			}
 			if err != nil {
-				return core.ActionResult{}, err
+				return failure(stage, err)
 			}
-			prev := int32(1)
-			if sts.Spec.Replicas != nil {
-				prev = *sts.Spec.Replicas
-			}
-			r := int32(target)
-			sts.Spec.Replicas = &r
-			if _, err := p.client.AppsV1().StatefulSets(ns).Update(ctx, sts, metav1.UpdateOptions{}); err != nil {
-				return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
-			}
+			target, _ := intParam(req.Params, "replicas")
 			return core.ActionResult{
 				IdempotencyKey: req.IdempotencyKey,
 				Succeeded:      true,
@@ -461,49 +473,48 @@ func (p *Plugin) executeWorkload(ctx context.Context, req core.ActionRequest, ns
 				ExecutedAt:     now,
 			}, nil
 		case "restart":
-			if sts.Spec.Template.Annotations == nil {
-				sts.Spec.Template.Annotations = make(map[string]string)
-			}
-			sts.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] = now.Format(time.RFC3339)
-			if _, err := p.client.AppsV1().StatefulSets(ns).Update(ctx, sts, metav1.UpdateOptions{}); err != nil {
-				return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+			stage, err := p.mutateStatefulSet(ctx, ns, name, func(sts *appsv1.StatefulSet) error {
+				markRestart(&sts.Spec.Template, now)
+				return nil
+			})
+			if err != nil {
+				return failure(stage, err)
 			}
 			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: true, Summary: fmt.Sprintf("restarted statefulset %s/%s", ns, name), ExecutedAt: now}, nil
 		}
-
-	case "daemonset":
-		ds, err := p.client.AppsV1().DaemonSets(ns).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
+		if _, err := p.client.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{}); err != nil {
 			return core.ActionResult{}, err
 		}
+
+	case "daemonset":
 		switch op {
 		case "rollback":
-			prevCR, tpl, err := p.findPreviousControllerRevision(ctx, ns, "DaemonSet", name, ds.UID)
+			var prevCR *appsv1.ControllerRevision
+			var oldTplBytes []byte
+			stage, err := p.mutateDaemonSet(ctx, ns, name, func(ds *appsv1.DaemonSet) error {
+				tpl, err := p.prepareControllerRollback(ctx, ns, "DaemonSet", name, ds.UID, &ds.Spec.Template, &prevCR, &oldTplBytes)
+				if err != nil {
+					return err
+				}
+				ds.Spec.Template = tpl
+				return nil
+			})
 			if err != nil {
-				return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+				return failure(stage, err)
 			}
-			oldTplBytes, _ := json.Marshal(ds.Spec.Template)
-			ds.Spec.Template = *tpl.DeepCopy()
-			delete(ds.Spec.Template.Labels, "controller-revision-hash")
-			if _, err := p.client.AppsV1().DaemonSets(ns).Update(ctx, ds, metav1.UpdateOptions{}); err != nil {
-				return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
-			}
-			return core.ActionResult{
-				IdempotencyKey: req.IdempotencyKey,
-				Succeeded:      true,
-				Summary:        fmt.Sprintf("rolled back daemonset %s/%s to ControllerRevision %s (rev %d)", ns, name, prevCR.Name, prevCR.Revision),
-				UndoToken:      map[string]any{"previous_template_json": string(oldTplBytes), "workload_kind": "daemonset"},
-				ExecutedAt:     now,
-			}, nil
+			return controllerRollbackResult(req, "daemonset", ns, name, prevCR, oldTplBytes, now), nil
 		case "restart":
-			if ds.Spec.Template.Annotations == nil {
-				ds.Spec.Template.Annotations = make(map[string]string)
-			}
-			ds.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] = now.Format(time.RFC3339)
-			if _, err := p.client.AppsV1().DaemonSets(ns).Update(ctx, ds, metav1.UpdateOptions{}); err != nil {
-				return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+			stage, err := p.mutateDaemonSet(ctx, ns, name, func(ds *appsv1.DaemonSet) error {
+				markRestart(&ds.Spec.Template, now)
+				return nil
+			})
+			if err != nil {
+				return failure(stage, err)
 			}
 			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: true, Summary: fmt.Sprintf("restarted daemonset %s/%s", ns, name), ExecutedAt: now}, nil
+		}
+		if _, err := p.client.AppsV1().DaemonSets(ns).Get(ctx, name, metav1.GetOptions{}); err != nil {
+			return core.ActionResult{}, err
 		}
 
 	case "rollout":
@@ -512,27 +523,47 @@ func (p *Plugin) executeWorkload(ctx context.Context, req core.ActionRequest, ns
 	return core.ActionResult{}, fmt.Errorf("unsupported workload kind %q or action %q", kind, req.ActionID)
 }
 
+func (p *Plugin) prepareControllerRollback(ctx context.Context, ns, kind, name string, uid types.UID, current *corev1.PodTemplateSpec, prev **appsv1.ControllerRevision, old *[]byte) (corev1.PodTemplateSpec, error) {
+	cr, tpl, err := p.findPreviousControllerRevision(ctx, ns, kind, name, uid)
+	if err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
+	b, err := json.Marshal(*current)
+	if err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
+	*prev = cr
+	*old = b
+	out := *tpl.DeepCopy()
+	delete(out.Labels, "controller-revision-hash")
+	return out, nil
+}
+
+func controllerRollbackResult(req core.ActionRequest, kind, ns, name string, cr *appsv1.ControllerRevision, old []byte, now time.Time) core.ActionResult {
+	return core.ActionResult{
+		IdempotencyKey: req.IdempotencyKey,
+		Succeeded:      true,
+		Summary:        fmt.Sprintf("rolled back %s %s/%s to ControllerRevision %s (rev %d)", kind, ns, name, cr.Name, cr.Revision),
+		UndoToken:      map[string]any{"previous_template_json": string(old), "workload_kind": kind},
+		ExecutedAt:     now,
+	}
+}
+
 func (p *Plugin) undoWorkload(ctx context.Context, req core.ActionRequest, res core.ActionResult, ns, kind, name string) (core.ActionResult, error) {
 	op := normalizeActionKind(req.ActionID)
 	now := time.Now().UTC()
 	switch strings.ToLower(kind) {
 	case "statefulset":
-		sts, err := p.client.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			return core.ActionResult{}, err
-		}
 		switch op {
 		case "rollback":
-			raw, _ := res.UndoToken["previous_template_json"].(string)
-			if raw == "" {
-				return core.ActionResult{}, fmt.Errorf("missing previous_template_json in undo token")
-			}
-			var tpl corev1.PodTemplateSpec
-			if err := json.Unmarshal([]byte(raw), &tpl); err != nil {
+			tpl, err := restoreTemplate(res.UndoToken)
+			if err != nil {
 				return core.ActionResult{}, err
 			}
-			sts.Spec.Template = tpl
-			if _, err := p.client.AppsV1().StatefulSets(ns).Update(ctx, sts, metav1.UpdateOptions{}); err != nil {
+			if _, err := p.mutateStatefulSet(ctx, ns, name, func(sts *appsv1.StatefulSet) error {
+				sts.Spec.Template = *tpl.DeepCopy()
+				return nil
+			}); err != nil {
 				return core.ActionResult{}, err
 			}
 			return core.ActionResult{IdempotencyKey: req.IdempotencyKey + ":undo", Succeeded: true, Summary: fmt.Sprintf("undid rollback on statefulset %s/%s", ns, name), ExecutedAt: now}, nil
@@ -541,33 +572,35 @@ func (p *Plugin) undoWorkload(ctx context.Context, req core.ActionRequest, res c
 			if err != nil {
 				return core.ActionResult{}, err
 			}
-			r := int32(prev)
-			sts.Spec.Replicas = &r
-			if _, err := p.client.AppsV1().StatefulSets(ns).Update(ctx, sts, metav1.UpdateOptions{}); err != nil {
+			if _, err := p.mutateStatefulSet(ctx, ns, name, func(sts *appsv1.StatefulSet) error {
+				r := int32(prev)
+				sts.Spec.Replicas = &r
+				return nil
+			}); err != nil {
 				return core.ActionResult{}, err
 			}
 			return core.ActionResult{IdempotencyKey: req.IdempotencyKey + ":undo", Succeeded: true, Summary: fmt.Sprintf("undid scale on statefulset %s/%s back to %d", ns, name, prev), ExecutedAt: now}, nil
 		}
-
-	case "daemonset":
-		ds, err := p.client.AppsV1().DaemonSets(ns).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
+		if _, err := p.client.AppsV1().StatefulSets(ns).Get(ctx, name, metav1.GetOptions{}); err != nil {
 			return core.ActionResult{}, err
 		}
+
+	case "daemonset":
 		if op == "rollback" {
-			raw, _ := res.UndoToken["previous_template_json"].(string)
-			if raw == "" {
-				return core.ActionResult{}, fmt.Errorf("missing previous_template_json in undo token")
-			}
-			var tpl corev1.PodTemplateSpec
-			if err := json.Unmarshal([]byte(raw), &tpl); err != nil {
+			tpl, err := restoreTemplate(res.UndoToken)
+			if err != nil {
 				return core.ActionResult{}, err
 			}
-			ds.Spec.Template = tpl
-			if _, err := p.client.AppsV1().DaemonSets(ns).Update(ctx, ds, metav1.UpdateOptions{}); err != nil {
+			if _, err := p.mutateDaemonSet(ctx, ns, name, func(ds *appsv1.DaemonSet) error {
+				ds.Spec.Template = *tpl.DeepCopy()
+				return nil
+			}); err != nil {
 				return core.ActionResult{}, err
 			}
 			return core.ActionResult{IdempotencyKey: req.IdempotencyKey + ":undo", Succeeded: true, Summary: fmt.Sprintf("undid rollback on daemonset %s/%s", ns, name), ExecutedAt: now}, nil
+		}
+		if _, err := p.client.AppsV1().DaemonSets(ns).Get(ctx, name, metav1.GetOptions{}); err != nil {
+			return core.ActionResult{}, err
 		}
 
 	case "rollout":
@@ -616,27 +649,34 @@ func (p *Plugin) executeArgoRollout(ctx context.Context, req core.ActionRequest,
 	if dyn == nil {
 		return core.ActionResult{}, fmt.Errorf("dynamic client unavailable for Argo Rollout")
 	}
-	obj, err := dyn.Resource(argoRolloutGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return core.ActionResult{}, err
+	failure := func(stage mutationStage, err error) (core.ActionResult, error) {
+		if stage == stageRead {
+			return core.ActionResult{}, err
+		}
+		return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
 	}
 	switch op {
 	case "rollback":
-		prevRS, err := p.findPreviousRolloutReplicaSet(ctx, ns, name, obj.GetUID())
+		var prevRS *appsv1.ReplicaSet
+		var oldTplBytes []byte
+		stage, err := mutateRollout(ctx, dyn, ns, name, "template", func(obj *unstructured.Unstructured) (any, error) {
+			var err error
+			prevRS, err = p.findPreviousRolloutReplicaSet(ctx, ns, name, obj.GetUID())
+			if err != nil {
+				return nil, err
+			}
+			oldTpl, _, _ := unstructured.NestedMap(obj.Object, "spec", "template")
+			oldTplBytes, err = json.Marshal(oldTpl)
+			if err != nil {
+				return nil, err
+			}
+			newTpl := *prevRS.Spec.Template.DeepCopy()
+			delete(newTpl.Labels, "rollouts-pod-template-hash")
+			delete(newTpl.Labels, "pod-template-hash")
+			return newTpl, nil
+		})
 		if err != nil {
-			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
-		}
-		oldTpl, _, _ := unstructured.NestedMap(obj.Object, "spec", "template")
-		oldTplBytes, _ := json.Marshal(oldTpl)
-		newTpl := *prevRS.Spec.Template.DeepCopy()
-		delete(newTpl.Labels, "rollouts-pod-template-hash")
-		delete(newTpl.Labels, "pod-template-hash")
-		patchBytes, err := json.Marshal(map[string]any{"spec": map[string]any{"template": newTpl}})
-		if err != nil {
-			return core.ActionResult{}, err
-		}
-		if _, err := dyn.Resource(argoRolloutGVR).Namespace(ns).Patch(ctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
-			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+			return failure(stage, err)
 		}
 		return core.ActionResult{
 			IdempotencyKey: req.IdempotencyKey,
@@ -646,11 +686,16 @@ func (p *Plugin) executeArgoRollout(ctx context.Context, req core.ActionRequest,
 			ExecutedAt:     now,
 		}, nil
 	case "restart":
-		patchBytes, _ := json.Marshal(map[string]any{"spec": map[string]any{"restartAt": now.Format(time.RFC3339)}})
-		if _, err := dyn.Resource(argoRolloutGVR).Namespace(ns).Patch(ctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
-			return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: false, Error: err.Error(), ExecutedAt: now}, err
+		stage, err := mutateRollout(ctx, dyn, ns, name, "restartAt", func(*unstructured.Unstructured) (any, error) {
+			return now.Format(time.RFC3339), nil
+		})
+		if err != nil {
+			return failure(stage, err)
 		}
 		return core.ActionResult{IdempotencyKey: req.IdempotencyKey, Succeeded: true, Summary: fmt.Sprintf("restarted Argo Rollout %s/%s", ns, name), ExecutedAt: now}, nil
+	}
+	if _, err := dyn.Resource(argoRolloutGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{}); err != nil {
+		return core.ActionResult{}, err
 	}
 	return core.ActionResult{}, fmt.Errorf("unsupported Argo Rollout action %q", op)
 }
@@ -670,8 +715,9 @@ func (p *Plugin) undoArgoRollout(ctx context.Context, req core.ActionRequest, re
 	if err := json.Unmarshal([]byte(raw), &tpl); err != nil {
 		return core.ActionResult{}, err
 	}
-	patchBytes, _ := json.Marshal(map[string]any{"spec": map[string]any{"template": tpl}})
-	if _, err := dyn.Resource(argoRolloutGVR).Namespace(ns).Patch(ctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
+	if _, err := mutateRollout(ctx, dyn, ns, name, "template", func(*unstructured.Unstructured) (any, error) {
+		return runtime.DeepCopyJSON(tpl), nil
+	}); err != nil {
 		return core.ActionResult{}, err
 	}
 	return core.ActionResult{IdempotencyKey: req.IdempotencyKey + ":undo", Succeeded: true, Summary: fmt.Sprintf("undid rollback on Argo Rollout %s/%s", ns, name), ExecutedAt: now}, nil
@@ -710,18 +756,53 @@ func (p *Plugin) deleteStuckStatefulSetPods(ctx context.Context, ns, stsName str
 	if err != nil {
 		return
 	}
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if !isOwnedByRef(pod.OwnerReferences, stsUID, "StatefulSet", stsName) {
-			continue
-		}
-		if isPodReady(pod) {
-			continue
+	stuck := func(pod *corev1.Pod) bool {
+		if !isOwnedByRef(pod.OwnerReferences, stsUID, "StatefulSet", stsName) || isPodReady(pod) || pod.DeletionTimestamp != nil {
+			return false
 		}
 		if badRev != "" && pod.Labels["controller-revision-hash"] != "" && pod.Labels["controller-revision-hash"] != badRev {
+			return false
+		}
+		return true
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !stuck(pod) {
 			continue
 		}
-		_ = p.client.CoreV1().Pods(ns).Delete(ctx, pod.Name, metav1.DeleteOptions{})
+		name, uid := pod.Name, pod.UID
+		first := true
+		_ = retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+			current := pod
+			if !first {
+				var err error
+				current, err = p.client.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
+				if apierrors.IsNotFound(err) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if current.UID != uid || !stuck(current) {
+					return nil
+				}
+			}
+			first = false
+			var pre metav1.Preconditions
+			if current.UID != "" {
+				u := current.UID
+				pre.UID = &u
+			}
+			if current.ResourceVersion != "" {
+				rv := current.ResourceVersion
+				pre.ResourceVersion = &rv
+			}
+			err := p.client.CoreV1().Pods(ns).Delete(ctx, name, metav1.DeleteOptions{Preconditions: &pre})
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		})
 	}
 }
 

@@ -46,6 +46,8 @@ type PauseToken struct {
 	RestorePatch     map[string]any `json:"restore_patch,omitempty"`
 	RestorePatchType string         `json:"restore_patch_type,omitempty"`
 	AlreadyPaused    bool           `json:"already_paused,omitempty"`
+	UID              string         `json:"uid,omitempty"`
+	PauseShape       map[string]any `json:"pause_shape,omitempty"`
 }
 
 // Engine loads declarative YAML IntegrationAdapters (built-in + user overrides) and executes
@@ -109,22 +111,54 @@ func (e *Engine) PauseIfManaged(ctx context.Context, entity core.Entity) (*Pause
 			RestorePatchType: adapter.Spec.Pause.PatchType,
 		}
 		if hasGetter {
-			liveObj, err := getter.GetObject(ctx, adapter.Spec.OwnerRef.APIVersion, adapter.Spec.OwnerRef.Kind, ns, name)
+			err := retryPatch(ctx, func() (bool, error) {
+				liveObj, err := getter.GetObject(ctx, adapter.Spec.OwnerRef.APIVersion, adapter.Spec.OwnerRef.Kind, ns, name)
+				if err != nil {
+					return false, fmt.Errorf("read %s (%s/%s) before pause: %w", adapter.Metadata.Name, ns, name, err)
+				}
+				if err := checkObjectUID(liveObj, tok.UID, name); err != nil {
+					return false, err
+				}
+				tok.UID, _ = objectMetadata(liveObj)
+				restore, alreadyPaused := buildRestorePatch(liveObj, adapter.Spec.Pause.Patch)
+				if alreadyPaused {
+					tok.AlreadyPaused = true
+					tok.RestorePatch = nil
+					tok.PauseShape = nil
+					return false, nil
+				}
+				tok.AlreadyPaused = false
+				tok.RestorePatch = restore
+				var patchBytes []byte
+				if strings.EqualFold(adapter.Spec.Pause.PatchType, "json") {
+					patchBytes, err = json.Marshal(adapter.Spec.Pause.Patch)
+				} else {
+					patchBytes, err = conditionalMergePatch(liveObj, adapter.Spec.Pause.Patch)
+				}
+				if err != nil {
+					return false, err
+				}
+				if !strings.EqualFold(adapter.Spec.Pause.PatchType, "json") {
+					tok.PauseShape, _ = deepCopyAny(adapter.Spec.Pause.Patch).(map[string]any)
+				}
+				if err := e.patcher.PatchObject(ctx, adapter.Spec.OwnerRef.APIVersion, adapter.Spec.OwnerRef.Kind, ns, name, adapter.Spec.Pause.PatchType, patchBytes); err != nil {
+					return true, fmt.Errorf("pause %s (%s/%s): %w", adapter.Metadata.Name, ns, name, err)
+				}
+				return false, nil
+			})
 			if err != nil {
-				return nil, fmt.Errorf("read %s (%s/%s) before pause: %w", adapter.Metadata.Name, ns, name, err)
+				return nil, err
 			}
-			restore, alreadyPaused := buildRestorePatch(liveObj, adapter.Spec.Pause.Patch)
-			if alreadyPaused {
-				tok.AlreadyPaused = true
-				return tok, nil
-			}
-			tok.RestorePatch = restore
+			return tok, nil
 		}
 		patchBytes, err := json.Marshal(adapter.Spec.Pause.Patch)
 		if err != nil {
 			return nil, err
 		}
-		if err := e.patcher.PatchObject(ctx, adapter.Spec.OwnerRef.APIVersion, adapter.Spec.OwnerRef.Kind, ns, name, adapter.Spec.Pause.PatchType, patchBytes); err != nil {
+		err = retryPatch(ctx, func() (bool, error) {
+			return true, e.patcher.PatchObject(ctx, adapter.Spec.OwnerRef.APIVersion, adapter.Spec.OwnerRef.Kind, ns, name, adapter.Spec.Pause.PatchType, patchBytes)
+		})
+		if err != nil {
 			return nil, fmt.Errorf("pause %s (%s/%s): %w", adapter.Metadata.Name, ns, name, err)
 		}
 		return tok, nil
@@ -182,27 +216,63 @@ func (e *Engine) Resume(ctx context.Context, tok *PauseToken) error {
 	if tok == nil || e.patcher == nil || tok.AlreadyPaused {
 		return nil
 	}
-	if len(tok.RestorePatch) > 0 {
-		patchBytes, err := json.Marshal(tok.RestorePatch)
-		if err != nil {
-			return err
-		}
-		pt := tok.RestorePatchType
+	restore := tok.RestorePatch
+	pt := tok.RestorePatchType
+	recorded := len(restore) > 0
+	if recorded {
 		if pt == "" {
 			pt = "merge"
 		}
-		return e.patcher.PatchObject(ctx, tok.APIVersion, tok.Kind, tok.Namespace, tok.Name, pt, patchBytes)
-	}
-	for _, a := range e.adapters {
-		if a.Metadata.Name == tok.AdapterName && a.Spec.Resume != nil {
-			patchBytes, err := json.Marshal(a.Spec.Resume.Patch)
-			if err != nil {
-				return err
+	} else {
+		found := false
+		for _, a := range e.adapters {
+			if a.Metadata.Name == tok.AdapterName && a.Spec.Resume != nil {
+				restore = a.Spec.Resume.Patch
+				pt = a.Spec.Resume.PatchType
+				found = true
+				break
 			}
-			return e.patcher.PatchObject(ctx, tok.APIVersion, tok.Kind, tok.Namespace, tok.Name, a.Spec.Resume.PatchType, patchBytes)
+		}
+		if !found {
+			return nil
 		}
 	}
-	return nil
+
+	getter, hasGetter := e.patcher.(ObjectGetter)
+	uid := tok.UID
+	return retryPatch(ctx, func() (bool, error) {
+		patchType := pt
+		var patchBytes []byte
+		var err error
+		if hasGetter {
+			liveObj, getErr := getter.GetObject(ctx, tok.APIVersion, tok.Kind, tok.Namespace, tok.Name)
+			if getErr != nil {
+				return false, fmt.Errorf("read %s (%s/%s) before resume: %w", tok.AdapterName, tok.Namespace, tok.Name, getErr)
+			}
+			if err := checkObjectUID(liveObj, uid, tok.Name); err != nil {
+				return false, err
+			}
+			uid, _ = objectMetadata(liveObj)
+			switch {
+			case recorded && len(tok.PauseShape) > 0:
+				patchBytes, err = exactRestorePatch(liveObj, restore, tok.PauseShape)
+				patchType = "json"
+				if err == nil && len(patchBytes) == 0 {
+					return false, nil
+				}
+			case strings.EqualFold(pt, "json"):
+				patchBytes, err = json.Marshal(restore)
+			default:
+				patchBytes, err = conditionalMergePatch(liveObj, restore)
+			}
+		} else {
+			patchBytes, err = json.Marshal(restore)
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, e.patcher.PatchObject(ctx, tok.APIVersion, tok.Kind, tok.Namespace, tok.Name, patchType, patchBytes)
+	})
 }
 
 // buildRestorePatch snapshots the exact values in currentObj for every leaf mutated by pausePatch.
