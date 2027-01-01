@@ -315,7 +315,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				logsWithFeedback = errorLogs + "\n\nPrevious Judge rejection feedback (fix this in your next attempt):\n" + feedback
 			}
 
-			recentDiff, triggerSummary := extractRecentDeployDiff(ctx, baseDir, inc, x.job.PreviousImages)
+			recentDiff, triggerSummary, lastGoodRev := extractRecentDeployDiff(ctx, baseDir, inc, x.job.PreviousImages)
 			fixReq := fixagent.FixRequest{
 				IncidentID:           inc.ID,
 				WorkspaceDir:         agentDir,
@@ -324,6 +324,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				ErrorSignature:       errSig,
 				TriggerChangeSummary: triggerSummary,
 				RecentDeployDiff:     recentDiff,
+				LastGoodRevision:     lastGoodRev,
 				FrozenTestFiles:      frozenTestSet,
 			}
 			if frozenRecipe != nil && frozenRecipe.Verified && len(frozenRecipe.TestCommand) > 0 {
@@ -364,13 +365,14 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 			}
 
 			jdg, jErr := fp.judge.Evaluate(ctx, judge.EvalRequest{
-				IncidentID:     inc.ID,
-				RepoKey:        src.RepoURL,
-				BaseRepoDir:    baseDir,
-				Proposal:       prop,
-				ErrorSignature: errSig,
-				Recipe:         frozenRecipe,
-				Timeout:        2 * time.Minute,
+				IncidentID:       inc.ID,
+				RepoKey:          src.RepoURL,
+				BaseRepoDir:      baseDir,
+				Proposal:         prop,
+				ErrorSignature:   errSig,
+				Recipe:           frozenRecipe,
+				Timeout:          2 * time.Minute,
+				LastGoodRevision: lastGoodRev,
 			})
 			if jErr != nil {
 				if errors.As(jErr, &exhaustedErr) {
@@ -752,7 +754,7 @@ func (fp *FixPipeline) recordBudgetExceeded(ctx context.Context, inc core.Incide
 
 // extractRecentDeployDiff extracts the git diff between the last known good revision and HEAD
 // when change tracking / blame identified a trigger change or previous image.
-func extractRecentDeployDiff(ctx context.Context, baseDir string, inc core.Incident, prevImages string) (string, string) {
+func extractRecentDeployDiff(ctx context.Context, baseDir string, inc core.Incident, prevImages string) (string, string, string) {
 	var triggerSummary string
 	var candidates []string
 	hasTrigger := false
@@ -780,7 +782,7 @@ func extractRecentDeployDiff(ctx context.Context, baseDir string, inc core.Incid
 
 	headOut, err := exec.CommandContext(ctx, "git", "-C", baseDir, "rev-parse", "HEAD").Output()
 	if err != nil {
-		return "", triggerSummary
+		return "", triggerSummary, ""
 	}
 	headSHA := strings.TrimSpace(string(headOut))
 
@@ -791,7 +793,7 @@ func extractRecentDeployDiff(ctx context.Context, baseDir string, inc core.Incid
 			if dErr == nil && len(strings.TrimSpace(string(diffOut))) > 0 {
 				var b strings.Builder
 				fmt.Fprintf(&b, "Commits (%s..%s):\n%s\nDiff:\n%s", prevSHA[:minInt(8, len(prevSHA))], headSHA[:minInt(8, len(headSHA))], strings.TrimSpace(string(logOut)), string(diffOut))
-				return b.String(), triggerSummary
+				return b.String(), triggerSummary, prevSHA
 			}
 		}
 	}
@@ -799,10 +801,14 @@ func extractRecentDeployDiff(ctx context.Context, baseDir string, inc core.Incid
 	if hasTrigger {
 		showOut, sErr := exec.CommandContext(ctx, "git", "-C", baseDir, "show", "--stat", "-p", "HEAD").Output()
 		if sErr == nil && len(strings.TrimSpace(string(showOut))) > 0 {
-			return string(showOut), triggerSummary
+			parent := ""
+			if pOut, pErr := exec.CommandContext(ctx, "git", "-C", baseDir, "rev-parse", "--verify", "HEAD^").Output(); pErr == nil {
+				parent = strings.TrimSpace(string(pOut))
+			}
+			return string(showOut), triggerSummary, parent
 		}
 	}
-	return "", triggerSummary
+	return "", triggerSummary, ""
 }
 
 func imageTagRef(img string) string {

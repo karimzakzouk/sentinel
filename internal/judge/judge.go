@@ -33,6 +33,9 @@ type EvalRequest struct {
 	Recipe         *discovery.FrozenRecipe // optional pre-discovered frozen recipe
 	TestCommand    []string                // optional explicit override (primarily for tests)
 	Timeout        time.Duration
+	// LastGoodRevision is the last known good revision from change tracking, when available.
+	// A reproduction test that fails there is asserting the broken behavior rather than healthy behavior.
+	LastGoodRevision string
 }
 
 // Judgment is the independent Judge's verdict and honest VerificationTier.
@@ -272,6 +275,37 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	}
 	if req.ErrorSignature != "" && !SignatureMatchesOutput(baseOut, req.ErrorSignature) {
 		return reject(fmt.Sprintf("base commit failure did not match incident error signature %q", req.ErrorSignature), baseOut, "")
+	}
+
+	// When change tracking identified a last known good revision, the reproduction
+	// must pass there. Otherwise a test that expects the incident error can fail on
+	// base only because the error text differs, then pass after a patch that merely
+	// rewrites that error text while leaving the defect in place.
+	if strings.TrimSpace(req.LastGoodRevision) != "" {
+		runner := func(rCtx context.Context, wsDir string) (fixagent.TestRunResult, error) {
+			res, rErr := j.sandbox.Run(rCtx, core.SandboxRunRequest{
+				RunID:         req.IncidentID + "-lastgood",
+				RepoDir:       wsDir,
+				Image:         recipe.SandboxImage,
+				Command:       recipe.TestCommand,
+				Env:           recipe.Env,
+				Timeout:       req.Timeout,
+				NetworkEgress: false,
+			})
+			if rErr != nil {
+				return fixagent.TestRunResult{}, rErr
+			}
+			out := res.Stdout + "\n" + res.Stderr
+			cnt, ok := discovery.ParseTestCount(out)
+			return fixagent.TestRunResult{ExitCode: res.ExitCode, Output: out, TestCount: cnt, CountOK: ok}, nil
+		}
+		lg, lgErr := fixagent.CheckReproOnLastGood(ctx, req.BaseRepoDir, req.LastGoodRevision, reproClean, req.Proposal.ReproTestContent, runner)
+		if lgErr != nil {
+			return Judgment{}, lgErr
+		}
+		if lg.Checked && !lg.Passed && !lg.Inconclusive {
+			return reject("reproduction test fails on the last known good revision, so it does not assert healthy behavior", baseOut, lg.Output)
+		}
 	}
 
 	// 8. Differential Step B: Apply CodePatch -> verify frozen tests untouched -> MUST PASS with >= BaselineTestCount tests.

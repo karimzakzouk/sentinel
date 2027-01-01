@@ -44,6 +44,7 @@ type FixRequest struct {
 	ErrorSignature       string
 	TriggerChangeSummary string // optional blamed change summary from change tracking
 	RecentDeployDiff     string // optional git diff between previous good revision and buggy commit
+	LastGoodRevision     string // optional last known good revision; repro must pass there when set
 
 	// Optional sandbox-backed two-phase harness fields (populated by FixPipeline when a
 	// verified FrozenRecipe exists; nil/empty falls back to single-phase proposal mode).
@@ -325,6 +326,24 @@ func (a *Agent) runReproPhase(ctx context.Context, absWS string, req FixRequest,
 					log.Printf("fixagent[%s] repro step=%d wrong failure on base (%s)", req.IncidentID, step+1, normPath)
 					msgs = append(msgs, llm.Message{Role: llm.RoleTool, ToolCallID: tc.ID, Content: feedback})
 					continue
+				}
+
+				if strings.TrimSpace(req.LastGoodRevision) != "" && req.TestRunner != nil {
+					lg, lgErr := CheckReproOnLastGood(ctx, absWS, req.LastGoodRevision, normPath, content, req.TestRunner)
+					if lgErr != nil {
+						log.Printf("fixagent[%s] last-good repro check error: %v", req.IncidentID, lgErr)
+					} else if lg.Checked && !lg.Passed && !lg.Inconclusive {
+						lastFailure = "reproduction test failed on the last known good revision"
+						feedback := fmt.Sprintf(
+							"error: submit_repro_test validation failed: your test fails on the unpatched base commit, but it also FAILS on the last known good revision %s. "+
+								"A valid reproduction test must assert the EXPECTED HEALTHY behavior, so it passes on the last known good revision and fails only on the buggy base commit. "+
+								"Do not write a test that expects the incident error to occur.\nLast-good output:\n%s",
+							req.LastGoodRevision, tailOutput(lg.Output, 2500),
+						)
+						log.Printf("fixagent[%s] repro step=%d failed on last good revision (%s)", req.IncidentID, step+1, normPath)
+						msgs = append(msgs, llm.Message{Role: llm.RoleTool, ToolCallID: tc.ID, Content: feedback})
+						continue
+					}
 				}
 
 				log.Printf("fixagent[%s] repro phase verified & frozen at %s in %d steps", req.IncidentID, normPath, step+1)

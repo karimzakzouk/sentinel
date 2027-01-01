@@ -140,6 +140,11 @@ func TestBenchFix_PolyglotReliability(t *testing.T) {
 		},
 	}
 
+	for name, spec := range allSpecs {
+		spec.IncludeBlame = true
+		allSpecs[name] = spec
+	}
+
 	selected := []string{"go", "py", "ts"}
 	if s := strings.TrimSpace(os.Getenv("BENCH_FIXTURES")); s != "" {
 		selected = strings.Split(s, ",")
@@ -239,13 +244,13 @@ func runOneFixture(t *testing.T, spec fixtureSpec, v2SHA, errorLogs string, runI
 	budget := llm.NewBudgetTracker(120000, 0.10)
 	llmCli := llm.NewHTTPClient(config.LLMConfig{
 		Endpoints: []config.LLMEndpointConfig{{
-			Name:                  "bench-endpoint",
-			Protocol:              "openai",
-			BaseURL:               baseURL,
-			Model:                 model,
-			APIKeyEnv:             apiKeyEnv,
-			PromptPricePer1M:      &promptPrice,
-			CompletionPricePer1M:  &compPrice,
+			Name:                   "bench-endpoint",
+			Protocol:               "openai",
+			BaseURL:                baseURL,
+			Model:                  model,
+			APIKeyEnv:              apiKeyEnv,
+			PromptPricePer1M:       &promptPrice,
+			CompletionPricePer1M:   &compPrice,
 			CachedPromptPricePer1M: &cachedPrice,
 		}},
 	}, budget)

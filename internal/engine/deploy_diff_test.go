@@ -48,7 +48,7 @@ func TestExtractRecentDeployDiff(t *testing.T) {
 			},
 		},
 	}
-	diff, summary := extractRecentDeployDiff(context.Background(), dir, inc, "")
+	diff, summary, _ := extractRecentDeployDiff(context.Background(), dir, inc, "")
 	if summary != "Rollout v1 -> v2" {
 		t.Fatalf("unexpected summary %q", summary)
 	}
