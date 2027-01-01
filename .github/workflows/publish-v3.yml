@@ -25,18 +25,20 @@ env:
   VERSION_TAG: 3.0.0-alpha
 
 jobs:
-  publish:
-    name: Publish image and OCI chart to GHCR
-    runs-on: ubuntu-latest
+  build-image:
+    name: Build image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    outputs:
-      image_tag: ${{ steps.tags.outputs.sha_tag }}
-      chart_version: ${{ steps.chart.outputs.chart_version }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - id: tags
-        run: echo "sha_tag=sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -44,17 +46,52 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push multi-arch image
+      - name: Build and push ${{ matrix.arch }} image by digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ env.VERSION_TAG }}
-            ${{ env.IMAGE }}:sha-${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+      - name: Save digest
+        run: |
+          mkdir -p /tmp/digests
+          echo "${{ steps.build.outputs.digest }}" > "/tmp/digests/${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish multi-arch manifest and OCI chart to GHCR
+    needs: build-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      image_tag: sha-${{ github.sha }}
+      chart_version: ${{ steps.chart.outputs.chart_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: /tmp/digests
+          merge-multiple: true
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create and push multi-arch manifest
+        run: |
+          ls -l /tmp/digests
+          docker buildx imagetools create             -t "${IMAGE}:${VERSION_TAG}"             -t "${IMAGE}:sha-${GITHUB_SHA}"             "${IMAGE}@$(cat /tmp/digests/amd64)"             "${IMAGE}@$(cat /tmp/digests/arm64)"
+          docker buildx imagetools inspect "${IMAGE}:sha-${GITHUB_SHA}"
       - uses: azure/setup-helm@v4
       - name: Package chart pinned to this commit's image
         id: chart
@@ -68,7 +105,6 @@ jobs:
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u ${{ github.actor }} --password-stdin
           cv="${{ steps.chart.outputs.chart_version }}"
-          # pin image tag inside the packaged chart to the immutable commit image
           mkdir -p dist/unpacked && tar xzf "dist/sentinel-$cv.tgz" -C dist/unpacked
           sed -i "s/^  tag: .*/  tag: sha-${GITHUB_SHA}/" dist/unpacked/sentinel/values.yaml
           grep -n '^  tag:' dist/unpacked/sentinel/values.yaml
