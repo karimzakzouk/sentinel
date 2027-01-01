@@ -121,10 +121,20 @@ func (b *BudgetTracker) Check() error {
 }
 
 func (b *BudgetTracker) Record(u Usage) Usage {
+	return b.RecordWithPricing(u, 0, 0, false)
+}
+
+// RecordWithPricing records token usage using dynamically discovered per-1M pricing when
+// hasDiscoveredPricing is true (including $0.00 for free models), falling back to default pricing otherwise.
+func (b *BudgetTracker) RecordWithPricing(u Usage, priceInPer1M, priceOutPer1M float64, hasDiscoveredPricing bool) Usage {
 	if b == nil {
 		return u
 	}
-	cost := (float64(u.PromptTokens)/1e6)*b.priceInPer1M + (float64(u.CompletionTokens)/1e6)*b.priceOutPer1M
+	inP, outP := b.priceInPer1M, b.priceOutPer1M
+	if hasDiscoveredPricing {
+		inP, outP = priceInPer1M, priceOutPer1M
+	}
+	cost := (float64(u.PromptTokens)/1e6)*inP + (float64(u.CompletionTokens)/1e6)*outP
 	u.EstimatedUSD = cost
 	b.mu.Lock()
 	b.usedTokens += u.PromptTokens + u.CompletionTokens
@@ -169,6 +179,7 @@ type endpointState struct {
 	httpClient    *http.Client
 	cooldownUntil time.Time
 	lastErr       string
+	caps          *ModelCapabilities
 }
 
 // HTTPClient is an ordered multi-endpoint LLM router that dispatches via pluggable ProtocolAdapters,
@@ -249,6 +260,38 @@ func (c *HTTPClient) WithMaxInCallWait(d time.Duration) *HTTPClient {
 	return c
 }
 
+// DiscoverCapabilities queries each configured endpoint's /models API to learn
+// context window size, tool-calling support, and live token pricing.
+func (c *HTTPClient) DiscoverCapabilities(ctx context.Context) map[string]ModelCapabilities {
+	out := make(map[string]ModelCapabilities, len(c.endpoints))
+	for _, ep := range c.endpoints {
+		if ep.cfg.APIKeyEnv != "" && ep.apiKey == "" {
+			continue
+		}
+		if caps, ok := DiscoverEndpointCapabilities(ctx, ep.cfg, ep.apiKey, ep.httpClient); ok {
+			capsCopy := caps
+			c.mu.Lock()
+			ep.caps = &capsCopy
+			c.mu.Unlock()
+			out[ep.cfg.Name] = capsCopy
+		}
+	}
+	return out
+}
+
+// Capabilities returns the currently discovered capabilities keyed by endpoint name.
+func (c *HTTPClient) Capabilities() map[string]ModelCapabilities {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]ModelCapabilities, len(c.endpoints))
+	for _, ep := range c.endpoints {
+		if ep.caps != nil {
+			out[ep.cfg.Name] = *ep.caps
+		}
+	}
+	return out
+}
+
 func (c *HTTPClient) LastUsed() (endpoint, model string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -307,7 +350,13 @@ func (c *HTTPClient) chatOnce(ctx context.Context, req ChatRequest) (ChatRespons
 		c.mu.Lock()
 		cd := ep.cooldownUntil
 		lastErr := ep.lastErr
+		caps := ep.caps
 		c.mu.Unlock()
+
+		if len(req.Tools) > 0 && caps != nil && caps.SupportsTools != nil && !*caps.SupportsTools {
+			exhaustedReasons = append(exhaustedReasons, fmt.Sprintf("%s: model %s does not support tool calling", ep.cfg.Name, ep.cfg.Model))
+			continue
+		}
 
 		if now.Before(cd) {
 			exhaustedReasons = append(exhaustedReasons, fmt.Sprintf("%s: in cooldown until %s (%s)", ep.cfg.Name, cd.UTC().Format(time.RFC3339), lastErr))
@@ -346,7 +395,7 @@ func (c *HTTPClient) chatOnce(ctx context.Context, req ChatRequest) (ChatRespons
 			c.lastModel = epReq.Model
 			c.mu.Unlock()
 
-			resp.Usage = c.recordUsage(ctx, resp.Usage)
+			resp.Usage = c.recordUsageWithCaps(ctx, resp.Usage, caps)
 			resp.Endpoint = ep.cfg.Name
 			resp.Model = epReq.Model
 			return resp, nil
@@ -523,6 +572,25 @@ func (c *HTTPClient) checkBudgets(ctx context.Context) error {
 		return err
 	}
 	return c.daily.Check(ctx)
+}
+
+func (c *HTTPClient) recordUsageWithCaps(ctx context.Context, u Usage, caps *ModelCapabilities) Usage {
+	hasPricing := caps != nil && caps.PricingDiscovered
+	inP, outP := 0.0, 0.0
+	if hasPricing {
+		inP, outP = caps.PromptPricePer1M, caps.ComplPricePer1M
+	}
+	if b := BudgetFromContext(ctx); b != nil {
+		u = b.RecordWithPricing(u, inP, outP, hasPricing)
+	} else if c.budget != nil {
+		u = c.budget.RecordWithPricing(u, inP, outP, hasPricing)
+	} else if hasPricing {
+		u.EstimatedUSD = (float64(u.PromptTokens)/1e6)*inP + (float64(u.CompletionTokens)/1e6)*outP
+	}
+	if c.daily != nil {
+		_ = c.daily.Record(ctx, u)
+	}
+	return u
 }
 
 func (c *HTTPClient) recordUsage(ctx context.Context, u Usage) Usage {
