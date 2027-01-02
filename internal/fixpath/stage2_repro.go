@@ -34,7 +34,6 @@ type ReproStageRequest struct {
 	SkipPatterns                  []string
 	LastGoodRevision              string
 	SandboxImage                  string
-	InitialFeedback               string
 	MaxAttempts                   int
 	TestRunner                    fixagent.TestRunner
 	CorrespondenceCheck           func(ctx context.Context, output string) failureid.CorrespondenceResult
@@ -68,7 +67,7 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 	}
 
 	basePrompt := buildStage2Prompt(req)
-	lastFeedback := strings.TrimSpace(req.InitialFeedback)
+	lastFeedback := ""
 	lastReason := "no valid reproduction test produced"
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -460,28 +459,12 @@ func buildStage2Prompt(req ReproStageRequest) string {
 			fmt.Fprintf(&b, "Workspace src/ entries: %s\n", strings.Join(names, ", "))
 		}
 	}
-	if req.RepoMap != nil {
-		var rootFiles []string
-		for _, f := range req.RepoMap.Files {
-			if !strings.Contains(f, "/") {
-				rootFiles = append(rootFiles, f)
-			}
-		}
-		if len(rootFiles) > 0 {
-			if len(rootFiles) > 16 {
-				rootFiles = rootFiles[:16]
-			}
-			fmt.Fprintf(&b, "\nRepository Root Files Present: %s\n", strings.Join(rootFiles, ", "))
-		}
-	}
 	if len(req.DiscoveredTestFiles) > 0 {
 		limit := len(req.DiscoveredTestFiles)
 		if limit > 8 {
 			limit = 8
 		}
 		fmt.Fprintf(&b, "\nExisting Test Files (place your new test alongside these): %s\n", strings.Join(req.DiscoveredTestFiles[:limit], ", "))
-	} else {
-		b.WriteString("\nExisting Test Files: none (0 existing tests — verify from the root config files above what file extension/syntax the test runner natively executes without extra transform configs).\n")
 	}
 
 	b.WriteString("\nWrite ONE new reproduction test file that exercises the real production code, fails on base with the incident failure, and will pass once the bug is fixed.\n")

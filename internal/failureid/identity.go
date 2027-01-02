@@ -725,44 +725,24 @@ func stripTestIdentifiers(output string) string {
 }
 
 var (
-	// Boundary separating test-runner failure assertions from captured stdout/stderr/log output.
-	reCapturedLogBoundary = regexp.MustCompile(`(?im)^[-=_]{3,}\s*Captured\s+(?:log|stdout|stderr)`)
-	// Structural evidence of a value/state assertion mismatch (comparing observed vs expected value).
-	reStructuralValueMismatch = regexp.MustCompile(`(?i)(?:==|!=|===|!==|\bgot\s*[:=]|\bactual\s*[:=]|\breceived\s*[:=]|\bleft\s*[:=]|\bright\s*[:=]|\bbut\s+was\b|\bto\s+equal\b|\bto\s+be\s+(?:true|false|null|nil|none|\d|["']))`)
-	// Structural evidence of an uncaught runtime crash/stack-trace in the failure section itself
-	// (no exception class-name lists, no runner-specific "did not raise" phrase lists).
-	reStructuralRuntimeCrash = regexp.MustCompile(`(?i)(?:Traceback \(most recent call last\)|File "[^"]+", line \d+|\bat\s+[A-Za-z0-9_.$]+\([A-Za-z0-9_]+\.java:\d+\)|panicked at|segmentation fault|fatal error|SIGSEGV|nil pointer dereference)`)
+	// Language-neutral test-runner output patterns indicating the unpatched base test failed
+	// SOLELY because no exception/error/panic was raised. Such a test's pass condition is
+	// "an exception must occur" rather than proving the incident's bad outcome is resolved.
+	reBaseOutputDidNotRaise = regexp.MustCompile(`(?im)(?:\bdid\s+not\s+(?:raise|throw|panic)\b|\bnothing\s+was\s+(?:raised|thrown)\b|expected\s+exception[^\n]*was\s+not\s+(?:raised|thrown))`)
 	// Lines in runtime output that represent an error, fatal log, uncaught exception, or crash.
 	reOutputErrorLine = regexp.MustCompile(`(?i)(?:\b(?:ERROR|FATAL|CRITICAL|PANIC|EXCEPTION|TRACEBACK|UNHANDLED)\b|panicked at|segmentation fault|fatal error|maxretriesexceeded)`)
 )
 
-// BaseFailureIsInvertedOracle checks ONLY the structural anatomy of the observed base test
-// failure (no source regex, no class-name list, no runner-specific "did not raise" phrase list).
-// In any language/framework, a legitimate failing test on base fails in one of two ways:
-//   1. An uncaught runtime crash/exception in the failure section itself, OR
-//   2. A value/state assertion mismatch comparing observed vs expected values (==, !=, got/actual/received).
-// If the failure section (excluding captured log/stdout footers) contains NEITHER an uncaught
-// runtime crash NOR a value/state comparison mismatch, the test failed without observing a
-// concrete bad outcome (e.g. an inverted "expected exception was absent" oracle).
+// BaseFailureIsInvertedOracle checks ONLY observed runtime test-runner output (never test
+// source text or exception class-name tables). If the unpatched base run failed solely because
+// no exception/error/panic was raised, the test is an inverted oracle that passes as soon as
+// any exception is thrown without proving the incident's observed bad outcome is resolved.
 func BaseFailureIsInvertedOracle(baseOutput string) (bool, string) {
-	cleaned := strings.TrimSpace(stripTestIdentifiers(baseOutput))
-	if cleaned == "" {
-		return false, ""
+	cleaned := stripTestIdentifiers(baseOutput)
+	if m := reBaseOutputDidNotRaise.FindString(cleaned); m != "" {
+		return true, fmt.Sprintf("inverted oracle: base test failed only because nothing was raised/thrown (%s)", truncateStr(strings.TrimSpace(m), 120))
 	}
-	failureSection := cleaned
-	if loc := reCapturedLogBoundary.FindStringIndex(cleaned); loc != nil {
-		failureSection = strings.TrimSpace(cleaned[:loc[0]])
-	}
-	if failureSection == "" {
-		return false, ""
-	}
-	if reStructuralRuntimeCrash.MatchString(failureSection) {
-		return false, ""
-	}
-	if reStructuralValueMismatch.MatchString(failureSection) {
-		return false, ""
-	}
-	return true, "structural inverted oracle: base failure section exhibits neither an uncaught runtime crash nor a value/state assertion mismatch"
+	return false, ""
 }
 
 // PatchedOutputStillExhibitsIncident performs a differential behavioral check on observed

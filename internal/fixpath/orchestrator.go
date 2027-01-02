@@ -270,7 +270,7 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 		NumCandidates:        k,
 		MaxRetries:           2,
 		TestRunner:           stage3Runner,
-		MaxTestFeedbackIters: 3,
+		MaxTestFeedbackIters: 2,
 	})
 	out.Funnel.Stage3CandidatesGenerated = len(cands)
 	out.Funnel.Stage3SyntaxValid = len(cands)
@@ -316,98 +316,6 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 		out.Funnel.Stage4Reason = vErr.Error()
 		out.RCA = buildStructuredRCA(VerifyRequest{Localization: loc, Rollback: out.Rollback, Funnel: &out.Funnel}, []string{vErr.Error()})
 		return out, vErr
-	}
-
-	// If Stage 2 used a model-generated repro and 0/K Stage 3 candidates could make the patched
-	// test suite pass, the repro's expected post-fix behavior may contradict existing tests or
-	// framework semantics. Run ONE bounded Stage 2->3->4 re-attempt with the failure evidence.
-	if vRes.Selected == nil && vRes.MechanicallyPass == 0 && detRepro == nil &&
-		req.TestRunner != nil && req.FrozenRecipe != nil && req.FrozenRecipe.Verified && ctx.Err() == nil {
-		var s4Reasons []string
-		for _, ev := range vRes.Evaluated {
-			if len(ev.Judgment.Reasons) > 0 {
-				s4Reasons = append(s4Reasons, strings.Join(ev.Judgment.Reasons, "; "))
-			}
-		}
-		reproFeedback := fmt.Sprintf(
-			"All %d repair candidates failed the patched test suite against your previous reproduction test (%s). Failure summary: %s. "+
-				"Verify that your reproduction test's expected post-fix behavior is consistent with the repository's existing tests and runtime framework semantics, then write a corrected reproduction test.",
-			len(cands), reproPath, strings.Join(s4Reasons, " | "),
-		)
-		if len(reproFeedback) > 1500 {
-			reproFeedback = reproFeedback[:1500]
-		}
-		retryRepro, _, retryErr := GenerateIsolatedRepro(ctx, prov, ReproStageRequest{
-			WorkspaceDir:                  req.BaseRepoDir,
-			RepoMap:                       rm,
-			Localization:                  loc,
-			FailureIdentity:               req.FailureIdentity,
-			CrashVitals:                   crashVitals,
-			LogTail:                       logTail,
-			TestCommand:                   req.FrozenRecipe.TestCommand,
-			BaselineTestCount:             req.FrozenRecipe.BaselineTestCount,
-			FrozenTestFiles:               req.FrozenTestFiles,
-			DiscoveredTestFiles:           req.FrozenRecipe.DiscoveredTestFiles,
-			SkipPatterns:                  req.FrozenRecipe.SkipPatterns,
-			SandboxImage:                  req.FrozenRecipe.SandboxImage,
-			DependencySummary:             req.FrozenRecipe.DependencySummary,
-			InitialFeedback:               reproFeedback,
-			MaxAttempts:                   2,
-			TestRunner:                    req.TestRunner,
-			LastGoodRevision:              req.LastGoodRevision,
-			CorrespondenceCheckWithSource: req.CorrespondenceCheckWithSource,
-			OnReproAttempt:                req.OnReproAttempt,
-		})
-		if retryErr == nil && retryRepro != nil {
-			reproPath = retryRepro.Path
-			reproContent = retryRepro.Content
-			reproBaseOut = retryRepro.BaseOutput
-			out.Funnel.Stage2ReproPath = reproPath
-			retryCands, _, rcErr := GenerateCandidates(ctx, prov, RepairRequest{
-				IncidentID:           req.Incident.ID,
-				BaseRepoDir:          req.BaseRepoDir,
-				RepoMap:              rm,
-				Localization:         loc,
-				CrashVitals:          crashVitals,
-				LogTail:              logTail,
-				RecentDeployDiff:     req.RecentDeployDiff,
-				ReproPath:            reproPath,
-				ReproContent:         reproContent,
-				ReproBaseOutput:      reproBaseOut,
-				FrozenTestFiles:      req.FrozenTestFiles,
-				SkipPatterns:         skipPatterns,
-				NumCandidates:        k,
-				MaxRetries:           2,
-				TestRunner:           stage3Runner,
-				MaxTestFeedbackIters: 3,
-			})
-			if rcErr == nil && len(retryCands) > 0 {
-				retryVRes, rvErr := VerifyAndSelect(ctx, prov, jdg, VerifyRequest{
-					IncidentID:        req.Incident.ID,
-					RepoKey:           req.RepoURL,
-					BaseRepoDir:       req.BaseRepoDir,
-					ErrorSignature:    req.ErrorSignature,
-					FailureIdentity:   &failIDCopy,
-					IncidentEvidence:  req.IncidentEvidence,
-					Recipe:            req.FrozenRecipe,
-					Timeout:           req.Timeout,
-					LastGoodRevision:  req.LastGoodRevision,
-					Localization:      loc,
-					ReproPath:         reproPath,
-					ReproContent:      reproContent,
-					ReplayCommand:     replayCmd,
-					Candidates:        retryCands,
-					Rollback:          out.Rollback,
-					Funnel:            &out.Funnel,
-					OnBaseReproRecord: req.OnReproAttempt,
-				})
-				if rvErr == nil {
-					vRes = retryVRes
-					out.Funnel.Stage4MechanicallyPassed = vRes.MechanicallyPass
-					out.Funnel.Stage4CriticVetoed = vRes.CriticVetoed
-				}
-			}
-		}
 	}
 
 	if vRes.Selected != nil {
