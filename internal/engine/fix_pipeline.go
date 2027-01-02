@@ -189,6 +189,12 @@ func (fp *FixPipeline) Run(ctx context.Context, inc core.Incident, buggyEntity c
 func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolver.ResolvedSource) {
 	inc := x.job.Incident
 	errorLogs := x.job.ErrorLogs
+	// The job carries the incident as it was when the fix was enqueued. Later signals (for
+	// example eBPF HTTP error-rate samples carrying method/route) are merged into the stored
+	// incident afterwards, so reload the latest stored copy before Stage 0 reads the signals.
+	if latest, err := fp.store.GetIncident(context.WithoutCancel(ctx), inc.ID); err == nil && len(latest.Signals) >= len(inc.Signals) {
+		inc = latest
+	}
 	if x.resumed {
 		incCopy := inc
 		if latest, err := fp.store.GetIncident(context.WithoutCancel(ctx), inc.ID); err == nil {

@@ -625,7 +625,10 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 	}
 
 	// Discover test files from optional list_command, runner-native listing, or runner output.
-	discoveredFiles := extractTestFilesFromOutput(baseRepoDir, out)
+	// Runner output also names production sources (e.g. cargo test --verbose prints src/main.rs),
+	// so keep only paths that are test files by location or name; otherwise the Judge would
+	// freeze production files and reject legitimate fixes to them.
+	discoveredFiles := filterTestFilePaths(extractTestFilesFromOutput(baseRepoDir, out))
 	if len(cand.ListCommand) == 0 && len(cand.TestCommand) > 0 && cand.TestCommand[0] == "go" {
 		if lRes, lErr := d.sandbox.Run(ctx, core.SandboxRunRequest{
 			RunID:         runID + "-golist",
@@ -637,7 +640,7 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 			Timeout:       30 * time.Second,
 			NetworkEgress: false,
 		}); lErr == nil && lRes.ExitCode == 0 {
-			discoveredFiles = mergeUnique(discoveredFiles, parseGoListTestFiles(baseRepoDir, lRes.Stdout))
+			discoveredFiles = mergeUnique(discoveredFiles, filterTestFilePaths(parseGoListTestFiles(baseRepoDir, lRes.Stdout)))
 		}
 	}
 	if len(cand.ListCommand) > 0 {
@@ -651,7 +654,7 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 			Timeout:       30 * time.Second,
 			NetworkEgress: false,
 		}); lErr == nil && lRes.ExitCode == 0 {
-			discoveredFiles = mergeUnique(discoveredFiles, extractTestFilesFromOutput(baseRepoDir, lRes.Stdout))
+			discoveredFiles = mergeUnique(discoveredFiles, filterTestFilePaths(extractTestFilesFromOutput(baseRepoDir, lRes.Stdout)))
 		}
 	}
 	return true, count, discoveredFiles, "", passedSetup
@@ -1556,4 +1559,14 @@ func runtimeSpecFromClusterOrRepo(repoDir string, clusterCtx *ClusterDependencyC
 		return clusterCtx.Runtime
 	}
 	return ExtractWorkloadRuntimeFromRepoManifests(repoDir)
+}
+
+func filterTestFilePaths(paths []string) []string {
+	var out []string
+	for _, p := range paths {
+		if looksLikeTestFilePath(p) {
+			out = append(out, p)
+		}
+	}
+	return out
 }

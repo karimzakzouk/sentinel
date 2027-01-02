@@ -140,46 +140,42 @@ func methodTakesBody(method string) bool {
 }
 
 // ExtractFailingRequest extracts a deterministic HTTP request from eBPF signal labels,
-// synthetic probe URLs, FailureIdentity, or raw inbound access/error logs.
+// route mentions in signal messages, synthetic probe URLs, FailureIdentity, or raw inbound
+// access/error logs. Evidence is ranked: a server-side failing route (eBPF/metric labels, or
+// "METHOD /route" in a signal message) beats a synthetic probe URL, because probe failures are
+// often a symptom (the pod crashed or stopped answering) of a failure on an application route.
 func ExtractFailingRequest(inc core.Incident, rawLogs string, failID failureid.FailureIdentity) *CapturedRequest {
-	// 1. Prefer structured eBPF / signal labels first.
+	var probeReq *CapturedRequest
+	var msgReq *CapturedRequest
 	for _, s := range inc.Signals {
 		route := firstNonEmpty(s.Labels["http.route"], s.Labels["route"], s.Labels["url.path"], s.Labels["path"])
-		src := "signal"
-		if route == "" {
+		if route != "" && strings.HasPrefix(route, "/") {
+			method := strings.ToUpper(firstNonEmpty(s.Labels["http.method"], s.Labels["method"], "GET"))
+			status := signalStatus(s, failID)
+			src := "signal"
+			if strings.Contains(strings.ToLower(s.Name), "ebpf") || s.Labels["source"] == "ebpf" {
+				src = "ebpf"
+			}
+			return buildCaptured(method, route, status, s.Labels["http.body"], rawLogs, src)
+		}
+		if msgReq == nil && s.Kind != core.SignalProbeFailure {
+			if m := reLogHTTPReq.FindStringSubmatch(s.Message); len(m) == 3 && !reOutboundClient.MatchString(s.Message) && !strings.Contains(s.Message, "http://") && !strings.Contains(s.Message, "https://") {
+				msgReq = buildCaptured(strings.ToUpper(m[1]), m[2], signalStatus(s, failID), "", rawLogs, "signal_message")
+			}
+		}
+		if probeReq == nil {
 			if rawURL := strings.TrimSpace(s.Labels["url"]); rawURL != "" {
 				if parsed, err := url.Parse(rawURL); err == nil && strings.HasPrefix(parsed.Path, "/") {
-					route = parsed.RequestURI()
-					src = "probe"
+					probeReq = buildCaptured("GET", parsed.RequestURI(), signalStatus(s, failID), "", rawLogs, "probe")
 				}
 			}
 		}
-		if route == "" || !strings.HasPrefix(route, "/") {
-			continue
-		}
-		method := strings.ToUpper(firstNonEmpty(s.Labels["http.method"], s.Labels["method"], "GET"))
-		status := 0
-		if sc := firstNonEmpty(s.Labels["http.status_code"], s.Labels["http.status"], s.Labels["status_code"], s.Labels["status"]); sc != "" {
-			status, _ = strconv.Atoi(sc)
-		}
-		if status == 0 {
-			status = failID.HTTPStatus
-		}
-		if strings.Contains(strings.ToLower(s.Name), "ebpf") || s.Labels["source"] == "ebpf" {
-			src = "ebpf"
-		}
-		body := strings.TrimSpace(s.Labels["http.body"])
-		if body == "" && methodTakesBody(method) {
-			body = extractBodyFromLogs(rawLogs)
-		}
-		return &CapturedRequest{
-			Method:      method,
-			Path:        route,
-			StatusCode:  status,
-			Body:        body,
-			BodyMissing: methodTakesBody(method) && body == "",
-			Source:      src,
-		}
+	}
+	if msgReq != nil {
+		return msgReq
+	}
+	if probeReq != nil {
+		return probeReq
 	}
 
 	// 2. Fallback to FailureIdentity extracted route.
@@ -652,6 +648,37 @@ func TryDeterministicReplay(
 		BaseExit:   exitCode,
 		BaseOutput: out,
 	}, ""
+}
+
+func signalStatus(s core.Signal, failID failureid.FailureIdentity) int {
+	status := 0
+	if sc := firstNonEmpty(s.Labels["http.status_code"], s.Labels["http.status"], s.Labels["status_code"], s.Labels["status"]); sc != "" {
+		status, _ = strconv.Atoi(sc)
+	}
+	if status == 0 {
+		if m := reLogHTTPCode.FindStringSubmatch(s.Message); len(m) == 2 {
+			status, _ = strconv.Atoi(m[1])
+		}
+	}
+	if status == 0 {
+		status = failID.HTTPStatus
+	}
+	return status
+}
+
+func buildCaptured(method, route string, status int, body, rawLogs, src string) *CapturedRequest {
+	body = strings.TrimSpace(body)
+	if body == "" && methodTakesBody(method) {
+		body = extractBodyFromLogs(rawLogs)
+	}
+	return &CapturedRequest{
+		Method:      method,
+		Path:        route,
+		StatusCode:  status,
+		Body:        body,
+		BodyMissing: methodTakesBody(method) && body == "",
+		Source:      src,
+	}
 }
 
 func firstNonEmpty(vals ...string) string {

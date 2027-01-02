@@ -478,7 +478,7 @@ func DeriveReplayRecipe(repoDir string, runtime *WorkloadRuntimeSpec) *ReplayRec
 	if finalStage != nil && finalStage.WorkDir != "" && finalStage.WorkDir != "/" {
 		wdPrefix := strings.TrimRight(finalStage.WorkDir, "/") + "/"
 		for i := range startCmd {
-			startCmd[i] = strings.ReplaceAll(startCmd[i], wdPrefix, "./")
+			startCmd[i] = rewriteWorkDirRefs(startCmd[i], wdPrefix)
 		}
 	}
 	recipe.StartCommand = startCmd
@@ -716,4 +716,31 @@ func ParseK8sWorkloadYAML(raw []byte) *WorkloadRuntimeSpec {
 		out.LivenessPort = parsePortAny(c.LivenessProbe.HTTPGet.Port)
 	}
 	return out
+}
+
+// rewriteWorkDirRefs rewrites absolute references to the runtime WORKDIR (e.g. "/app/x.jar")
+// into workspace-relative "./x.jar". Relative paths such as "./app/sidekiq_init.rb" merely
+// contain the same characters and must be left untouched.
+func rewriteWorkDirRefs(tok, wdPrefix string) string {
+	if strings.HasPrefix(tok, wdPrefix) {
+		return "./" + strings.TrimPrefix(tok, wdPrefix)
+	}
+	var b strings.Builder
+	rest := tok
+	for {
+		idx := strings.Index(rest, wdPrefix)
+		if idx < 0 {
+			b.WriteString(rest)
+			return b.String()
+		}
+		// Only treat the match as an absolute path when it starts a shell word.
+		boundary := idx == 0 || strings.ContainsRune(" \t\"'=(:", rune(rest[idx-1]))
+		b.WriteString(rest[:idx])
+		if boundary {
+			b.WriteString("./")
+		} else {
+			b.WriteString(wdPrefix)
+		}
+		rest = rest[idx+len(wdPrefix):]
+	}
 }
