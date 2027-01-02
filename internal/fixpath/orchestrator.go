@@ -100,6 +100,25 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 		})
 		out.Funnel.Stage0DeterministicRepro = detRepro != nil
 		out.Funnel.Stage0ReproReason = reason
+		// A replay that exits non-zero is not automatically the incident. If its
+		// observed failure does not correspond to the incident facts, do not let it
+		// suppress Stage 2; fall through to a model-written repro.
+		if detRepro != nil {
+			repoFiles := failureid.ListRepoFiles(req.BaseRepoDir)
+			outID := failureid.ExtractFromOutput(detRepro.BaseOutput, repoFiles)
+			corr := failureid.Match(req.FailureIdentity, outID)
+			if req.CorrespondenceCheckWithSource != nil {
+				corr = req.CorrespondenceCheckWithSource(ctx, detRepro.BaseOutput, "", req.FailureIdentity)
+			} else if req.CorrespondenceCheck != nil {
+				corr = req.CorrespondenceCheck(ctx, detRepro.BaseOutput)
+			}
+			if !corr.Matched {
+				reason = fmt.Sprintf("stage 0 replay failed on base but did not correspond to the incident (%s); falling back to Stage 2", corr.Reason)
+				detRepro = nil
+				out.Funnel.Stage0DeterministicRepro = false
+				out.Funnel.Stage0ReproReason = reason
+			}
+		}
 	} else {
 		out.Funnel.Stage0ReproReason = "sandbox replay runner not configured"
 	}

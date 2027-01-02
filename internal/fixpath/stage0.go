@@ -293,14 +293,15 @@ fi
 METHOD=%s
 REQ_PATH=%s
 REQ_BODY=%s
+rm -f /tmp/sentinel_replay_body
 URL="http://127.0.0.1:$PORT$REQ_PATH"
 CODE="000"
 
 if command -v curl >/dev/null 2>&1; then
   if [ -n "$REQ_BODY" ]; then
-    CODE=$(curl -sS --max-time 15 -o /tmp/sentinel_replay_body -w '%%{http_code}' -X "$METHOD" -H 'Content-Type: application/json' -d "$REQ_BODY" "$URL" || echo "000")
+    CODE=$(curl -sS --max-time 15 -o /tmp/sentinel_replay_body -w '%%{http_code}' -X "$METHOD" -H 'Content-Type: application/json' -d "$REQ_BODY" "$URL" || true)
   else
-    CODE=$(curl -sS --max-time 15 -o /tmp/sentinel_replay_body -w '%%{http_code}' -X "$METHOD" "$URL" || echo "000")
+    CODE=$(curl -sS --max-time 15 -o /tmp/sentinel_replay_body -w '%%{http_code}' -X "$METHOD" "$URL" || true)
   fi
 elif command -v python3 >/dev/null 2>&1; then
   CODE=$(python3 - "$METHOD" "$URL" "$REQ_BODY" <<'PY'
