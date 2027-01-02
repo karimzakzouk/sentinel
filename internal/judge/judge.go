@@ -176,39 +176,68 @@ func (j *Judge) RunInSandboxSession(ctx context.Context, sessionKey, runID, repo
 	// Re-run any offline build steps from the discovered recipe (e.g. cmake/make/ninja/tsc)
 	// before executing the test command so newly added repro tests and patches are compiled.
 	// Network package-manager install steps are skipped offline because the warm pod already cached them.
-	for i, setupCmd := range recipe.SetupCommands {
-		if !isOfflineBuildStep(setupCmd) {
-			continue
+	runOnce := func(suffix string) (core.SandboxRunResult, error) {
+		for i, setupCmd := range recipe.SetupCommands {
+			if !isOfflineBuildStep(setupCmd) {
+				continue
+			}
+			bRes, bErr := j.sandbox.Run(ctx, core.SandboxRunRequest{
+				RunID:         fmt.Sprintf("%s%s-build-%d", runID, suffix, i),
+				SessionKey:    sessionKey,
+				RepoDir:       repoDir,
+				Image:         recipe.SandboxImage,
+				Command:       setupCmd,
+				Env:           recipe.Env,
+				Services:      recipe.Services,
+				Timeout:       timeout,
+				NetworkEgress: false,
+			})
+			if bErr != nil {
+				return core.SandboxRunResult{}, bErr
+			}
+			if bRes.ExitCode != 0 {
+				return bRes, nil
+			}
 		}
-		bRes, bErr := j.sandbox.Run(ctx, core.SandboxRunRequest{
-			RunID:         fmt.Sprintf("%s-build-%d", runID, i),
+		return j.sandbox.Run(ctx, core.SandboxRunRequest{
+			RunID:         runID + suffix,
 			SessionKey:    sessionKey,
 			RepoDir:       repoDir,
 			Image:         recipe.SandboxImage,
-			Command:       setupCmd,
+			Command:       recipe.TestCommand,
 			Env:           recipe.Env,
 			Services:      recipe.Services,
 			Timeout:       timeout,
 			NetworkEgress: false,
 		})
-		if bErr != nil {
-			return core.SandboxRunResult{}, bErr
-		}
-		if bRes.ExitCode != 0 {
-			return bRes, nil
-		}
 	}
-	return j.sandbox.Run(ctx, core.SandboxRunRequest{
-		RunID:         runID,
-		SessionKey:    sessionKey,
-		RepoDir:       repoDir,
-		Image:         recipe.SandboxImage,
-		Command:       recipe.TestCommand,
-		Env:           recipe.Env,
-		Services:      recipe.Services,
-		Timeout:       timeout,
-		NetworkEgress: false,
-	})
+	res, err := runOnce("")
+	if err != nil {
+		return res, err
+	}
+	// If a warm pod was evicted or OOMKilled (e.g. exit 137) and recreated fresh,
+	// packages installed by SetupCommands are gone -> exit 127 (command not found).
+	// Re-provision SetupCommands once with egress, then re-run sealed offline.
+	if res.ExitCode == 127 && len(recipe.SetupCommands) > 0 {
+		for i, setupCmd := range recipe.SetupCommands {
+			_, sErr := j.sandbox.Run(ctx, core.SandboxRunRequest{
+				RunID:         fmt.Sprintf("%s-reprov-%d", runID, i),
+				SessionKey:    sessionKey,
+				RepoDir:       repoDir,
+				Image:         recipe.SandboxImage,
+				Command:       setupCmd,
+				Env:           recipe.Env,
+				Services:      recipe.Services,
+				Timeout:       timeout,
+				NetworkEgress: true,
+			})
+			if sErr != nil {
+				return res, nil
+			}
+		}
+		return runOnce("-retry")
+	}
+	return res, nil
 }
 
 // isOfflineBuildStep returns true for recipe setup commands that compile/build local sources

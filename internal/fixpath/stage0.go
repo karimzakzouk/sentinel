@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -145,91 +144,7 @@ func methodTakesBody(method string) bool {
 // "METHOD /route" in a signal message) beats a synthetic probe URL, because probe failures are
 // often a symptom (the pod crashed or stopped answering) of a failure on an application route.
 func ExtractFailingRequest(inc core.Incident, rawLogs string, failID failureid.FailureIdentity) *CapturedRequest {
-	var probeReq *CapturedRequest
-	var msgReq *CapturedRequest
-	for _, s := range inc.Signals {
-		route := firstNonEmpty(s.Labels["http.route"], s.Labels["route"], s.Labels["url.path"], s.Labels["path"])
-		if route != "" && strings.HasPrefix(route, "/") {
-			method := strings.ToUpper(firstNonEmpty(s.Labels["http.method"], s.Labels["method"], "GET"))
-			status := signalStatus(s, failID)
-			src := "signal"
-			if strings.Contains(strings.ToLower(s.Name), "ebpf") || s.Labels["source"] == "ebpf" {
-				src = "ebpf"
-			}
-			return buildCaptured(method, route, status, s.Labels["http.body"], rawLogs, src)
-		}
-		if msgReq == nil && s.Kind != core.SignalProbeFailure {
-			if m := reLogHTTPReq.FindStringSubmatch(s.Message); len(m) == 3 && !reOutboundClient.MatchString(s.Message) && !strings.Contains(s.Message, "http://") && !strings.Contains(s.Message, "https://") {
-				msgReq = buildCaptured(strings.ToUpper(m[1]), m[2], signalStatus(s, failID), "", rawLogs, "signal_message")
-			}
-		}
-		if probeReq == nil {
-			if rawURL := strings.TrimSpace(s.Labels["url"]); rawURL != "" {
-				if parsed, err := url.Parse(rawURL); err == nil && strings.HasPrefix(parsed.Path, "/") {
-					probeReq = buildCaptured("GET", parsed.RequestURI(), signalStatus(s, failID), "", rawLogs, "probe")
-				}
-			}
-		}
-	}
-	if msgReq != nil {
-		return msgReq
-	}
-	if probeReq != nil {
-		return probeReq
-	}
-
-	// 2. Fallback to FailureIdentity extracted route.
-	if failID.HTTPRoute != "" {
-		parts := strings.Fields(failID.HTTPRoute)
-		if len(parts) == 2 && strings.HasPrefix(parts[1], "/") {
-			method := strings.ToUpper(parts[0])
-			body := ""
-			if methodTakesBody(method) {
-				body = extractBodyFromLogs(rawLogs)
-			}
-			return &CapturedRequest{
-				Method:      method,
-				Path:        parts[1],
-				StatusCode:  failID.HTTPStatus,
-				Body:        body,
-				BodyMissing: methodTakesBody(method) && body == "",
-				Source:      "log",
-			}
-		}
-	}
-
-	// 3. Scan raw logs for an inbound failing HTTP method + path (ignoring outbound client calls).
-	for _, line := range strings.Split(rawLogs, "\n") {
-		if reOutboundClient.MatchString(line) {
-			continue
-		}
-		m := reLogHTTPReq.FindStringSubmatch(line)
-		if len(m) != 3 {
-			continue
-		}
-		status := 0
-		if cm := reLogHTTPCode.FindStringSubmatch(line); len(cm) == 2 {
-			status, _ = strconv.Atoi(cm[1])
-		}
-		if status < 500 && status != 0 {
-			continue
-		}
-		method := strings.ToUpper(m[1])
-		body := ""
-		if bm := reJSONPayload.FindStringSubmatch(line); len(bm) == 2 {
-			body = bm[1]
-		}
-		return &CapturedRequest{
-			Method:      method,
-			Path:        m[2],
-			StatusCode:  status,
-			Body:        body,
-			BodyMissing: methodTakesBody(method) && body == "",
-			Source:      "log",
-		}
-	}
-
-	return nil
+	return ExtractFailingRequestWithRuntime(inc, rawLogs, failID, nil, nil)
 }
 
 // formatStartShellCommand renders a ReplayRecipe's StartCommand into a POSIX shell fragment.
@@ -566,23 +481,23 @@ func TryDeterministicReplay(
 	repoDir string,
 	runSandbox func(ctx context.Context, cmd []string) (int, string, error),
 ) (*DeterministicRepro, string) {
-	req := ExtractFailingRequest(inc, rawLogs, failID)
+	var rtSpec *discovery.WorkloadRuntimeSpec
+	var replay *discovery.ReplayRecipe
+	if frozenRecipe != nil {
+		rtSpec = frozenRecipe.RuntimeSpec
+		if frozenRecipe.ReplayRecipe != nil && len(frozenRecipe.ReplayRecipe.StartCommand) > 0 {
+			replay = frozenRecipe.ReplayRecipe
+		}
+	}
+	if replay == nil {
+		replay = discovery.DeriveReplayRecipe(repoDir, rtSpec)
+	}
+	req := ExtractFailingRequestWithRuntime(inc, rawLogs, failID, rtSpec, replay)
 	if req == nil {
 		return nil, "no failing HTTP request evidence captured in signals or logs"
 	}
 	if runSandbox == nil {
 		return nil, "no sandbox runner available for Stage 0 replay"
-	}
-
-	var replay *discovery.ReplayRecipe
-	if frozenRecipe != nil && frozenRecipe.ReplayRecipe != nil && len(frozenRecipe.ReplayRecipe.StartCommand) > 0 {
-		replay = frozenRecipe.ReplayRecipe
-	} else {
-		var rtSpec *discovery.WorkloadRuntimeSpec
-		if frozenRecipe != nil {
-			rtSpec = frozenRecipe.RuntimeSpec
-		}
-		replay = discovery.DeriveReplayRecipe(repoDir, rtSpec)
 	}
 
 	runReplay := func(r *discovery.ReplayRecipe) (int, string, []string, error) {
@@ -631,10 +546,39 @@ func TryDeterministicReplay(
 	if err != nil {
 		return nil, fmt.Sprintf("replay execution error: %v", err)
 	}
+	if exitCode == 0 && req.BodyMissing && replay != nil {
+		// Derive missing request body from repo evidence in order:
+		// 1) OpenAPI / Swagger schema in repo, 2) handler source code via LLM — empirically verified.
+		candidates := SynthesizeBodiesFromOpenAPI(repoDir, req.Method, req.Path)
+		if len(candidates) == 0 && prov != nil {
+			candidates = SynthesizeBodiesFromHandlerWithLLM(ctx, prov, repoDir, req, rawLogs)
+		}
+		for _, candBody := range candidates {
+			trialReq := *req
+			trialReq.Body = candBody
+			trialReq.BodyMissing = false
+			trialCmd := BuildHTTPReplayScript(replay, &trialReq)
+			tCode, tOut, tErr := runSandbox(ctx, trialCmd)
+			if tErr == nil && tCode != 0 && tCode != 2 && !strings.Contains(tOut, "server exited prematurely") && !strings.Contains(tOut, "did not become ready on port") && !strings.Contains(tOut, "build step failed:") {
+				req.Body = candBody
+				req.BodyMissing = false
+				exitCode, out, replayCmd = tCode, tOut, trialCmd
+				break
+			}
+		}
+	}
+	if exitCode == 0 && replay != nil && isTimeOrLoadDependentFailure(inc, rawLogs) {
+		// Time/load-dependent crash or leak: replay a bounded request sequence (up to 40 requests / 15s).
+		burstCmd := BuildHTTPBurstReplayScript(replay, req, 40)
+		bCode, bOut, bErr := runSandbox(ctx, burstCmd)
+		if bErr == nil && bCode != 0 && bCode != 2 && !strings.Contains(bOut, "server exited prematurely") && !strings.Contains(bOut, "did not become ready on port") && !strings.Contains(bOut, "build step failed:") {
+			exitCode, out, replayCmd = bCode, bOut, burstCmd
+		}
+	}
 	if exitCode == 0 {
 		note := ""
 		if req.BodyMissing {
-			note = " (request body not captured by telemetry; sent {})"
+			note = " (request body not captured by telemetry; synthesized/empty bodies returned HTTP <500)"
 		}
 		return nil, fmt.Sprintf("replay of %s %s succeeded (HTTP <500) on base%s; requires richer state/unit repro", req.Method, req.Path, note)
 	}

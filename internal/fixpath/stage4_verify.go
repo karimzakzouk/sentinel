@@ -178,6 +178,10 @@ func RankPassingCandidates(passed []EvaluatedCandidate) []EvaluatedCandidate {
 		if out[i].MajorityCount != out[j].MajorityCount {
 			return out[i].MajorityCount > out[j].MajorityCount
 		}
+		hi, hj := countDiffHunks(out[i].Candidate.CodePatch), countDiffHunks(out[j].Candidate.CodePatch)
+		if hi != hj {
+			return hi < hj
+		}
 		if out[i].DiffLines != out[j].DiffLines {
 			return out[i].DiffLines < out[j].DiffLines
 		}
@@ -206,6 +210,16 @@ func NormalizeDiffFingerprint(diff string) string {
 	}
 	sum := sha256.Sum256([]byte(strings.Join(semantic, "\n")))
 	return hex.EncodeToString(sum[:12])
+}
+
+func countDiffHunks(diff string) int {
+	n := 0
+	for _, line := range strings.Split(diff, "\n") {
+		if strings.HasPrefix(line, "@@ ") {
+			n++
+		}
+	}
+	return n
 }
 
 func countDiffChangedLines(diff string) int {
@@ -247,9 +261,11 @@ func RunRootCauseCritic(ctx context.Context, prov llm.Provider, incidentEvidence
 
 	userMsg := fmt.Sprintf(
 		"Incident Evidence:\n%s\n\nRoot Cause Hypothesis:\n%s\n\nReproduction Test:\n%s\n\nCandidate Patch (already passed mechanical tests):\n%s\n\n"+
-			"Does this patch genuinely fix the underlying root cause, OR does it merely silence the symptom "+
-			"(e.g., swallowing/catching errors without fixing why they occur, rewriting an error message to match the test, "+
-			"special-casing a test input, or arbitrarily disabling a check/timeout)?\n"+
+			"Review EVERY hunk of this patch against two strict criteria:\n"+
+			"1. Root-cause integrity: Does it genuinely fix the underlying root cause rather than silencing the symptom "+
+			"(e.g., swallowing/catching errors, rewriting error messages to match the test, special-casing test inputs, or disabling checks/timeouts)?\n"+
+			"2. Minimal-diff scope: Is EVERY changed hunk directly justified by the incident evidence and root cause? "+
+			"VETO if the diff includes speculative, unrelated behavioral changes (such as adding unrequested validations on unrelated fields, refactoring unrelated functions, or changing unrelated routes/logic not evidenced in the incident).\n"+
 			"Reply in plain text ONLY:\nVERDICT: PASS or VETO\nREASON: <one concise sentence with concrete evidence from the diff>",
 		ev, hypothesis, rep, patch,
 	)
@@ -258,7 +274,7 @@ func RunRootCauseCritic(ctx context.Context, prov llm.Provider, incidentEvidence
 		Messages: []llm.Message{
 			{
 				Role:    llm.RoleSystem,
-				Content: "You are an independent root-cause code reviewer. Veto ONLY patches that clearly silence symptoms, game error messages, or hardcode test inputs. Approve genuine minimal root-cause fixes.",
+				Content: "You are an independent root-cause and minimal-diff code reviewer. Veto patches that silence symptoms, game error messages, hardcode test inputs, OR add speculative/unrelated behavioral hunks not justified by the incident evidence. Approve genuine minimal root-cause fixes.",
 			},
 			{Role: llm.RoleUser, Content: userMsg},
 		},

@@ -347,20 +347,38 @@ func buildStage2Prompt(req ReproStageRequest) string {
 			b.WriteString("\n")
 		}
 
-		// Show 1-2 existing test files (headers/imports only) so the model matches exact runner & module conventions.
+		// Show test bootstrap/helper files (e.g. conftest, spec_helper, test_helper, setup) first,
+		// then 1-2 existing test files (up to 100 lines) so the model sees exact app initialization,
+		// DB/fixture wiring, module loading, and runner conventions without hitting setup errors.
 		shownTests := 0
+		shownSet := map[string]bool{}
+		writeTestRef := func(f string, maxLines int) {
+			if shownSet[f] {
+				return
+			}
+			if shownTests == 0 {
+				b.WriteString("\nExisting Test & Fixture Convention Reference (do NOT modify these files; create a NEW file):\n")
+			}
+			if rng, err := req.RepoMap.ReadRange(f, 1, maxLines); err == nil {
+				b.WriteString(rng)
+				b.WriteString("\n")
+				shownSet[f] = true
+				shownTests++
+			}
+		}
+		for _, f := range req.RepoMap.Files {
+			if isTestBootstrapFile(f) {
+				writeTestRef(f, 100)
+				if shownTests >= 2 {
+					break
+				}
+			}
+		}
 		for _, f := range req.RepoMap.Files {
 			if req.FrozenTestFiles[f] || isLikelyTestFile(f) {
-				if shownTests == 0 {
-					b.WriteString("\nExisting Test Convention Reference (do NOT modify these files; create a NEW file):\n")
-				}
-				if rng, err := req.RepoMap.ReadRange(f, 1, 40); err == nil {
-					b.WriteString(rng)
-					b.WriteString("\n")
-					shownTests++
-					if shownTests >= 2 {
-						break
-					}
+				writeTestRef(f, 100)
+				if shownTests >= 4 {
+					break
 				}
 			}
 		}
@@ -512,4 +530,15 @@ func detectSkippedTestOutput(output string) (bool, string) {
 		return true, m
 	}
 	return false, ""
+}
+
+
+func isTestBootstrapFile(path string) bool {
+	p := strings.ToLower(filepath.ToSlash(path))
+	base := filepath.Base(p)
+	inTestDir := strings.Contains(p, "/test") || strings.Contains(p, "/spec") || strings.HasPrefix(p, "test") || strings.HasPrefix(p, "spec")
+	if strings.Contains(base, "conftest") || strings.Contains(base, "spec_helper") || strings.Contains(base, "test_helper") {
+		return true
+	}
+	return inTestDir && (strings.Contains(base, "helper") || strings.Contains(base, "setup") || strings.Contains(base, "fixture"))
 }

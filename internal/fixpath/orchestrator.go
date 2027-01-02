@@ -41,6 +41,8 @@ type PipelineRequest struct {
 	TestRunner          fixagent.TestRunner
 	CorrespondenceCheck           func(ctx context.Context, out string) failureid.CorrespondenceResult
 	CorrespondenceCheckWithSource func(ctx context.Context, out, reproSource string, inc failureid.FailureIdentity) failureid.CorrespondenceResult
+	RefreshIncident     func(ctx context.Context) core.Incident
+	EvidenceWaitWindow  time.Duration
 	OnReproAttempt      func(rec core.ReproAttemptRecord)
 }
 
@@ -84,7 +86,12 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 		out.Funnel.Stage0RollbackRecommended = true
 	}
 
-	capReq := ExtractFailingRequest(req.Incident, req.ErrorLogs, req.FailureIdentity)
+	waitWin := req.EvidenceWaitWindow
+	if waitWin == 0 && req.RefreshIncident != nil {
+		waitWin = 20 * time.Second
+	}
+	var capReq *CapturedRequest
+	req.Incident, capReq = WaitForRequestEvidence(ctx, req.Incident, req.ErrorLogs, req.FailureIdentity, req.FrozenRecipe, req.RefreshIncident, waitWin, 2*time.Second)
 	var detRepro *DeterministicRepro
 	if req.RunSandboxCmd != nil {
 		var reason string

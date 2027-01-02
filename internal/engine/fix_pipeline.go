@@ -380,6 +380,13 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				Timeout:          2 * time.Minute,
 				RunSandboxCmd:    runSandboxCmd,
 				TestRunner:       testRunner,
+				RefreshIncident: func(rCtx context.Context) core.Incident {
+					if latest, gErr := fp.store.GetIncident(rCtx, inc.ID); gErr == nil && latest.ID != "" {
+						return latest
+					}
+					return inc
+				},
+				EvidenceWaitWindow: 20 * time.Second,
 				CorrespondenceCheckWithSource: func(cCtx context.Context, out, reproSource string, localizedFailID failureid.FailureIdentity) failureid.CorrespondenceResult {
 					outID := failureid.ExtractFromOutput(out, repoFiles)
 					outID.ReproSource = reproSource
