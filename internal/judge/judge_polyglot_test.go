@@ -116,7 +116,7 @@ func TestJudge_TierCFallbackWhenUnverified(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Evaluate error: %v", err)
 	}
-	if !jdg.Approved || jdg.Tier != core.TierCDraftUnverified {
-		t.Fatalf("expected honest Tier C approval, got approved=%v tier=%s reasons=%v", jdg.Approved, jdg.Tier, jdg.Reasons)
+	if jdg.Approved {
+		t.Fatalf("expected unverified recipe to be rejected (no PR), got approved=%v tier=%s reasons=%v", jdg.Approved, jdg.Tier, jdg.Reasons)
 	}
 }

@@ -161,7 +161,7 @@ func (f *deferredFixture) build() {
 }
 
 func (f *deferredFixture) run() {
-	f.fp.Run(f.ctx, f.inc, f.ent, "demo:v2", "panic")
+	f.fp.Run(f.ctx, f.inc, f.ent, "demo:v2", "panic: runtime error: invalid memory address or nil pointer dereference")
 }
 
 func (f *deferredFixture) incident() core.Incident {

@@ -223,8 +223,8 @@ func TestLiveFixGoGoroutineStackAndSetupErrorRejection(t *testing.T) {
 	} {
 		outID := ExtractFromOutput(broken, repoFiles)
 		r := Match(id, outID)
-		if r.Matched || r.RejectedAs != "compile_or_setup_error" {
-			t.Fatalf("expected setup/download error to be rejected as compile_or_setup_error, got %+v for %q", r, broken)
+		if r.Matched || (r.RejectedAs != "compile_or_setup_error" && r.RejectedAs != "not_executed") {
+			t.Fatalf("expected setup/download/not-executed error to be rejected as compile_or_setup_error or not_executed, got %+v for %q", r, broken)
 		}
 	}
 }

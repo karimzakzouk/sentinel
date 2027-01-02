@@ -47,6 +47,17 @@ func Match(incident FailureIdentity, repro OutputIdentity) CorrespondenceResult 
 		}
 	}
 
+	// Gate 0b: Reject missing-executable / not-executed failures (exit 127, command not found,
+	// unable to find executable) as "not_executed" — NEVER "unrelated_failure".
+	if isNotExec, notExecReason := DetectNotExecutedFailure(repro.RawOutput); isNotExec {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "not_executed",
+			Reason:     notExecReason,
+		}
+	}
+
 	// Gate 1: Reject compile / syntax / import / setup errors unless the incident itself had that error type.
 	if repro.IsCompileOrSetupError && !incidentAllowsCompileError(incident, repro) {
 		return CorrespondenceResult{
@@ -683,5 +694,36 @@ func DetectEnvironmentalFailure(incident FailureIdentity, repro OutputIdentity) 
 		}
 	}
 
+	return false, ""
+}
+
+
+// DetectNotExecutedFailure checks whether test runner output indicates the test command
+// or executable was missing / could not be invoked (exit 127, command not found, etc.).
+func DetectNotExecutedFailure(rawOutput string) (bool, string) {
+	low := strings.ToLower(rawOutput)
+	markers := []string{
+		": not found",
+		"command not found",
+		"executable file not found",
+		"unable to find executable",
+		"could not find executable",
+		"no such file or directory",
+	}
+	for _, m := range markers {
+		if !strings.Contains(low, m) {
+			continue
+		}
+		if m == "no such file or directory" {
+			if !strings.Contains(low, "exec:") &&
+				!strings.Contains(low, "sh:") &&
+				!strings.Contains(low, "bash:") &&
+				!strings.Contains(low, "exit status 127") &&
+				!strings.Contains(low, "ctest") {
+				continue
+			}
+		}
+		return true, fmt.Sprintf("test command/executable was not executed (%s)", m)
+	}
 	return false, ""
 }

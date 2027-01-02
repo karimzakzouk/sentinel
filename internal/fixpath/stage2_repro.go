@@ -120,10 +120,10 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 			reproPath = suggestUniqueReproPath(absWS, reproPath)
 		}
 
-		// Reject skip directives.
-		if hasAnySkip(content, req.SkipPatterns) {
+		// Reject skip directives (both recipe-specific and generic directives like t.Skip / pytest.skip / xit).
+		if hasAnySkip(content, req.SkipPatterns) || judge.ContainsSkipDirective(content, req.SkipPatterns) {
 			lastReason = "reproduction test contains skip directive"
-			lastFeedback = "Remove any test-skipping directive; the reproduction test must execute."
+			lastFeedback = "Remove any test-skipping directive (e.g. t.Skip, pytest.skip, xit); the reproduction test must actually execute and fail on the buggy base commit."
 			continue
 		}
 
@@ -149,10 +149,17 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 		if err := os.WriteFile(absPath, []byte(content), 0o644); err != nil {
 			return nil, "", err
 		}
+		regFile, regOrig, regChanged := judge.RegisterReproInBuildConfig(absWS, reproPath)
+		cleanupRepro := func() {
+			_ = os.Remove(absPath)
+			if regChanged && regFile != "" {
+				_ = os.WriteFile(regFile, regOrig, 0o644)
+			}
+		}
 
 		runRes, runErr := req.TestRunner(ctx, absWS)
 		if runErr != nil {
-			_ = os.Remove(absPath)
+			cleanupRepro()
 			lastReason = fmt.Sprintf("sandbox execution error: %v", runErr)
 			lastFeedback = lastReason
 			continue
@@ -171,8 +178,36 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 			RecordedAt:   time.Now().UTC(),
 		}
 
+		// Reject tests reported as skipped by the test runner (generic output/count check) at Stage 2.
+		if skipped, skipEvidence := detectSkippedTestOutput(runRes.Output); skipped {
+			cleanupRepro()
+			rec.Accepted = false
+			rec.RejectedAs = "skipped_test"
+			rec.FailureReason = fmt.Sprintf("test runner reported skipped test (%s)", skipEvidence)
+			lastReason = rec.FailureReason
+			lastFeedback = fmt.Sprintf("Your reproduction test was SKIPPED by the test runner (%s). Do not call t.Skip/pytest.skip/xit or conditionally skip when a resource is missing — write a test that actually executes and fails on the buggy base commit.", skipEvidence)
+			if req.OnReproAttempt != nil {
+				req.OnReproAttempt(rec)
+			}
+			continue
+		}
+
+		// Exit 127 = command/executable not found -> classify as not_executed, never unrelated.
+		if runRes.ExitCode == 127 {
+			cleanupRepro()
+			rec.Accepted = false
+			rec.RejectedAs = "not_executed"
+			rec.FailureReason = "test command exited 127 (executable not found; test was not executed)"
+			lastReason = rec.FailureReason
+			lastFeedback = fmt.Sprintf("TEST NOT EXECUTED (exit 127): the test runner executable was not found. Salient output:\n%s", ExtractSalientFailure(runRes.Output, 1600))
+			if req.OnReproAttempt != nil {
+				req.OnReproAttempt(rec)
+			}
+			continue
+		}
+
 		if runRes.ExitCode == 0 {
-			_ = os.Remove(absPath)
+			cleanupRepro()
 			if runRes.CountOK && req.BaselineTestCount > 0 && runRes.TestCount <= req.BaselineTestCount {
 				rec.RejectedAs = "not_executed"
 				rec.FailureReason = fmt.Sprintf("repro file %q was not compiled or executed by the test runner (test count remained %d)", reproPath, runRes.TestCount)
@@ -200,19 +235,22 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 			rec.MatchedFacts = corr.MatchedFacts
 			rec.MissingFacts = corr.MissingFacts
 			if !corr.Matched {
-				_ = os.Remove(absPath)
+				cleanupRepro()
 				rec.Accepted = false
 				rec.RejectedAs = corr.RejectedAs
 				rec.FailureReason = corr.Reason
 				lastReason = corr.Reason
 				salient := ExtractSalientFailure(runRes.Output, 2200)
-				if corr.RejectedAs == "environmental_failure" {
+				switch corr.RejectedAs {
+				case "environmental_failure":
 					depInfo := req.DependencySummary
 					if depInfo == "" {
 						depInfo = "none (sealed sandbox)"
 					}
 					lastFeedback = fmt.Sprintf("ENVIRONMENTAL FAILURE (not the production bug): %s\nActive sandbox dependencies: %s\nExercise the production code directly in-process (e.g. httptest.NewServer, TestClient(app), supertest, or unit call) or connect only to the active sandbox dependencies listed above rather than an unstarted localhost server or unreachable external host.\nSalient output:\n%s", corr.Reason, depInfo, salient)
-				} else {
+				case "not_executed":
+					lastFeedback = fmt.Sprintf("TEST NOT EXECUTED: %s\nSalient output:\n%s", corr.Reason, salient)
+				default:
 					lastFeedback = fmt.Sprintf("Test failed for the wrong reason (%s): %s\nSalient test/compiler output:\n%s", corr.RejectedAs, corr.Reason, salient)
 				}
 				if req.OnReproAttempt != nil {
@@ -241,7 +279,7 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 		}
 
 		// Accepted! Leave the file in absWS? Clean up and return the artifact cleanly so callers control workspace state.
-		_ = os.Remove(absPath)
+		cleanupRepro()
 		rec.Accepted = true
 		if req.OnReproAttempt != nil {
 			req.OnReproAttempt(rec)
@@ -443,4 +481,30 @@ func hasAnySkip(content string, patterns []string) bool {
 		}
 	}
 	return false
+}
+
+var (
+	rePytestSkipped = regexp.MustCompile(`(?i)\b[1-9]\d*\s+skipped\b`)
+	reJUnitSkipped  = regexp.MustCompile(`(?i)Skipped:\s*[1-9]\d*\b`)
+	reCargoIgnored  = regexp.MustCompile(`(?i)\b[1-9]\d*\s+ignored\b`)
+	rePendingCount  = regexp.MustCompile(`(?i)\b[1-9]\d*\s+pending\b`)
+)
+
+func detectSkippedTestOutput(output string) (bool, string) {
+	if strings.Contains(output, "--- SKIP:") {
+		return true, "--- SKIP:"
+	}
+	if m := rePytestSkipped.FindString(output); m != "" {
+		return true, m
+	}
+	if m := reJUnitSkipped.FindString(output); m != "" {
+		return true, m
+	}
+	if m := reCargoIgnored.FindString(output); m != "" {
+		return true, m
+	}
+	if m := rePendingCount.FindString(output); m != "" {
+		return true, m
+	}
+	return false, ""
 }

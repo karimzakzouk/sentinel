@@ -351,7 +351,27 @@ func (d *Discoverer) DiscoverForEntity(ctx context.Context, incidentID string, e
 			if len(cand.TestCommand) == 0 {
 				continue
 			}
-			cand.TestCommand = ObservableTestCommand(cand.TestCommand)
+			// Single merge point: attach discovered dependencies & env to EVERY candidate regardless of source
+			// (repo override, deterministic, LLM fallback, version-pin refined).
+			if len(cand.Services) == 0 && len(depPlan.Services) > 0 {
+				cand.Services = depPlan.Services
+			}
+			if len(depPlan.Env) > 0 {
+				if cand.Env == nil {
+					cand.Env = map[string]string{}
+				}
+				for k, v := range depPlan.Env {
+					if _, exists := cand.Env[k]; !exists {
+						cand.Env[k] = v
+					}
+				}
+			}
+			// Normalize argv BEFORE verifyCandidate AND before freezing so single-string commands
+			// like ["npm test"] or ["pytest tests/ -v"] never freeze as unsplit binary names (exit 127).
+			cand.TestCommand = ObservableTestCommand(normalizeCommandArgv(cand.TestCommand))
+			for j := range cand.SetupCommands {
+				cand.SetupCommands[j] = normalizeCommandArgv(cand.SetupCommands[j])
+			}
 			verified, count, discoveredFiles, reason, passedSetup := d.verifyCandidate(ctx, fmt.Sprintf("%s-disc-%d", incidentID, offset+i), baseRepoDir, cand, timeout)
 			if verified {
 				recipe := FrozenRecipe{

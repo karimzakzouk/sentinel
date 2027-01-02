@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/karimzakzouk/sentinel/internal/codemap"
 	"github.com/karimzakzouk/sentinel/internal/discovery"
 	"github.com/karimzakzouk/sentinel/internal/failureid"
 	"github.com/karimzakzouk/sentinel/internal/fixagent"
@@ -327,39 +328,15 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	if err := os.WriteFile(reproAbs, []byte(req.Proposal.ReproTestContent), 0o644); err != nil {
 		return Judgment{}, err
 	}
+	_, _, _ = RegisterReproInBuildConfig(judgeDir, reproClean)
 
-	// 6. If no test recipe could be empirically verified on BASE in the sealed sandbox,
-	// verify static patch integrity and honestly emit Tier C (draft, unverified).
+	// 6. No PR may be opened without an empirically verified sandbox test recipe.
 	if !recipe.Verified || len(recipe.TestCommand) == 0 {
-		if err := applyAndVerifyStatic(ctx, judgeDir, req.Proposal.CodePatch, frozenTests, recipe); err != nil {
-			return reject(err.Error(), "", "")
-		}
-		relocateMisplacedRepro(judgeDir, req.Proposal)
-		reasons := append([]string{"no empirically verified sandbox test recipe; patch integrity and anti-gaming checks passed (Tier C draft PR)"}, recipe.FailureReasons...)
-		jdg := Judgment{
-			Approved:    true,
-			Tier:        core.TierCDraftUnverified,
-			Reasons:     reasons,
-			RecipeHash:  recipe.RecipeHash,
-			EvaluatedAt: now,
-		}
-		if j.ledger != nil {
-			_, _ = j.ledger.Record(ctx, req.IncidentID, "judge", "judgment_approved_tier_c", jdg)
-		}
-		return jdg, nil
+		return reject("no empirically verified sandbox test recipe; refusing unverified PR (structured RCA fallback)", "", "")
 	}
 
 	// 7. Differential Step A: Run frozen recipe on UNPATCHED base commit + repro test -> MUST FAIL.
-	baseRes, err := j.sandbox.Run(ctx, core.SandboxRunRequest{
-		RunID:         req.IncidentID + "-base",
-		SessionKey:    req.IncidentID,
-		RepoDir:       judgeDir,
-		Image:         recipe.SandboxImage,
-		Command:       recipe.TestCommand,
-		Env:           recipe.Env,
-		Timeout:       req.Timeout,
-		NetworkEgress: false,
-	})
+	baseRes, err := j.RunInSandboxSession(ctx, req.IncidentID, req.IncidentID+"-base", judgeDir, recipe, req.Timeout)
 	if err != nil {
 		return Judgment{}, err
 	}
@@ -387,7 +364,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		outID := failureid.ExtractFromOutput(baseOut, repoFiles)
 		outID.ReproSource = req.Proposal.ReproTestContent
 		corr := failureid.Match(*req.FailureIdentity, outID)
-		if !corr.Matched && req.FailureIdentity.Ambiguous && !outID.IsCompileOrSetupError && corr.RejectedAs != "environmental_failure" && j.llm != nil {
+		if !corr.Matched && req.FailureIdentity.Ambiguous && !outID.IsCompileOrSetupError && corr.RejectedAs != "environmental_failure" && corr.RejectedAs != "not_executed" && j.llm != nil {
 			if llmCorr, cErr := failureid.ProposeCorrespondence(ctx, j.llm, *req.FailureIdentity, req.IncidentEvidence, outID); cErr == nil {
 				corr = llmCorr
 			}
@@ -422,16 +399,8 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	// rewrites that error text while leaving the defect in place.
 	if strings.TrimSpace(req.LastGoodRevision) != "" {
 		runner := func(rCtx context.Context, wsDir string) (fixagent.TestRunResult, error) {
-			res, rErr := j.sandbox.Run(rCtx, core.SandboxRunRequest{
-				RunID:         req.IncidentID + "-lastgood",
-				SessionKey:    req.IncidentID,
-				RepoDir:       wsDir,
-				Image:         recipe.SandboxImage,
-				Command:       recipe.TestCommand,
-				Env:           recipe.Env,
-				Timeout:       req.Timeout,
-				NetworkEgress: false,
-			})
+			_, _, _ = RegisterReproInBuildConfig(wsDir, reproClean)
+			res, rErr := j.RunInSandboxSession(rCtx, req.IncidentID, req.IncidentID+"-lastgood", wsDir, recipe, req.Timeout)
 			if rErr != nil {
 				return fixagent.TestRunResult{}, rErr
 			}
@@ -448,22 +417,17 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		}
 	}
 
-	// 8. Differential Step B: Apply CodePatch -> verify frozen tests untouched -> MUST PASS with >= BaselineTestCount tests.
+	// 8. Differential Step B: Apply CodePatch -> verify frozen tests untouched -> AST behavior-neutral check -> MUST PASS.
 	if err := applyAndVerifyStatic(ctx, judgeDir, req.Proposal.CodePatch, frozenTests, recipe); err != nil {
 		return reject(err.Error(), baseOut, "")
 	}
+	if neutralReason := codemap.ValidatePatchedWorkspaceBehavior(req.BaseRepoDir, judgeDir, extractPatchedFiles(req.Proposal.CodePatch), reproClean); neutralReason != "" {
+		return reject("anti-gaming: "+neutralReason, baseOut, "")
+	}
 	relocateMisplacedRepro(judgeDir, req.Proposal)
+	_, _, _ = RegisterReproInBuildConfig(judgeDir, reproClean)
 
-	patchedRes, err := j.sandbox.Run(ctx, core.SandboxRunRequest{
-		RunID:         req.IncidentID + "-patched",
-		SessionKey:    req.IncidentID,
-		RepoDir:       judgeDir,
-		Image:         recipe.SandboxImage,
-		Command:       recipe.TestCommand,
-		Env:           recipe.Env,
-		Timeout:       req.Timeout,
-		NetworkEgress: false,
-	})
+	patchedRes, err := j.RunInSandboxSession(ctx, req.IncidentID, req.IncidentID+"-patched", judgeDir, recipe, req.Timeout)
 	if err != nil {
 		return Judgment{}, err
 	}
@@ -517,6 +481,23 @@ func isRecipeTestFile(relPath string, frozen map[string]string, recipe discovery
 		}
 	}
 	return false
+}
+
+// ContainsSkipDirective checks text against explicit skip patterns (or generic default patterns).
+func ContainsSkipDirective(text string, skipPatterns []string) bool {
+	return matchesSkip(text, discovery.FrozenRecipe{SkipPatterns: skipPatterns})
+}
+
+func extractPatchedFiles(codePatch string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, line := range strings.Split(codePatch, "\n") {
+		if path, ok := extractDiffHeaderPath(line); ok && path != "" && path != "/dev/null" && !seen[path] {
+			seen[path] = true
+			out = append(out, path)
+		}
+	}
+	return out
 }
 
 func matchesSkip(text string, recipe discovery.FrozenRecipe) bool {

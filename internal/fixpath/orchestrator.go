@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -191,10 +190,11 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 		}
 	} else {
 		out.Funnel.Stage2ReproSource = "none"
-		out.Funnel.Stage2ReproReason = "no verified sandbox test recipe; generating best-effort repro for Tier C static check"
-		// Still ask for a minimal repro path so Judge static check has a repro file if needed.
-		reproPath = filepath.ToSlash(filepath.Join("sentinel_repro_test.txt"))
-		reproContent = "# unverified sandbox repro placeholder\n"
+		out.Funnel.Stage2ReproReason = "no verified sandbox test recipe; refusing unverified PR (structured RCA + rollback fallback)"
+		out.Funnel.Stage4Outcome = "rca_fallback"
+		out.Funnel.Stage4Reason = "no empirically verified sandbox test recipe; refusing unverified PR"
+		out.RCA = buildStructuredRCA(VerifyRequest{Localization: loc, Rollback: out.Rollback, Funnel: &out.Funnel}, []string{out.Funnel.Stage4Reason})
+		return out, nil
 	}
 
 	// --- STAGE 3: Decoupled Multi-Candidate Plain-Text Repair ---

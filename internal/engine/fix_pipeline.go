@@ -378,7 +378,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 					outID := failureid.ExtractFromOutput(out, repoFiles)
 					outID.ReproSource = reproSource
 					corr := failureid.Match(localizedFailID, outID)
-					if !corr.Matched && localizedFailID.Ambiguous && !outID.IsCompileOrSetupError && corr.RejectedAs != "environmental_failure" {
+					if !corr.Matched && localizedFailID.Ambiguous && !outID.IsCompileOrSetupError && corr.RejectedAs != "environmental_failure" && corr.RejectedAs != "not_executed" {
 						if llmCorr, cErr := fp.judge.ProposeCorrespondence(cCtx, localizedFailID, incEvidence, outID); cErr == nil {
 							corr = llmCorr
 						} else if fp.agent != nil && fp.agent.Provider() != nil {
@@ -527,6 +527,10 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 		triggerDesc,
 		strings.Join(finalJudgment.Reasons, "; "),
 	)
+	if !finalJudgment.Approved || finalJudgment.Tier == core.TierCDraftUnverified {
+		log.Printf("fix-pipeline[%s]: refusing PR creation for unverified/unapproved judgment (approved=%v tier=%s)", inc.ID, finalJudgment.Approved, finalJudgment.Tier)
+		return
+	}
 	pr, err := repoForge.CreatePullRequest(ctx, forge.PullRequestInput{
 		Owner:            owner,
 		Repo:             repo,

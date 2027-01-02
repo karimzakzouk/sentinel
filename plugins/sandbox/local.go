@@ -38,7 +38,11 @@ func (l *LocalSandbox) Run(ctx context.Context, req core.SandboxRunRequest) (cor
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, req.Command[0], req.Command[1:]...)
+	argv := req.Command
+	if len(argv) == 1 && strings.ContainsAny(strings.TrimSpace(argv[0]), " \t|&;") {
+		argv = []string{"sh", "-c", strings.TrimSpace(argv[0])}
+	}
+	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	cmd.Dir = req.RepoDir
 	cmd.Env = scrubbedEnv(req.Env)
 	// Put the command in its own process group so a timeout kills grandchildren

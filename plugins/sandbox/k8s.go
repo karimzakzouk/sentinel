@@ -545,6 +545,9 @@ func (k *K8sSandbox) syncWorkspace(ctx context.Context, sess *k8sSession, repoDi
 }
 
 func buildExecCommand(command []string, env map[string]string) []string {
+	if len(command) == 1 && strings.ContainsAny(strings.TrimSpace(command[0]), " 	|&;") {
+		command = []string{"sh", "-c", strings.TrimSpace(command[0])}
+	}
 	if len(env) == 0 {
 		return append([]string{"sh", "-c", `cd /work && exec "$@"`, "--"}, command...)
 	}

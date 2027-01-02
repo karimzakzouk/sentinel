@@ -60,7 +60,7 @@ func TestResolveReproTestPathWithTests_DoesNotUndoCargoPlacement(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "Cargo.toml"), []byte("[package]\nname = \"search-api\"\n"), 0o644)
 	_ = os.MkdirAll(filepath.Join(dir, "src"), 0o755)
-	_ = os.WriteFile(filepath.Join(dir, "src", "main.rs"), []byte("fn main() {}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "src", "lib.rs"), []byte("pub fn hi() {}\n"), 0o644)
 	// Mirrors search-api in eval 53249321468: recipe discovered src/main.rs as a test file.
 	// ResolveReproTestPathWithTests must NOT pull tests/search_query_none.rs back into src/.
 	got := ResolveReproTestPathWithTests(dir, "src/search_query_none.rs", "#[test]\nfn t() {}", []string{"src/main.rs"})
