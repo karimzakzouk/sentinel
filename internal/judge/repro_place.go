@@ -8,18 +8,53 @@ import (
 	"strings"
 )
 
-// ResolveReproTestPath returns the path where a reproduction test must live to be compiled with the
-// code it tests. A Go test file is only built as part of the package declared by its package clause;
-// when the proposed location's directory belongs to a different package (e.g. a `package checkout`
-// test dropped at a module root whose package is `main`), `go test` fails with "found packages" and
-// the defect is never exercised. In that case the file is placed in the unique directory whose
-// non-test Go files declare the same package (using the _test variant when the test is external).
-// Non-Go tests, matching locations, and ambiguous targets are returned unchanged.
+// ResolveReproTestPath returns the path where a reproduction test must live to be compiled and
+// executed by the repository's test runner:
+//   - Go: a _test.go file must live in a directory whose non-test Go files declare the same package.
+//   - Rust (Cargo): a .rs test file dropped under src/tests/ or src/ without a matching mod declaration
+//     in src/lib.rs or src/main.rs is silently ignored by cargo test; Cargo automatically compiles and
+//     runs every .rs file under tests/.
+//
+// Matching locations, non-matching languages, and ambiguous targets are returned unchanged.
 func ResolveReproTestPath(repoDir, reproPath, content string) string {
 	clean := filepath.ToSlash(filepath.Clean(reproPath))
-	if !strings.HasSuffix(clean, "_test.go") {
+	if strings.HasSuffix(clean, "_test.go") {
+		return resolveGoReproPath(repoDir, clean, content)
+	}
+	if strings.HasSuffix(clean, ".rs") {
+		return resolveRustReproPath(repoDir, clean)
+	}
+	return clean
+}
+
+func resolveRustReproPath(repoDir, clean string) string {
+	if _, err := os.Stat(filepath.Join(repoDir, "Cargo.toml")); err != nil {
 		return clean
 	}
+	// Already in Cargo's integration tests directory.
+	if strings.HasPrefix(clean, "tests/") && !strings.Contains(strings.TrimPrefix(clean, "tests/"), "/") {
+		return clean
+	}
+	// If placed inside src/ (e.g. src/tests/repro.rs or src/repro_test.rs), Cargo will NOT compile
+	// it unless declared with "mod <stem>;" in lib.rs or main.rs. Move to tests/<base>.rs.
+	if strings.HasPrefix(clean, "src/") {
+		stem := strings.TrimSuffix(filepath.Base(clean), ".rs")
+		declared := false
+		for _, entry := range []string{"src/lib.rs", "src/main.rs"} {
+			b, err := os.ReadFile(filepath.Join(repoDir, filepath.FromSlash(entry)))
+			if err == nil && strings.Contains(string(b), "mod "+stem) {
+				declared = true
+				break
+			}
+		}
+		if !declared {
+			return filepath.ToSlash(filepath.Join("tests", filepath.Base(clean)))
+		}
+	}
+	return clean
+}
+
+func resolveGoReproPath(repoDir, clean, content string) string {
 	declared := goPackageName(content)
 	if declared == "" {
 		return clean

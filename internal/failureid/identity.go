@@ -692,19 +692,51 @@ func truncateStr(s string, max int) string {
 }
 
 var (
-	rePytestHeader = regexp.MustCompile(`(?m)^(?:FAILED|ERROR)\s+\S+::\S+\s*-\s*`)
-	reGoTestHeader = regexp.MustCompile(`(?m)^(?:=== RUN|--- FAIL:|--- PASS:)\s+\S+.*$`)
-	reRustTestHdr  = regexp.MustCompile(`(?m)^(?:test\s+\S+\s+\.\.\.\s+(?:FAILED|ok)|----\s+\S+\s+stdout\s+----).*$`)
-	reTestFilePath = regexp.MustCompile(`(?i)[A-Za-z0-9_./-]*(?:test|spec)[A-Za-z0-9_./-]*\.(?:go|py|ts|tsx|js|jsx|rs|java|rb|cpp|cc|c)`)
+	rePytestHeader   = regexp.MustCompile(`(?m)^(?:FAILED|ERROR)\s+\S+::\S+(?:\s*-\s*)?`)
+	rePytestSection  = regexp.MustCompile(`(?m)^_{3,}\s+.*\s+_{3,}$`)
+	rePytestSetupErr = regexp.MustCompile(`(?m)^(?:ERROR|FAILED)\s+at\s+(?:setup|teardown|call)\s+of\s+\S+.*$`)
+	reGoTestHeader   = regexp.MustCompile(`(?m)^(?:=== RUN|--- FAIL:|--- PASS:)\s+\S+.*$`)
+	reRustTestHdr    = regexp.MustCompile(`(?m)^(?:test\s+\S+\s+\.\.\.\s+(?:FAILED|ok)|----\s+\S+\s+stdout\s+----).*$`)
+	reJestTestHdr    = regexp.MustCompile(`(?m)^\s*[●✕×✓]\s+.*$`)
+	reRSpecHeader    = regexp.MustCompile(`(?m)^\s*rspec\s+\S+\s+#\s+.*$`)
+	reTestFileNode   = regexp.MustCompile(`(?i)[A-Za-z0-9_./-]*(?:test|spec)[A-Za-z0-9_./-]*\.(?:go|py|ts|tsx|js|jsx|rs|java|rb|cpp|cc|c)(?:::[A-Za-z0-9_.:\[\]-]+)*`)
+	reTestFuncIdent  = regexp.MustCompile(`\b(?:test_[A-Za-z0-9_]+|Test[A-Z][A-Za-z0-9_]*)\b`)
 )
 
-// stripTestIdentifiers removes test file paths and test function names before
-// scanning for error families so naming a test "test_timeout" cannot spoof a
-// timeout failure when the test actually failed with an unrelated AssertionError.
+// stripTestIdentifiers removes test file paths, pytest/RSpec/Jest/Go/Rust test
+// headers, and test function names before scanning for error families or types
+// so naming a test "test_dns_gaierror" or "test_timeout" cannot spoof an error
+// family when the test actually failed with an unrelated setup or assertion error.
 func stripTestIdentifiers(output string) string {
 	s := rePytestHeader.ReplaceAllString(output, "")
+	s = rePytestSection.ReplaceAllString(s, "")
+	s = rePytestSetupErr.ReplaceAllString(s, "")
 	s = reGoTestHeader.ReplaceAllString(s, "")
 	s = reRustTestHdr.ReplaceAllString(s, "")
-	s = reTestFilePath.ReplaceAllString(s, "<testfile>")
+	s = reJestTestHdr.ReplaceAllString(s, "")
+	s = reRSpecHeader.ReplaceAllString(s, "")
+	s = reTestFileNode.ReplaceAllString(s, "<testfile>")
+	s = reTestFuncIdent.ReplaceAllString(s, "<testfunc>")
 	return s
+}
+
+var reAssertsErrorRaised = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\bpytest\.raises\s*\(`),
+	regexp.MustCompile(`(?i)\bassertRaises\s*\(`),
+	regexp.MustCompile(`(?i)\.to\s+raise_error\b`),
+	regexp.MustCompile(`(?i)\bexpect\s*\([^)]*\)\.toThrow\b`),
+	regexp.MustCompile(`(?i)\bassertThrows\s*\(`),
+	regexp.MustCompile(`(?i)#\[should_panic\b`),
+}
+
+// ReproAssertsError reports whether a reproduction test asserts that an exception
+// or panic IS raised (which passes on buggy code or breaks once fixed, inverting
+// the required fail-on-base / pass-on-patched contract).
+func ReproAssertsError(testSource string) (bool, string) {
+	for _, re := range reAssertsErrorRaised {
+		if m := re.FindString(testSource); m != "" {
+			return true, strings.TrimSpace(m)
+		}
+	}
+	return false, ""
 }

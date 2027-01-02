@@ -1079,7 +1079,10 @@ func executeLocalTool(absWS, name string, args map[string]any, frozenTests map[s
 		return strings.Join(listRepoFiles(absWS, 200), "\n"), nil
 
 	case "read_file":
-		rel := fmt.Sprint(args["path"])
+		rel, err := requirePathArg(args)
+		if err != nil {
+			return "", err
+		}
 		p, err := safeJoin(absWS, rel)
 		if err != nil {
 			return "", err
@@ -1110,7 +1113,10 @@ func executeLocalTool(absWS, name string, args map[string]any, frozenTests map[s
 		return out, nil
 
 	case "edit_file":
-		rel := fmt.Sprint(args["path"])
+		rel, err := requirePathArg(args)
+		if err != nil {
+			return "", err
+		}
 		p, err := safeJoin(absWS, rel)
 		if err != nil {
 			return "", err
@@ -1143,7 +1149,10 @@ func executeLocalTool(absWS, name string, args map[string]any, frozenTests map[s
 		return "edited file", nil
 
 	case "replace_lines":
-		rel := fmt.Sprint(args["path"])
+		rel, err := requirePathArg(args)
+		if err != nil {
+			return "", err
+		}
 		p, err := safeJoin(absWS, rel)
 		if err != nil {
 			return "", err
@@ -1243,6 +1252,19 @@ func asInt(v any) (int, bool) {
 	default:
 		return 0, false
 	}
+}
+
+
+func requirePathArg(args map[string]any) (string, error) {
+	v, ok := args["path"]
+	if !ok || v == nil {
+		return "", fmt.Errorf("missing required \"path\" argument")
+	}
+	s, ok := v.(string)
+	if !ok || strings.TrimSpace(s) == "" {
+		return "", fmt.Errorf("missing required \"path\" argument")
+	}
+	return strings.TrimSpace(s), nil
 }
 
 func safeJoin(base, rel string) (string, error) {
