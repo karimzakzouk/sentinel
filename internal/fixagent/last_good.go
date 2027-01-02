@@ -3,6 +3,7 @@ package fixagent
 import (
 	"context"
 	"fmt"
+	"github.com/karimzakzouk/sentinel/internal/reprobuild"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,6 +67,9 @@ func CheckReproOnLastGood(ctx context.Context, repoDir, revision, reproPath, rep
 	if err := os.WriteFile(abs, []byte(reproContent), 0o644); err != nil {
 		return LastGoodResult{}, err
 	}
+	// Register the repro in build systems that enumerate test sources (CMake targets,
+	// binary-only Rust crate modules) so the last-good run actually compiles it.
+	_, _, _ = reprobuild.RegisterReproInBuildConfig(cloneDir, rel)
 
 	runRes, err := runner(ctx, cloneDir)
 	if err != nil {

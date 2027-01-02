@@ -26,20 +26,20 @@ const (
 
 // RepairRequest carries the focused, minimal context for Stage 3 candidate generation.
 type RepairRequest struct {
-	IncidentID       string
-	BaseRepoDir      string
-	RepoMap          *codemap.RepoMap
-	Localization     LocalizationResult
-	CrashVitals      string
-	LogTail          string
-	RecentDeployDiff string
-	ReproPath        string
-	ReproContent     string
-	ReproBaseOutput  string
-	FrozenTestFiles  map[string]bool
-	SkipPatterns     []string
-	NumCandidates        int // default 4
-	MaxRetries           int // syntax/apply retries per candidate (default 2)
+	IncidentID           string
+	BaseRepoDir          string
+	RepoMap              *codemap.RepoMap
+	Localization         LocalizationResult
+	CrashVitals          string
+	LogTail              string
+	RecentDeployDiff     string
+	ReproPath            string
+	ReproContent         string
+	ReproBaseOutput      string
+	FrozenTestFiles      map[string]bool
+	SkipPatterns         []string
+	NumCandidates        int                 // default 4
+	MaxRetries           int                 // syntax/apply retries per candidate (default 2)
 	TestRunner           fixagent.TestRunner // optional sandbox test runner for bounded test-failure feedback
 	MaxTestFeedbackIters int                 // bounded test-failure repair iterations per candidate (default 2)
 }
@@ -292,8 +292,12 @@ func generateOneCandidate(
 			reproAbs := filepath.Join(wsDir, filepath.FromSlash(req.ReproPath))
 			_ = os.MkdirAll(filepath.Dir(reproAbs), 0o755)
 			if werr := os.WriteFile(reproAbs, []byte(req.ReproContent), 0o644); werr == nil {
+				regFile, regOrig, regChanged := judge.RegisterReproInBuildConfig(wsDir, req.ReproPath)
 				runRes, rerr := req.TestRunner(ctx, wsDir)
 				_ = os.Remove(reproAbs)
+				if regChanged && regFile != "" {
+					_ = os.WriteFile(regFile, regOrig, 0o644)
+				}
 				if rerr == nil && runRes.ExitCode == 0 {
 					return cand, anyApplyFailure, nil
 				}
@@ -417,9 +421,9 @@ type parsedFileEdit struct {
 }
 
 var (
-	reSummaryLine  = regexp.MustCompile(`(?im)^SUMMARY:\s*(.+)$`)
-	reFileHeader   = regexp.MustCompile("(?im)^[\\s#*>_-]*(?:\\*\\*)?(?:FILE|PATH)(?:\\*\\*)?:\\s*(?:\\*\\*)?`?([^\\s`*\"']+)(?:\\*\\*)?`?\\s*$")
-	reSRBlock      = regexp.MustCompile(`(?s)<<<<<<<\s*SEARCH\r?\n(.*?)\r?\n=======\r?\n(.*?)\r?\n>>>>>>>\s*REPLACE`)
+	reSummaryLine = regexp.MustCompile(`(?im)^SUMMARY:\s*(.+)$`)
+	reFileHeader  = regexp.MustCompile("(?im)^[\\s#*>_-]*(?:\\*\\*)?(?:FILE|PATH)(?:\\*\\*)?:\\s*(?:\\*\\*)?`?([^\\s`*\"']+)(?:\\*\\*)?`?\\s*$")
+	reSRBlock     = regexp.MustCompile(`(?s)<<<<<<<\s*SEARCH\r?\n(.*?)\r?\n=======\r?\n(.*?)\r?\n>>>>>>>\s*REPLACE`)
 )
 
 func parsePlainTextEdits(text string, format EditFormat, rm *codemap.RepoMap) ([]parsedFileEdit, string, error) {

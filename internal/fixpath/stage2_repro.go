@@ -19,26 +19,26 @@ import (
 
 // ReproStageRequest carries the clean, isolated inputs for Stage 2 model-written repro generation.
 type ReproStageRequest struct {
-	IncidentID          string
-	WorkspaceDir        string
-	RepoMap             *codemap.RepoMap
-	Localization        LocalizationResult
-	FailureIdentity     failureid.FailureIdentity
-	CrashVitals         string
-	LogTail             string
-	TestCommand         []string
-	BaselineTestCount   int
+	IncidentID                    string
+	WorkspaceDir                  string
+	RepoMap                       *codemap.RepoMap
+	Localization                  LocalizationResult
+	FailureIdentity               failureid.FailureIdentity
+	CrashVitals                   string
+	LogTail                       string
+	TestCommand                   []string
+	BaselineTestCount             int
 	FrozenTestFiles               map[string]bool
 	DiscoveredTestFiles           []string
 	DependencySummary             string
-	SkipPatterns        []string
-	LastGoodRevision    string
-	SandboxImage        string
-	MaxAttempts         int
-	TestRunner          fixagent.TestRunner
+	SkipPatterns                  []string
+	LastGoodRevision              string
+	SandboxImage                  string
+	MaxAttempts                   int
+	TestRunner                    fixagent.TestRunner
 	CorrespondenceCheck           func(ctx context.Context, output string) failureid.CorrespondenceResult
 	CorrespondenceCheckWithSource func(ctx context.Context, output, reproSource string, inc failureid.FailureIdentity) failureid.CorrespondenceResult
-	OnReproAttempt      func(rec core.ReproAttemptRecord)
+	OnReproAttempt                func(rec core.ReproAttemptRecord)
 }
 
 // ReproArtifact is an empirically verified reproduction test (failed on base with matching
@@ -264,7 +264,7 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 		if req.LastGoodRevision != "" {
 			lg, _ := fixagent.CheckReproOnLastGood(ctx, absWS, req.LastGoodRevision, reproPath, content, req.TestRunner)
 			if lg.Checked && !lg.Passed && !lg.Inconclusive {
-				_ = os.Remove(absPath)
+				cleanupRepro()
 				rec.Accepted = false
 				rec.RejectedAs = "failed_on_last_good"
 				rec.FailureReason = fmt.Sprintf("repro test ALSO failed on last-known-good revision %s", req.LastGoodRevision)

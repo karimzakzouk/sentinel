@@ -65,18 +65,18 @@ func NewFixPipeline(
 		not = notify.NoopNotifier{}
 	}
 	return &FixPipeline{
-		resolver: res,
-		agent:    ag,
-		judge:    jdg,
-		forge:    fg,
-		forgeCfg: fgCfg,
-		store:    st,
-		ledger:   led,
-		notifier: not,
-		budget:   budget,
+		resolver:   res,
+		agent:      ag,
+		judge:      jdg,
+		forge:      fg,
+		forgeCfg:   fgCfg,
+		store:      st,
+		ledger:     led,
+		notifier:   not,
+		budget:     budget,
 		maxTries:   3,
 		candidates: 4,
-		ds:       newDeferredRuntime(),
+		ds:         newDeferredRuntime(),
 	}
 }
 
@@ -674,6 +674,9 @@ func commitAndPushFix(ctx context.Context, baseDir, branch string, prop fixagent
 		if err := os.WriteFile(abs, []byte(prop.ReproTestContent), 0o644); err != nil {
 			return err
 		}
+		// Keep build-system registration (CMake target, binary-crate test module) in the committed PR
+		// so the reproduction test is actually compiled by the repository's own build.
+		_, _, _ = judge.RegisterReproInBuildConfig(baseDir, reproRel)
 	}
 	if err := run("add", "-A"); err != nil {
 		return err
