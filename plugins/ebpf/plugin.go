@@ -285,11 +285,20 @@ func (p *Plugin) ScrapeOnce(ctx context.Context, sink plugin.EventSink) {
 			Value:    w.RequestRateRPS,
 			Unit:     "req/s",
 			Message:  fmt.Sprintf("%s %.2f req/s, error_rate=%.1f%%, p95=%.1fms", w.Protocol, w.RequestRateRPS, w.ErrorRate*100, w.P95LatencyMs),
-			Labels: map[string]string{
-				"source":    "ebpf",
-				"protocol":  w.Protocol,
-				"namespace": w.Namespace,
-			},
+			Labels: func() map[string]string {
+				m := map[string]string{
+					"source":    "ebpf",
+					"protocol":  w.Protocol,
+					"namespace": w.Namespace,
+				}
+				if w.TopMethod != "" {
+					m["top_method"] = w.TopMethod
+				}
+				if w.TopRoute != "" {
+					m["top_route"] = w.TopRoute
+				}
+				return m
+			}(),
 			ObservedAt: w.ObservedAt,
 		})
 

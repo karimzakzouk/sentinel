@@ -71,12 +71,25 @@ func ExtractFailingRequestWithRuntime(
 	probes := probePathSet(runtimeSpec, replay)
 
 	var msgReq *CapturedRequest
+	var normalTrafficReq *CapturedRequest
 	var probeReq *CapturedRequest
 	var probeFailedExplicitly bool
 
 	for _, s := range inc.Signals {
-		if s.Kind == core.SignalProbeFailure {
+		isSyntheticMonitor := s.Name == "http_probe_failure" ||
+			strings.EqualFold(s.Labels["source"], "prober") ||
+			strings.Contains(strings.ToLower(s.Message), "synthetic probe")
+		if s.Kind == core.SignalProbeFailure && !isSyntheticMonitor {
 			probeFailedExplicitly = true
+		}
+		if normalTrafficReq == nil {
+			if tr := strings.TrimSpace(s.Labels["top_route"]); tr != "" && strings.HasPrefix(tr, "/") && !isProbePath(tr, probes) {
+				tm := strings.ToUpper(firstNonEmpty(s.Labels["top_method"], "GET"))
+				normalTrafficReq = buildCaptured(tm, tr, 0, "", rawLogs, "ebpf_traffic")
+			}
+		}
+		if isSyntheticMonitor {
+			continue
 		}
 		route := firstNonEmpty(s.Labels["http.route"], s.Labels["route"], s.Labels["url.path"], s.Labels["path"])
 		if route != "" && strings.HasPrefix(route, "/") {
@@ -145,7 +158,13 @@ func ExtractFailingRequestWithRuntime(
 		return buildCaptured(strings.ToUpper(m[1]), m[2], status, body, rawLogs, "log")
 	}
 
-	// 4. Only allow replaying a probe path if the incident explicitly had a probe failure and no non-probe route failed.
+	// 4. For time/load-dependent failures (OOM/crash/restart) with no failing route,
+	// replay the observed normal application traffic route (excluding probe paths).
+	if normalTrafficReq != nil && isTimeOrLoadDependentFailure(inc, rawLogs) {
+		return normalTrafficReq
+	}
+
+	// 5. Only allow replaying a probe path if a non-synthetic probe failure explicitly occurred.
 	if probeFailedExplicitly && probeReq != nil {
 		return probeReq
 	}

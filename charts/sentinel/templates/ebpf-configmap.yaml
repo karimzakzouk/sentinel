@@ -20,7 +20,7 @@ data:
       instrumentations:
         - http
         - grpc
-      ttl: 5m
+      ttl: 2m
     routes:
       unmatched: heuristic
     attributes:
@@ -32,6 +32,10 @@ data:
       instrument:
         - k8s_namespace: "*"
       exclude_instrument:
+        - k8s_pod_labels:
+            app.kubernetes.io/part-of: sentinel
+        - k8s_pod_labels:
+            sentinel.io/sandbox: "true"
         - k8s_pod_labels:
             app.kubernetes.io/component: ebpf-agent
         {{- range ((.Values.ebpf).excludeNamespaces | default (list "kube-system")) }}

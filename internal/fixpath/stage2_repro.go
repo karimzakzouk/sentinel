@@ -59,7 +59,7 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 	}
 	maxAttempts := req.MaxAttempts
 	if maxAttempts <= 0 {
-		maxAttempts = 4
+		maxAttempts = 5
 	}
 	absWS, err := filepath.Abs(req.WorkspaceDir)
 	if err != nil {
@@ -248,8 +248,14 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 						depInfo = "none (sealed sandbox)"
 					}
 					lastFeedback = fmt.Sprintf("ENVIRONMENTAL FAILURE (not the production bug): %s\nActive sandbox dependencies: %s\nExercise the production code directly in-process (e.g. httptest.NewServer, TestClient(app), supertest, or unit call) or connect only to the active sandbox dependencies listed above rather than an unstarted localhost server or unreachable external host.\nSalient output:\n%s", corr.Reason, depInfo, salient)
+				case "compile_or_setup_error":
+					lastFeedback = fmt.Sprintf("COMPILE / SYNTAX / RUNNER ERROR (%s): %s\nCheck the repository's build/test config and existing test conventions above, fix EVERY compiler/parser error below, and output a complete replacement file.\nExact compiler/runner output:\n%s", corr.RejectedAs, corr.Reason, ExtractSalientFailure(runRes.Output, 2400))
 				case "not_executed":
-					lastFeedback = fmt.Sprintf("TEST NOT EXECUTED: %s\nSalient output:\n%s", corr.Reason, salient)
+					namingHint := ""
+					if len(req.DiscoveredTestFiles) > 0 {
+						namingHint = fmt.Sprintf("\nYour new test file MUST follow the exact directory and filename convention used by existing tests (e.g. %s) so the test runner discovers and executes it.", strings.Join(req.DiscoveredTestFiles[:min(3, len(req.DiscoveredTestFiles))], ", "))
+					}
+					lastFeedback = fmt.Sprintf("TEST NOT EXECUTED: %s%s\nSalient output:\n%s", corr.Reason, namingHint, salient)
 				default:
 					lastFeedback = fmt.Sprintf("Test failed for the wrong reason (%s): %s\nSalient test/compiler output:\n%s", corr.RejectedAs, corr.Reason, salient)
 				}
@@ -345,6 +351,30 @@ func buildStage2Prompt(req ReproStageRequest) string {
 			chars += len(snippet)
 			b.WriteString(snippet)
 			b.WriteString("\n")
+		}
+
+		// Include root build/test runner config files (bounded) so the model matches exact compiler/runner syntax.
+		cfgChars := 0
+		cfgShown := 0
+		for _, f := range req.RepoMap.Files {
+			if !isBuildOrTestConfigFile(f) {
+				continue
+			}
+			if rng, err := req.RepoMap.ReadRange(f, 1, 80); err == nil {
+				if cfgChars+len(rng) > 5500 {
+					break
+				}
+				if cfgShown == 0 {
+					b.WriteString("\nProject Build & Test Runner Configuration:\n")
+				}
+				b.WriteString(rng)
+				b.WriteString("\n")
+				cfgChars += len(rng)
+				cfgShown++
+				if cfgShown >= 4 {
+					break
+				}
+			}
 		}
 
 		// Show test bootstrap/helper files (e.g. conftest, spec_helper, test_helper, setup) first,
@@ -541,4 +571,18 @@ func isTestBootstrapFile(path string) bool {
 		return true
 	}
 	return inTestDir && (strings.Contains(base, "helper") || strings.Contains(base, "setup") || strings.Contains(base, "fixture"))
+}
+
+func isBuildOrTestConfigFile(path string) bool {
+	if strings.Contains(filepath.ToSlash(path), "/") {
+		return false
+	}
+	low := strings.ToLower(path)
+	switch {
+	case low == "package.json" || low == "pom.xml" || low == "cargo.toml" || low == "pyproject.toml" || low == "pytest.ini" || low == "go.mod" || low == "cmakelists.txt" || low == "gemfile":
+		return true
+	case strings.HasPrefix(low, "tsconfig") || strings.HasPrefix(low, "jest.config") || strings.HasPrefix(low, "babel.config") || strings.HasPrefix(low, "vitest.config") || strings.HasPrefix(low, "build.gradle"):
+		return true
+	}
+	return false
 }

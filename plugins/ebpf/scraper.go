@@ -224,6 +224,8 @@ type GoldenSignalWindow struct {
 	TopErrorCode        string
 	TopErrorMethod      string
 	TopErrorRoute       string
+	TopMethod           string
+	TopRoute            string
 	RequestRateRPS      float64
 	ErrorRate           float64
 	MeanLatencyMs       float64
@@ -261,6 +263,7 @@ type workloadAccum struct {
 	statusClasses  map[string]float64
 	errCodeCounts  map[string]float64
 	errMethodRoute map[string]float64
+	allMethodRoute map[string]float64
 	buckets        map[float64]float64
 }
 
@@ -330,6 +333,7 @@ func (d *seriesDeltaTracker) DeltaFromScrape(
 				statusClasses:  make(map[string]float64),
 				errCodeCounts:  make(map[string]float64),
 				errMethodRoute: make(map[string]float64),
+				allMethodRoute: make(map[string]float64),
 				buckets:        make(map[float64]float64),
 			}
 			accums[accKey] = acc
@@ -345,14 +349,17 @@ func (d *seriesDeltaTracker) DeltaFromScrape(
 			if statusClass != "" {
 				acc.statusClasses[statusClass] += delta
 			}
+			mrAll := formatMethodRoute(proto, enriched)
+			if mrAll != "" {
+				acc.allMethodRoute[mrAll] += delta
+			}
 			if isServerErr {
 				acc.errorCount += delta
 				if code != "" {
 					acc.errCodeCounts[code] += delta
 				}
-				mr := formatMethodRoute(proto, enriched)
-				if mr != "" {
-					acc.errMethodRoute[mr] += delta
+				if mrAll != "" {
+					acc.errMethodRoute[mrAll] += delta
 				}
 			} else if isClientErr {
 				acc.clientErrCount += delta
@@ -523,6 +530,8 @@ func finalizeWindows(accums map[string]*workloadAccum, dt time.Duration, now tim
 		topCode := topMapKey(acc.errCodeCounts)
 		topMR := topMapKey(acc.errMethodRoute)
 		topMethod, topRoute := splitMethodRoute(topMR)
+		allMR := topMapKey(acc.allMethodRoute)
+		allMethod, allRoute := splitMethodRoute(allMR)
 
 		revHint := ""
 		if len(acc.revisions) == 1 {
@@ -550,6 +559,8 @@ func finalizeWindows(accums map[string]*workloadAccum, dt time.Duration, now tim
 			TopErrorCode:        topCode,
 			TopErrorMethod:      topMethod,
 			TopErrorRoute:       topRoute,
+			TopMethod:           allMethod,
+			TopRoute:            allRoute,
 			RequestRateRPS:      acc.totalCount / dtSec,
 			ErrorRate:           acc.errorCount / acc.totalCount,
 			MeanLatencyMs:       meanMs,

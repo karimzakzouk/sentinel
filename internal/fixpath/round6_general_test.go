@@ -200,3 +200,27 @@ func TestRankPassingCandidatesPrefersFewerHunksAndCriticVetoesUnrelatedHunks(t *
 		t.Fatalf("expected critic veto for unrelated hunk, got veto=%v reason=%q err=%v", veto, reason, err)
 	}
 }
+
+func TestSyntheticMonitorExcludedAndNormalTrafficRetainedForLoadReplay(t *testing.T) {
+	rt := &discovery.WorkloadRuntimeSpec{ReadinessPath: "/ready", LivenessPath: "/health"}
+	inc := core.Incident{
+		ID: "inc-user-oom",
+		Signals: []core.Signal{
+			{Kind: core.SignalProbeFailure, Name: "http_probe_failure", Labels: map[string]string{"url": "http://user-api:8080/ready"}, Message: "synthetic probe http://user-api:8080/ready failing"},
+			{Kind: core.SignalHardFailure, Name: "CrashLoopBackOff", Message: "OOMKilled exit code 137"},
+			{Kind: core.SignalMetricSample, Name: "http.request_rate", Labels: map[string]string{"source": "ebpf", "top_method": "POST", "top_route": "/auth/login"}},
+		},
+	}
+	got := ExtractFailingRequestWithRuntime(inc, "", failureid.FailureIdentity{}, rt, nil)
+	if got == nil || got.Method != "POST" || got.Path != "/auth/login" || got.Source != "ebpf_traffic" {
+		t.Fatalf("expected normal eBPF traffic POST /auth/login (not synthetic /ready), got %+v", got)
+	}
+	// Without normal traffic, synthetic probe must still NOT be replayed.
+	incNoTraffic := core.Incident{
+		ID:      "inc-synth-only",
+		Signals: inc.Signals[:1],
+	}
+	if got2 := ExtractFailingRequestWithRuntime(incNoTraffic, "", failureid.FailureIdentity{}, rt, nil); got2 != nil {
+		t.Fatalf("expected nil for Sentinel synthetic probe failure, got %+v", got2)
+	}
+}

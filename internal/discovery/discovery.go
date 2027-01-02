@@ -389,7 +389,7 @@ func (d *Discoverer) DiscoverForEntity(ctx context.Context, incidentID string, e
 					Services:            cand.Services,
 					DependencySummary:   depPlan.Summary(),
 					RuntimeSpec:         runtimeSpecFromClusterOrRepo(baseRepoDir, clusterCtx),
-					ReplayRecipe:        DeriveReplayRecipe(baseRepoDir, runtimeSpecFromClusterOrRepo(baseRepoDir, clusterCtx)),
+					ReplayRecipe:        d.prepareReplayRecipe(ctx, incidentID, baseRepoDir, cand, runtimeSpecFromClusterOrRepo(baseRepoDir, clusterCtx), timeout),
 					BaselineTestCount:   count,
 					DiscoveredTestFiles: discoveredFiles,
 					TestFileGlobs:       cand.TestFileGlobs,
@@ -1569,4 +1569,36 @@ func filterTestFilePaths(paths []string) []string {
 		}
 	}
 	return out
+}
+
+// prepareReplayRecipe derives the service's ReplayRecipe from its Dockerfile/PodSpec and
+// pre-resolves any declared BuildCommands once with network egress inside the warm sandbox
+// pod during the discovery prepare phase, so sealed offline Stage 0 replay has all build
+// plugins and dependencies cached without per-ecosystem tables.
+func (d *Discoverer) prepareReplayRecipe(ctx context.Context, incidentID, repoDir string, cand RecipeCandidate, rt *WorkloadRuntimeSpec, timeout time.Duration) *ReplayRecipe {
+	rr := DeriveReplayRecipe(repoDir, rt)
+	if rr == nil || len(rr.BuildCommands) == 0 || d.sandbox == nil || cand.SandboxImage == "" {
+		return rr
+	}
+	prepTimeout := timeout
+	if prepTimeout <= 0 || prepTimeout > 2*time.Minute {
+		prepTimeout = 2 * time.Minute
+	}
+	for i, cmd := range rr.BuildCommands {
+		if len(cmd) == 0 {
+			continue
+		}
+		_, _ = d.sandbox.Run(ctx, core.SandboxRunRequest{
+			RunID:         fmt.Sprintf("%s-prep-build-%d", incidentID, i),
+			SessionKey:    incidentID,
+			RepoDir:       repoDir,
+			Image:         cand.SandboxImage,
+			Command:       cmd,
+			Env:           cand.Env,
+			Services:      cand.Services,
+			Timeout:       prepTimeout,
+			NetworkEgress: true,
+		})
+	}
+	return rr
 }

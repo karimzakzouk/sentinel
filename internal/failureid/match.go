@@ -68,6 +68,18 @@ func Match(incident FailureIdentity, repro OutputIdentity) CorrespondenceResult 
 		}
 	}
 
+	// Gate 1a: Reject standalone environment/connectivity repros that never exercise production code
+	// (e.g. a test that only runs socket.getaddrinfo or opens a TCP socket without calling any project code).
+	if repro.ReproSource != "" && (len(incident.ProjectFrames) > 0 || len(incident.LocalizedFiles) > 0) &&
+		len(repro.ProjectFrames) == 0 && !reproSourceExercisesProjectCode(repro.ReproSource, incident) {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "environmental_failure",
+			Reason:     "reproduction test did not exercise any localized production code (zero project stack frames and no production module reference); standalone environment/connectivity checks are not valid repros",
+		}
+	}
+
 	// Gate 1b: Mechanically reject environmental/sandbox-dependency failures (connection refused
 	// to an unstarted server or missing DB, DNS failures to unavailable external deps, missing
 	// compiled test executable) when they are distinct from the production incident's mechanism.
@@ -726,4 +738,53 @@ func DetectNotExecutedFailure(rawOutput string) (bool, string) {
 		return true, fmt.Sprintf("test command/executable was not executed (%s)", m)
 	}
 	return false, ""
+}
+
+// reproSourceExercisesProjectCode checks whether a model-written repro test actually imports
+// or references at least one localized production file/module/symbol (not just stdlib/socket checks).
+func reproSourceExercisesProjectCode(src string, inc FailureIdentity) bool {
+	if strings.TrimSpace(src) == "" {
+		return true
+	}
+	lowSrc := strings.ToLower(src)
+	for _, sym := range inc.LocalizedSymbols {
+		s := strings.ToLower(strings.TrimSpace(sym))
+		if len(s) >= 3 && strings.Contains(lowSrc, s) {
+			return true
+		}
+	}
+	checkFile := func(f string) bool {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			return false
+		}
+		base := strings.ToLower(f)
+		if idx := strings.LastIndexAny(base, "/\\"); idx >= 0 {
+			base = base[idx+1:]
+		}
+		if dot := strings.LastIndexByte(base, '.'); dot > 0 {
+			base = base[:dot]
+		}
+		if len(base) >= 3 && base != "main" && base != "init" && base != "index" && strings.Contains(lowSrc, base) {
+			return true
+		}
+		// Check dotted module path (e.g. app/tasks.py -> app.tasks or from app import tasks)
+		mod := strings.ToLower(strings.TrimSuffix(f, ".py"))
+		mod = strings.ReplaceAll(mod, "/", ".")
+		if len(mod) >= 4 && strings.Contains(lowSrc, mod) {
+			return true
+		}
+		return false
+	}
+	for _, f := range inc.LocalizedFiles {
+		if checkFile(f) {
+			return true
+		}
+	}
+	for _, fr := range inc.ProjectFrames {
+		if checkFile(fr.File) {
+			return true
+		}
+	}
+	return false
 }

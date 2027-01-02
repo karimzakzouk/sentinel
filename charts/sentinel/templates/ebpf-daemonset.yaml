@@ -90,6 +90,8 @@ spec:
           env:
             - name: OTEL_EBPF_CONFIG_PATH
               value: /etc/obi/obi-config.yaml
+            - name: GOMEMLIMIT
+              value: "768MiB"
           ports:
             - name: metrics
               containerPort: {{ (.Values.ebpf).metricsPort | default 8999 }}

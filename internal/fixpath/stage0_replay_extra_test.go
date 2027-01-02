@@ -28,9 +28,10 @@ func TestExtractFailingRequest_ProbeURLAndOutboundFilter(t *testing.T) {
 			Labels: map[string]string{"url": "http://user-api.marketly.svc.cluster.local:8080/ready"},
 		}},
 	}
+	// Sentinel's own synthetic monitor probe (http_probe_failure) must NOT become a replay target.
 	req := ExtractFailingRequest(inc, "", failureid.FailureIdentity{})
-	if req == nil || req.Method != "GET" || req.Path != "/ready" {
-		t.Fatalf("expected GET /ready from probe url, got %+v", req)
+	if req != nil {
+		t.Fatalf("expected Sentinel synthetic http_probe_failure to be excluded, got %+v", req)
 	}
 
 	outboundLog := `WARN CarrierClient : carrier quote call failed: I/O error on POST request for "https://api.example-carrier.com/v1/quote"`
@@ -83,9 +84,9 @@ func TestTryDeterministicReplay_LLMFallbackEmpiricalVerifyAndCache(t *testing.T)
 	prov := &staticReplayLLM{reply: `{"build_commands":[],"start_command":["python3","server.py"],"env":{},"port":8080,"health_path":"/health"}`}
 	inc := core.Incident{
 		Signals: []core.Signal{{
-			Kind:   core.SignalProbeFailure,
-			Name:   "http_probe_failure",
-			Labels: map[string]string{"url": "http://demo:8080/health"},
+			Kind:   core.SignalMetricSample,
+			Name:   "http.error_rate_anomaly",
+			Labels: map[string]string{"source": "ebpf", "method": "GET", "route": "/items", "status_code": "500"},
 		}},
 	}
 	calls := 0
