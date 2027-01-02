@@ -379,6 +379,10 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 					if !corr.Matched && failID.Ambiguous && !outID.IsCompileOrSetupError {
 						if llmCorr, cErr := fp.judge.ProposeCorrespondence(cCtx, failID, incEvidence, outID); cErr == nil {
 							corr = llmCorr
+						} else if fp.agent != nil && fp.agent.Provider() != nil {
+							if llmCorr2, cErr2 := failureid.ProposeCorrespondence(cCtx, fp.agent.Provider(), failID, incEvidence, outID); cErr2 == nil {
+								corr = llmCorr2
+							}
 						}
 					}
 					return corr

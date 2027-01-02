@@ -257,7 +257,7 @@ func runOneFixture(t *testing.T, spec fixtureSpec, v2SHA, errorLogs string, runI
 
 	sbx := sandbox.NewLocal()
 	disc := discovery.New(sbx, llmCli, led)
-	jdg := judge.New(sbx, led).WithDiscoverer(disc)
+	jdg := judge.New(sbx, led).WithDiscoverer(disc).WithLLM(llmCli)
 	ag := fixagent.New(llmCli, led, 14)
 	res := resolver.New(nil)
 	fp := engine.NewFixPipeline(res, ag, jdg, fg, fgCfg, st, led, notify.NoopNotifier{}, budget).
