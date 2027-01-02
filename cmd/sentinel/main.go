@@ -267,6 +267,7 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 			WithEndpointReporter(llmHTTP).
 			WithDailyCap(llmDailyCap).
 			WithDeferredRetry(cfg.LLM.DeferredRetry).
+			WithCandidates(cfg.FixPipeline.Candidates).
 			WithMaxConcurrent(maxConc))
 	}
 

@@ -81,7 +81,7 @@ func TestFixPipeline_AllEndpointsExhaustedRecordsStateNotifiesAndRetries(t *test
 	}))
 	defer ep1.Close()
 
-	ep2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	ep2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := ep2Calls.Add(1)
 		if n == 1 {
 			w.Header().Set("Retry-After", "1")
@@ -90,43 +90,30 @@ func TestFixPipeline_AllEndpointsExhaustedRecordsStateNotifiesAndRetries(t *test
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if n == 2 {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"choices": []map[string]any{{"message": map[string]any{
-					"role": "assistant",
-					"tool_calls": []map[string]any{
-						{"id": "r1", "type": "function", "function": map[string]any{
-							"name":      "submit_repro_test",
-							"arguments": `{"repro_test_path":"repro_test.go","content":"package demo\nimport \"testing\"\nfunc TestNil(t *testing.T){ if Len(nil) != 0 { t.Fatal() } }\n"}`,
-						}},
-					},
-				}}},
-			})
-			return
+		var reqBody struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
 		}
-		if n == 3 {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"choices": []map[string]any{{"message": map[string]any{
-					"role": "assistant",
-					"tool_calls": []map[string]any{
-						{"id": "1", "type": "function", "function": map[string]any{
-							"name":      "edit_file",
-							"arguments": `{"path":"app.go","old_string":"return len(*s)","new_string":"if s == nil { return 0 }; return len(*s)"}`,
-						}},
-					},
-				}}},
-			})
-			return
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		sys := ""
+		if len(reqBody.Messages) > 0 {
+			sys = reqBody.Messages[0].Content
+		}
+		reply := "VERDICT: PASS\nREASON: guards nil pointer"
+		switch {
+		case strings.Contains(sys, "localizer"):
+			reply = "HYPOTHESIS: Len dereferences nil string pointer\nFILE: app.go SYMBOL: Len RATIONALE: missing nil check\n"
+		case strings.Contains(sys, "reproduction test"):
+			reply = "PATH: repro_test.go\n```go\npackage demo\nimport \"testing\"\nfunc TestNil(t *testing.T){ if Len(nil) != 0 { t.Fatal() } }\n```\n"
+		case strings.Contains(sys, "repair engineer"):
+			reply = "SUMMARY: guard nil string pointer\nFILE: app.go\n```go\npackage demo\nfunc Len(s *string) int {\n\tif s == nil {\n\t\treturn 0\n\t}\n\treturn len(*s)\n}\n```\n"
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{{"message": map[string]any{
-				"role": "assistant",
-				"tool_calls": []map[string]any{
-					{"id": "3", "type": "function", "function": map[string]any{
-						"name":      "submit_fix",
-						"arguments": `{"summary":"guard nil string pointer"}`,
-					}},
-				},
+				"role":    "assistant",
+				"content": reply,
 			}}},
 		})
 	}))
@@ -393,11 +380,11 @@ func TestFixPipeline_EachIncidentGetsFreshFullBudget(t *testing.T) {
 	led := ledger.New(st)
 	// Per-incident limit 100 tokens; each response costs 30, and the agent stops at maxSteps=3,
 	// so one incident spends ~120 tokens: under its own 200 limit, but two incidents together exceed 200 (a shared tracker would block incident 2).
-	limits := llm.NewBudgetTracker(300, 100)
+	limits := llm.NewBudgetTracker(400, 100)
 	client := llm.NewHTTPClient(config.LLMConfig{Endpoints: []config.LLMEndpointConfig{{Name: "ep1", Protocol: "openai", BaseURL: srv.URL, Model: "m1"}}}, nil)
 	res := resolver.New(map[string]config.RepoRef{"prod/demo": {RepoURL: "file://" + repoDir, BaseBranch: "main"}})
 	not := &recordingNotifier{}
-	fp := engine.NewFixPipeline(res, fixagent.New(client, led, 3), judge.New(sandbox.NewLocal(), led), nil, config.ForgeConfig{}, st, led, not, limits)
+	fp := engine.NewFixPipeline(res, fixagent.New(client, led, 3), judge.New(sandbox.NewLocal(), led), nil, config.ForgeConfig{}, st, led, not, limits).WithCandidates(1)
 
 	for _, id := range []string{"inc-a", "inc-b"} {
 		before := calls.Load()

@@ -51,7 +51,7 @@ type deferredProvider struct {
 	clock    *deferredClock
 }
 
-func (p *deferredProvider) Chat(_ context.Context, _ llm.ChatRequest) (llm.ChatResponse, error) {
+func (p *deferredProvider) Chat(_ context.Context, req llm.ChatRequest) (llm.ChatResponse, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.calls++
@@ -62,16 +62,20 @@ func (p *deferredProvider) Chat(_ context.Context, _ llm.ChatRequest) (llm.ChatR
 		}
 	}
 	p.success++
-	var calls []llm.ToolCall
-	if p.success%2 == 1 {
-		calls = []llm.ToolCall{
-			{ID: "edit", Name: "edit_file", Arguments: `{"path":"app.go","old_string":"return len(*s)","new_string":"if s == nil { return 0 }; return len(*s)"}`},
-			{ID: "repro", Name: "edit_file", Arguments: `{"path":"repro_test.go","old_string":"","new_string":"package demo\nimport \"testing\"\nfunc TestNil(t *testing.T){ if Len(nil) != 0 { t.Fatal() } }\n"}`},
-		}
-	} else {
-		calls = []llm.ToolCall{{ID: "submit", Name: "submit_fix", Arguments: `{"summary":"guard nil","repro_test_path":"repro_test.go"}`}}
+	sys := ""
+	if len(req.Messages) > 0 {
+		sys = req.Messages[0].Content
 	}
-	return llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: calls}}, nil
+	reply := "VERDICT: PASS\nREASON: guards nil pointer"
+	switch {
+	case strings.Contains(sys, "localizer"):
+		reply = "HYPOTHESIS: Len dereferences nil pointer\nFILE: app.go SYMBOL: Len RATIONALE: missing nil check\n"
+	case strings.Contains(sys, "reproduction test"):
+		reply = "PATH: repro_test.go\n```go\npackage demo\nimport \"testing\"\nfunc TestNil(t *testing.T){ if Len(nil) != 0 { t.Fatal() } }\n```\n"
+	case strings.Contains(sys, "repair engineer"):
+		reply = "SUMMARY: guard nil\nFILE: app.go\n```go\npackage demo\nfunc Len(s *string) int {\n\tif s == nil {\n\t\treturn 0\n\t}\n\treturn len(*s)\n}\n```\n"
+	}
+	return llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, Content: reply}}, nil
 }
 
 func (p *deferredProvider) Calls() int {

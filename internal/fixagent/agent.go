@@ -87,6 +87,8 @@ type Agent struct {
 	maxSteps int
 }
 
+func (a *Agent) Provider() llm.Provider { return a.provider }
+
 func New(prov llm.Provider, led *ledger.Ledger, maxSteps int) *Agent {
 	if maxSteps <= 0 {
 		maxSteps = 16

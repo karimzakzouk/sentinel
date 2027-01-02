@@ -3,6 +3,7 @@ package fixpath
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -575,5 +576,9 @@ func isBudgetOrCancel(err error) bool {
 	if err == nil {
 		return false
 	}
-	return err == context.Canceled || err == context.DeadlineExceeded || strings.Contains(err.Error(), "budget exceeded")
+	var exhausted *llm.AllEndpointsExhaustedError
+	if errors.As(err, &exhausted) {
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, llm.ErrBudgetExceeded) || strings.Contains(err.Error(), "budget exceeded")
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/karimzakzouk/sentinel/internal/discovery"
 	"github.com/karimzakzouk/sentinel/internal/failureid"
 	"github.com/karimzakzouk/sentinel/internal/fixagent"
+	"github.com/karimzakzouk/sentinel/internal/fixpath"
 	"github.com/karimzakzouk/sentinel/internal/forge"
 	"github.com/karimzakzouk/sentinel/internal/judge"
 	"github.com/karimzakzouk/sentinel/internal/ledger"
@@ -41,6 +42,8 @@ type FixPipeline struct {
 	budget           *llm.BudgetTracker // limits template only; each Run gets a fresh tracker
 	daily            *llm.DailyCap
 	maxTries         int
+	candidates       int
+	policyMode       string
 	runTimeout       time.Duration
 	ds               *deferredRuntime
 	endpointReporter interface{ LastUsed() (string, string) }
@@ -71,7 +74,8 @@ func NewFixPipeline(
 		ledger:   led,
 		notifier: not,
 		budget:   budget,
-		maxTries: 3,
+		maxTries:   3,
+		candidates: 4,
 		ds:       newDeferredRuntime(),
 	}
 }
@@ -89,6 +93,18 @@ func (fp *FixPipeline) WithEndpointReporter(r interface{ LastUsed() (string, str
 
 func (fp *FixPipeline) WithRunTimeout(d time.Duration) *FixPipeline {
 	fp.runTimeout = d
+	return fp
+}
+
+func (fp *FixPipeline) WithCandidates(n int) *FixPipeline {
+	if n > 0 {
+		fp.candidates = n
+	}
+	return fp
+}
+
+func (fp *FixPipeline) WithPolicyMode(mode string) *FixPipeline {
+	fp.policyMode = mode
 	return fp
 }
 
@@ -303,61 +319,15 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 		}
 
 		feedback := ""
-		for attempt := 1; exhaustedErr == nil && attempt <= fp.maxTries; attempt++ {
-			agentDir, err := os.MkdirTemp("", "sentinel-agent-*")
-			if err != nil {
-				return
-			}
-			if err := judge.SnapshotBaseRepo(ctx, baseDir, agentDir); err != nil {
-				log.Printf("fix-pipeline[%s]: attempt %d snapshot base repo failed: %v", inc.ID, attempt, err)
-				_ = os.RemoveAll(agentDir)
-				return
-			}
-
-			logsWithFeedback := errorLogs
-			if feedback != "" {
-				logsWithFeedback = errorLogs + "\n\nPrevious Judge rejection feedback (fix this in your next attempt):\n" + feedback
-			}
-
+		if exhaustedErr == nil {
 			recentDiff, triggerSummary, lastGoodRev := extractRecentDeployDiff(ctx, baseDir, inc, x.job.PreviousImages)
-			fixReq := fixagent.FixRequest{
-				IncidentID:           inc.ID,
-				WorkspaceDir:         agentDir,
-				RootCauseDefect:      rootCause,
-				ErrorLogs:            logsWithFeedback,
-				ErrorSignature:       errSig,
-				TriggerChangeSummary: triggerSummary,
-				RecentDeployDiff:     recentDiff,
-				LastGoodRevision:     lastGoodRev,
-				FrozenTestFiles:      frozenTestSet,
-			}
+			var runSeq int
+			var testRunner fixagent.TestRunner
 			if frozenRecipe != nil && frozenRecipe.Verified && len(frozenRecipe.TestCommand) > 0 {
 				recCopy := *frozenRecipe
-				fixReq.TestCommand = recCopy.TestCommand
-				fixReq.BaselineTestCount = recCopy.BaselineTestCount
-				fixReq.SkipPatterns = recCopy.SkipPatterns
-				fixReq.SignatureMatcher = judge.SignatureMatchesOutput
-				fixReq.ReproPathResolver = judge.ResolveReproTestPath
-				fixReq.Attempt = attempt
-				fixReq.SandboxImage = recCopy.SandboxImage
-				fixReq.FailureIdentity = &failID
-				fixReq.OnReproAttempt = func(rec core.ReproAttemptRecord) {
-					fp.recordReproAttempt(context.WithoutCancel(ctx), inc.ID, rec)
-				}
-				fixReq.CorrespondenceCheck = func(cCtx context.Context, out string) failureid.CorrespondenceResult {
-					outID := failureid.ExtractFromOutput(out, repoFiles)
-					corr := failureid.Match(failID, outID)
-					if !corr.Matched && failID.Ambiguous && !outID.IsCompileOrSetupError {
-						if llmCorr, cErr := fp.judge.ProposeCorrespondence(cCtx, failID, incEvidence, outID); cErr == nil {
-							corr = llmCorr
-						}
-					}
-					return corr
-				}
-				var runSeq int
-				fixReq.TestRunner = func(rCtx context.Context, wsDir string) (fixagent.TestRunResult, error) {
+				testRunner = func(rCtx context.Context, wsDir string) (fixagent.TestRunResult, error) {
 					runSeq++
-					res, rErr := fp.judge.RunInSandbox(rCtx, fmt.Sprintf("%s-a%d-r%d", inc.ID, attempt, runSeq), wsDir, recCopy, 2*time.Minute)
+					res, rErr := fp.judge.RunInSandbox(rCtx, fmt.Sprintf("%s-r%d", inc.ID, runSeq), wsDir, recCopy, 2*time.Minute)
 					if rErr != nil {
 						return fixagent.TestRunResult{}, rErr
 					}
@@ -367,50 +337,60 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				}
 			}
 
-			prop, pErr := fp.agent.ProposeFix(ctx, fixReq)
-			_ = os.RemoveAll(agentDir)
-
-			if pErr != nil {
-				if errors.Is(pErr, llm.ErrBudgetExceeded) {
-					fp.recordBudgetExceeded(ctx, inc, pErr)
-					return
+			var runSandboxCmd func(ctx context.Context, wsDir string, cmd []string) (int, string, error)
+			if frozenRecipe != nil {
+				recCopy := *frozenRecipe
+				runSandboxCmd = func(rCtx context.Context, wsDir string, cmd []string) (int, string, error) {
+					runSeq++
+					customRec := recCopy
+					customRec.TestCommand = cmd
+					res, rErr := fp.judge.RunInSandbox(rCtx, fmt.Sprintf("%s-s0-%d", inc.ID, runSeq), wsDir, customRec, 45*time.Second)
+					if rErr != nil {
+						return 1, "", rErr
+					}
+					return res.ExitCode, res.Stdout + "\n" + res.Stderr, nil
 				}
-				if errors.As(pErr, &exhaustedErr) {
-					log.Printf("fix-pipeline[%s]: all LLM endpoints exhausted: %v", inc.ID, exhaustedErr)
-					break
-				}
-				log.Printf("fix-pipeline[%s]: attempt %d agent error: %v", inc.ID, attempt, pErr)
-				feedback = "agent error: " + pErr.Error()
-				continue
 			}
 
-			jdg, jErr := fp.judge.Evaluate(ctx, judge.EvalRequest{
-				IncidentID:       inc.ID,
-				RepoKey:          src.RepoURL,
+			outcome, pipeErr := fixpath.RunFiveStage(ctx, fp.agent.Provider(), fp.judge, fixpath.PipelineRequest{
+				Incident:         inc,
 				BaseRepoDir:      baseDir,
-				Proposal:         prop,
+				RepoURL:          src.RepoURL,
+				BuggyImage:       x.job.BuggyImage,
+				PreviousImages:   splitNonEmpty(x.job.PreviousImages, ","),
+				ErrorLogs:        errorLogs,
 				ErrorSignature:   errSig,
-				FailureIdentity:  &failID,
+				FailureIdentity:  failID,
 				IncidentEvidence: incEvidence,
-				Recipe:           frozenRecipe,
-				Timeout:          2 * time.Minute,
+				RootCauseDefect:  rootCause,
+				RecentDeployDiff: recentDiff,
+				TriggerSummary:   triggerSummary,
 				LastGoodRevision: lastGoodRev,
+				PolicyMode:       fp.policyMode,
+				FrozenRecipe:     frozenRecipe,
+				FrozenTestFiles:  frozenTestSet,
+				NumCandidates:    fp.candidates,
+				Timeout:          2 * time.Minute,
+				RunSandboxCmd:    runSandboxCmd,
+				TestRunner:       testRunner,
+				CorrespondenceCheck: func(cCtx context.Context, out string) failureid.CorrespondenceResult {
+					outID := failureid.ExtractFromOutput(out, repoFiles)
+					corr := failureid.Match(failID, outID)
+					if !corr.Matched && failID.Ambiguous && !outID.IsCompileOrSetupError {
+						if llmCorr, cErr := fp.judge.ProposeCorrespondence(cCtx, failID, incEvidence, outID); cErr == nil {
+							corr = llmCorr
+						}
+					}
+					return corr
+				},
+				OnReproAttempt: func(rec core.ReproAttemptRecord) {
+					fp.recordReproAttempt(context.WithoutCancel(ctx), inc.ID, rec)
+				},
 			})
-			if jErr != nil {
-				if errors.As(jErr, &exhaustedErr) {
-					log.Printf("fix-pipeline[%s]: all LLM endpoints exhausted during judgment: %v", inc.ID, exhaustedErr)
-					break
-				}
-				log.Printf("fix-pipeline[%s]: attempt %d judge error: %v", inc.ID, attempt, jErr)
-				feedback = "judge error: " + jErr.Error()
-				continue
-			}
-			finalJudgment = jdg
-			if jdg.BaseReproAttempt != nil {
-				rec := *jdg.BaseReproAttempt
-				rec.Attempt = attempt
-				fp.recordReproAttempt(context.WithoutCancel(ctx), inc.ID, rec)
-			}
+
+			// Persist StageFunnel, RollbackRecommendation, and StructuredRCA on incident & ledger.
+			fp.recordStageFunnel(context.WithoutCancel(ctx), inc.ID, outcome.Funnel, outcome.Rollback, outcome.RCA)
+
 			tokens, usd := 0, 0.0
 			if incidentBudget != nil {
 				tokens, usd = incidentBudget.Totals()
@@ -419,36 +399,41 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 			if fp.endpointReporter != nil {
 				epName, epModel = fp.endpointReporter.LastUsed()
 			}
-			log.Printf("fix-pipeline[%s]: attempt %d judge approved=%v tier=%s endpoint=%s model=%s reasons=%v tokens=%d est_usd=%.4f",
-				inc.ID, attempt, jdg.Approved, jdg.Tier, epName, epModel, jdg.Reasons, tokens, usd)
 			if fp.ledger != nil {
 				_, _ = fp.ledger.Record(ctx, inc.ID, "fix_pipeline", "attempt_result", map[string]any{
-					"attempt":  attempt,
-					"approved": jdg.Approved,
-					"tier":     jdg.Tier,
+					"attempt":  1,
+					"approved": outcome.Approved,
+					"tier":     outcome.Judgment.Tier,
 					"endpoint": epName,
 					"model":    epModel,
-					"reasons":  jdg.Reasons,
+					"reasons":  outcome.Judgment.Reasons,
 					"tokens":   tokens,
 					"est_usd":  usd,
+					"funnel":   outcome.Funnel,
 				})
 			}
 
-			if jdg.Approved {
-				approvedProp = prop
-				break
-			}
-			feedback = strings.Join(jdg.Reasons, "; ")
-			if out := strings.TrimSpace(jdg.PatchedOutput); out != "" {
-				if len(out) > 1500 {
-					out = out[len(out)-1500:]
+			if pipeErr != nil {
+				if errors.Is(pipeErr, llm.ErrBudgetExceeded) {
+					fp.recordBudgetExceeded(ctx, inc, pipeErr)
+					return
 				}
-				feedback += "\nPatched test output:\n" + out
-			} else if out := strings.TrimSpace(jdg.BaseOutput); out != "" {
-				if len(out) > 1500 {
-					out = out[len(out)-1500:]
+				if errors.As(pipeErr, &exhaustedErr) {
+					log.Printf("fix-pipeline[%s]: all LLM endpoints exhausted: %v", inc.ID, exhaustedErr)
+				} else {
+					log.Printf("fix-pipeline[%s]: 5-stage pipeline error: %v", inc.ID, pipeErr)
+					feedback = pipeErr.Error()
 				}
-				feedback += "\nBase test output:\n" + out
+			} else if outcome.Approved {
+				approvedProp = outcome.Proposal
+				finalJudgment = outcome.Judgment
+				log.Printf("fix-pipeline[%s]: 5-stage approved tier=%s endpoint=%s model=%s selected=%d tokens=%d est_usd=%.4f",
+					inc.ID, finalJudgment.Tier, epName, epModel, outcome.Funnel.Stage4SelectedCandidate, tokens, usd)
+			} else {
+				feedback = outcome.Funnel.Stage4Reason
+				if feedback == "" {
+					feedback = "no candidate cleared all Stage 4 verification and critic gates"
+				}
 			}
 		}
 
@@ -857,4 +842,38 @@ func buildIncidentEvidenceText(inc core.Incident, rawLogs string) string {
 		parts = append(parts, rawLogs)
 	}
 	return strings.Join(parts, "\n")
+}
+
+func (fp *FixPipeline) recordStageFunnel(ctx context.Context, incidentID string, funnel core.StageFunnel, rollback *core.RollbackRecommendation, rca *core.StructuredRCA) {
+	if fp.store != nil {
+		if latest, err := fp.store.GetIncident(ctx, incidentID); err == nil {
+			fCopy := funnel
+			latest.StageFunnel = &fCopy
+			if rollback != nil {
+				latest.RollbackRecommendation = rollback
+			}
+			if rca != nil {
+				latest.StructuredRCA = rca
+			}
+			latest.UpdatedAt = time.Now().UTC()
+			_ = fp.store.SaveIncident(ctx, latest)
+		}
+	}
+	if fp.ledger != nil {
+		_, _ = fp.ledger.Record(ctx, incidentID, "fix_pipeline", "stage_funnel", map[string]any{
+			"funnel":   funnel,
+			"rollback": rollback,
+			"rca":      rca,
+		})
+	}
+}
+
+func splitNonEmpty(s, sep string) []string {
+	var out []string
+	for _, p := range strings.Split(s, sep) {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
