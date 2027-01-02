@@ -199,6 +199,35 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 			continue
 		}
 
+		// A repro that never ran (compile error, missing runner) is not an oracle problem.
+		// Classify it before any oracle check so the feedback carries the compiler/runner output.
+		if runRes.ExitCode != 0 {
+			if notExec, why := failureid.DetectNotExecutedFailure(runRes.Output); notExec {
+				cleanupRepro()
+				rec.Accepted = false
+				rec.RejectedAs = "not_executed"
+				rec.FailureReason = "repro didn't run: " + why
+				lastReason = rec.FailureReason
+				lastFeedback = fmt.Sprintf("REPRO DIDN'T RUN: the test runner could not be invoked (%s). Use the repository's own test command and its declared dependencies.\nRunner output:\n%s", why, ExtractSalientFailure(runRes.Output, 2400))
+				if req.OnReproAttempt != nil {
+					req.OnReproAttempt(rec)
+				}
+				continue
+			}
+			if ident := failureid.ExtractFromOutput(runRes.Output, nil); ident.IsCompileOrSetupError {
+				cleanupRepro()
+				rec.Accepted = false
+				rec.RejectedAs = "compile_or_setup_error"
+				rec.FailureReason = "repro didn't run: compile/setup error: " + ident.CompileReason
+				lastReason = rec.FailureReason
+				lastFeedback = fmt.Sprintf("REPRO DIDN'T RUN (compile/setup error: %s). Fix EVERY compiler/parser error below and output a complete replacement file that builds against the repository's existing code.\nExact compiler output:\n%s", ident.CompileReason, ExtractSalientFailure(runRes.Output, 2400))
+				if req.OnReproAttempt != nil {
+					req.OnReproAttempt(rec)
+				}
+				continue
+			}
+		}
+
 		if inverted, invReason := failureid.BaseFailureIsInvertedOracle(runRes.Output); inverted {
 			cleanupRepro()
 			rec.Accepted = false

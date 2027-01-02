@@ -252,6 +252,25 @@ type ReproAttemptRecord struct {
 }
 
 
+// CandidateAttemptRecord is a size-bounded record of one Stage 3 candidate patch and
+// its Stage 4 verdict, persisted so eval failures can be diagnosed after the run.
+type CandidateAttemptRecord struct {
+	Index          int       `json:"index"`
+	Summary        string    `json:"summary,omitempty"`
+	EditedFiles    []string  `json:"edited_files,omitempty"`
+	EditFormat     string    `json:"edit_format,omitempty"`
+	SyntaxValid    bool      `json:"syntax_valid"`
+	CodePatch      string    `json:"code_patch,omitempty"`
+	PatchTruncated bool      `json:"patch_truncated,omitempty"`
+	Approved       bool      `json:"approved"`
+	JudgeReasons   []string  `json:"judge_reasons,omitempty"`
+	CriticVetoed   bool      `json:"critic_vetoed,omitempty"`
+	CriticReason   string    `json:"critic_reason,omitempty"`
+	BaseOutput     string    `json:"base_output,omitempty"`
+	PatchedOutput  string    `json:"patched_output,omitempty"`
+	RecordedAt     time.Time `json:"recorded_at"`
+}
+
 // RollbackRecommendation captures a Stage 0 model-free rollback recommendation when an incident
 // correlates with a recent binary or config deploy. Respects mode & policy (observe mode recommends only).
 type RollbackRecommendation struct {
@@ -316,6 +335,7 @@ type Incident struct {
 	FixDeferralExpiresAt *time.Time           `json:"fix_deferral_expires_at,omitempty"`
 	FixNotRequired       bool                 `json:"fix_not_required,omitempty"`
 	ReproAttempts        []ReproAttemptRecord `json:"repro_attempts,omitempty"`
+	CandidateAttempts    []CandidateAttemptRecord `json:"candidate_attempts,omitempty"`
 	RollbackRecommendation *RollbackRecommendation `json:"rollback_recommendation,omitempty"`
 	StageFunnel          *StageFunnel          `json:"stage_funnel,omitempty"`
 	StructuredRCA        *StructuredRCA        `json:"structured_rca,omitempty"`

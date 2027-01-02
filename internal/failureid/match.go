@@ -720,6 +720,8 @@ func DetectNotExecutedFailure(rawOutput string) (bool, string) {
 		"executable file not found",
 		"unable to find executable",
 		"could not find executable",
+		"can't find executable",
+		"failed to load command:",
 		"no such file or directory",
 	}
 	for _, m := range markers {

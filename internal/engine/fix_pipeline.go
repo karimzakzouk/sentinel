@@ -409,6 +409,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 
 			// Persist StageFunnel, RollbackRecommendation, and StructuredRCA on incident & ledger.
 			fp.recordStageFunnel(context.WithoutCancel(ctx), inc.ID, outcome.Funnel, outcome.Rollback, outcome.RCA)
+			fp.recordCandidateAttempts(context.WithoutCancel(ctx), inc.ID, outcome.Candidates)
 			log.Printf("fix-pipeline[%s]: funnel s0_rb=%v s0_repro=%v s1_files=%v s1_steps=%d s2_src=%s s2_ok=%v s3_valid=%d s3_fmt=%s s4_pass=%d s4_veto=%d outcome=%s",
 				inc.ID, outcome.Funnel.Stage0RollbackRecommended, outcome.Funnel.Stage0DeterministicRepro, outcome.Funnel.Stage1LocalizedFiles, outcome.Funnel.Stage1Steps, outcome.Funnel.Stage2ReproSource, outcome.Funnel.Stage2ReproAccepted, outcome.Funnel.Stage3SyntaxValid, outcome.Funnel.Stage3EditFormatUsed, outcome.Funnel.Stage4MechanicallyPassed, outcome.Funnel.Stage4CriticVetoed, outcome.Funnel.Stage4Outcome)
 
@@ -904,4 +905,65 @@ func splitNonEmpty(s, sep string) []string {
 		}
 	}
 	return out
+}
+
+const maxPersistedCandidateBytes = 20000
+const maxPersistedCandidateOutput = 6000
+
+func tailStr(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[len(s)-n:]
+}
+
+// recordCandidateAttempts persists Stage 3 candidate diffs and their Stage 4 verdicts
+// on the incident so eval artifacts contain them for diagnosis.
+func (fp *FixPipeline) recordCandidateAttempts(ctx context.Context, incidentID string, cands []fixpath.EvaluatedCandidate) {
+	if len(cands) == 0 || fp.store == nil {
+		return
+	}
+	latest, err := fp.store.GetIncident(ctx, incidentID)
+	if err != nil {
+		return
+	}
+	for _, c := range cands {
+		patch := c.Candidate.CodePatch
+		trunc := false
+		if len(patch) > maxPersistedCandidateBytes {
+			patch = patch[:maxPersistedCandidateBytes]
+			trunc = true
+		}
+		latest.CandidateAttempts = append(latest.CandidateAttempts, core.CandidateAttemptRecord{
+			Index:          c.Candidate.Index,
+			Summary:        c.Candidate.Summary,
+			EditedFiles:    c.Candidate.EditedFiles,
+			EditFormat:     string(c.Candidate.EditFormat),
+			SyntaxValid:    c.Candidate.SyntaxValid,
+			CodePatch:      patch,
+			PatchTruncated: trunc,
+			Approved:       c.Judgment.Approved,
+			JudgeReasons:   c.Judgment.Reasons,
+			CriticVetoed:   c.CriticVetoed,
+			CriticReason:   c.CriticReason,
+			BaseOutput:     tailStr(c.Judgment.BaseOutput, maxPersistedCandidateOutput),
+			PatchedOutput:  tailStr(c.Judgment.PatchedOutput, maxPersistedCandidateOutput),
+			RecordedAt:     time.Now().UTC(),
+		})
+	}
+	if len(latest.CandidateAttempts) > 30 {
+		latest.CandidateAttempts = latest.CandidateAttempts[len(latest.CandidateAttempts)-30:]
+	}
+	latest.UpdatedAt = time.Now().UTC()
+	_ = fp.store.SaveIncident(ctx, latest)
+	if fp.ledger != nil {
+		for _, c := range cands {
+			_, _ = fp.ledger.Record(ctx, incidentID, "fix_pipeline", "candidate_attempt", map[string]any{
+				"index":    c.Candidate.Index,
+				"approved": c.Judgment.Approved,
+				"reasons":  c.Judgment.Reasons,
+				"vetoed":   c.CriticVetoed,
+			})
+		}
+	}
 }

@@ -54,6 +54,8 @@ type PipelineOutcome struct {
 	Rollback *core.RollbackRecommendation
 	Funnel   core.StageFunnel
 	RCA      *core.StructuredRCA
+	// Candidates holds every Stage 3 candidate with its Stage 4 verdict (for diagnostics).
+	Candidates []EvaluatedCandidate
 }
 
 // RunFiveStage executes the evidence-based 5-stage fix pipeline:
@@ -310,6 +312,7 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 		OnBaseReproRecord: req.OnReproAttempt,
 	})
 	out.Funnel.Stage4MechanicallyPassed = vRes.MechanicallyPass
+	out.Candidates = vRes.Evaluated
 	out.Funnel.Stage4CriticVetoed = vRes.CriticVetoed
 	if vErr != nil {
 		out.Funnel.Stage4Outcome = "error"

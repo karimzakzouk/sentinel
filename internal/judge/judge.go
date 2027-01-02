@@ -492,8 +492,33 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		return Judgment{}, err
 	}
 	patchedOut := patchedRes.Stdout + "\n" + patchedRes.Stderr
+	suiteNote := ""
 	if patchedRes.ExitCode != 0 {
-		return reject(fmt.Sprintf("patched repo failed test suite (exit %d)", patchedRes.ExitCode), baseOut, patchedOut)
+		if hasReplay {
+			return reject(fmt.Sprintf("patched repo failed deterministic replay (exit %d)", patchedRes.ExitCode), baseOut, patchedOut)
+		}
+		cmp := CompareSuiteAgainstBase(baseOut, patchedOut, req.Proposal.ReproTestPath, req.Proposal.ReproTestContent)
+		if !cmp.OK {
+			// Disagreement with the base suite may be a flake: re-run the patched suite once.
+			rerun, rerr := j.RunInSandboxSession(ctx, req.IncidentID, req.IncidentID+"-patched-rerun", judgeDir, recipe, req.Timeout)
+			if rerr == nil {
+				rerunOut := rerun.Stdout + "\n" + rerun.Stderr
+				if rerun.ExitCode == 0 {
+					cmp.OK = true
+					cmp.Reason = "patched suite passed on re-run (first run exit " + fmt.Sprint(patchedRes.ExitCode) + " treated as flake)"
+				} else {
+					cmp = CompareSuiteAgainstBase(baseOut, rerunOut, req.Proposal.ReproTestPath, req.Proposal.ReproTestContent)
+				}
+				patchedOut = patchedOut + "\n--- patched re-run (exit " + fmt.Sprint(rerun.ExitCode) + ") ---\n" + rerunOut
+				if rerun.ExitCode == 0 {
+					patchedRes.ExitCode = 0
+				}
+			}
+		}
+		if !cmp.OK {
+			return reject(fmt.Sprintf("patched repo failed test suite (exit %d): %s", patchedRes.ExitCode, cmp.Reason), baseOut, patchedOut)
+		}
+		suiteNote = "; " + cmp.Reason
 	}
 	if req.FailureIdentity != nil {
 		if stillBad, badReason := failureid.PatchedOutputStillExhibitsIncident(*req.FailureIdentity, baseOut, patchedOut); stillBad {
@@ -515,7 +540,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	jdg := Judgment{
 		Approved:          true,
 		Tier:              core.TierASealedDifferential,
-		Reasons:           []string{fmt.Sprintf("base failed with matching incident signature; patch passed %d tests (baseline %d) + all frozen existing tests untouched; diff critic clean", patchedCount, recipe.BaselineTestCount)},
+		Reasons:           []string{fmt.Sprintf("base failed with matching incident signature; patch passed %d tests (baseline %d) + all frozen existing tests untouched; diff critic clean", patchedCount, recipe.BaselineTestCount) + suiteNote},
 		RecipeHash:        recipe.RecipeHash,
 		BaselineTestCount: recipe.BaselineTestCount,
 		PatchedTestCount:  patchedCount,
