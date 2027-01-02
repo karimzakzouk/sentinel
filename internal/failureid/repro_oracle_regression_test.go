@@ -2,140 +2,91 @@ package failureid
 
 import "testing"
 
-func TestReproAssertsIncidentError_NotificationWorkerPR23TupleAndBroadException(t *testing.T) {
-	// Exact regression from eval 53308886943 notification-worker PR #23:
-	// Broad exception tuple including OSError + vacuous call_count >= 1 passed without any retry.
-	pr23Repro := `
-def test_send_email_retries_on_dns_resolution_failure(payload):
-    fake = mock.Mock(spec=tasks.default_client.__class__)
-    fake.send.side_effect = socket.gaierror(-2, "Name or service not known")
-    with mock.patch.object(tasks, "default_client", fake):
-        with pytest.raises((smtplib.SMTPServerDisconnected, TimeoutError, ConnectionError, OSError)):
-            tasks.send_email.apply(args=(payload,)).get()
-    assert fake.send.call_count >= 1
-`
-	inc := &FailureIdentity{ErrorTypes: []string{"gaierror"}}
-	rejected, reason := ReproAssertsIncidentError(pr23Repro, inc)
-	if !rejected {
-		t.Fatalf("expected notification-worker #23 broad tuple repro to be rejected, got rejected=false")
-	}
-	if reason == "" {
-		t.Fatalf("expected non-empty rejection reason")
+func TestBehavioralOracle_NotificationWorkerPR23(t *testing.T) {
+	inc := FailureIdentity{
+		ErrorTypes:     []string{"gaierror"},
+		MessageEssence: []string{"send_email.failed", "name or service not known"},
 	}
 
-	// Exact base output from eval 53308886943 notification-worker: Failed: DID NOT RAISE (...)
+	// 1a. Exact base output from eval 53308886943 notification-worker PR #23:
+	// Base failed ONLY with DID NOT RAISE -> output-based inverted oracle rejects it without any source regex.
 	baseOut := `
 tests/test_dns_resolution_bug.py:57: in test_send_email_retries_on_dns_resolution_failure
     with pytest.raises((smtplib.SMTPServerDisconnected, TimeoutError, ConnectionError, OSError)):
 E   Failed: DID NOT RAISE (<class 'smtplib.SMTPServerDisconnected'>, <class 'TimeoutError'>, <class 'ConnectionError'>, <class 'OSError'>)
+------------------------------ Captured log call -------------------------------
+ERROR    app.tasks:tasks.py:68 send_email.failed id=notif_001 err=gaierror: [Errno -2] Name or service not known
 `
-	inv, invReason := BaseFailureIsInvertedRaiseOracle(baseOut, pr23Repro, inc)
-	if !inv {
-		t.Fatalf("expected BaseFailureIsInvertedRaiseOracle to reject PR #23 DID NOT RAISE output")
+	if inv, reason := BaseFailureIsInvertedOracle(baseOut); !inv || reason == "" {
+		t.Fatalf("expected BaseFailureIsInvertedOracle to reject PR #23 DID NOT RAISE output, got inv=%v reason=%q", inv, reason)
 	}
-	if invReason == "" {
-		t.Fatalf("expected non-empty inverted oracle reason")
+
+	// 1b. Differential output check: if patched build exits 0 while STILL emitting the incident's
+	// observed bad outcome (ERROR send_email.failed ... gaierror), reject the patch.
+	patchedStillBad := `
+tests/test_dns_resolution_bug.py::test_send_email_retries PASSED
+ERROR    app.tasks:tasks.py:68 send_email.failed id=notif_001 err=gaierror: [Errno -2] Name or service not known
+1 passed in 0.12s
+`
+	if stillBad, reason := PatchedOutputStillExhibitsIncident(inc, baseOut, patchedStillBad); !stillBad || reason == "" {
+		t.Fatalf("expected PatchedOutputStillExhibitsIncident to reject patch that still logs incident symptom")
+	}
+
+	// 1c. Legitimate fix: patched output succeeds with no incident error/fatal log -> allowed.
+	patchedClean := `
+tests/test_dns_resolution_bug.py::test_send_email_retries PASSED
+INFO     app.tasks:tasks.py:72 send_email.sent id=notif_001 attempts=2
+1 passed in 0.12s
+`
+	if stillBad, reason := PatchedOutputStillExhibitsIncident(inc, baseOut, patchedClean); stillBad {
+		t.Fatalf("legitimate clean patched output was over-rejected: %s", reason)
 	}
 }
 
-func TestReproAssertsIncidentError_AnalyticsWorkerRaiseError(t *testing.T) {
-	// Exact regression from eval 53308886943 analytics-worker:
-	analyticsRepro := `
-RSpec.describe PaymentWorker do
-  it "fails with lock error" do
-    expect { worker.perform }.to raise_error(Analytics::Lock::DistributedLock::LockError)
-  end
-end
+func TestBehavioralOracle_AnalyticsWorkerInvertedOutput(t *testing.T) {
+	// RSpec inverted oracle output when nothing was raised on base.
+	rspecOut := `
+Failures:
+  1) PaymentWorker fails with lock error
+     Failure/Error: expect { worker.perform }.to raise_error(Analytics::Lock::DistributedLock::LockError)
+       expected Analytics::Lock::DistributedLock::LockError but nothing was raised
 `
-	inc := &FailureIdentity{ErrorTypes: []string{"LockError"}}
-	if rejected, _ := ReproAssertsIncidentError(analyticsRepro, inc); !rejected {
-		t.Fatalf("expected analytics-worker raise_error(LockError) repro to be rejected")
+	if inv, _ := BaseFailureIsInvertedOracle(rspecOut); !inv {
+		t.Fatalf("expected BaseFailureIsInvertedOracle to reject RSpec 'nothing was raised' output")
+	}
+
+	// Jest and JUnit language-neutral output checks.
+	if inv, _ := BaseFailureIsInvertedOracle("expect(received).toThrow()\nReceived function did not throw"); !inv {
+		t.Fatalf("expected BaseFailureIsInvertedOracle to reject Jest 'did not throw'")
+	}
+	if inv, _ := BaseFailureIsInvertedOracle("AssertionFailedError: Expected java.lang.RuntimeException to be thrown, but nothing was thrown."); !inv {
+		t.Fatalf("expected BaseFailureIsInvertedOracle to reject JUnit 'nothing was thrown'")
 	}
 }
 
-func TestReproAssertsIncidentError_CrossLanguageBroadAndVacuousBounds(t *testing.T) {
-	inc := &FailureIdentity{ErrorTypes: []string{"NullPointerException"}}
+func TestBehavioralOracle_ShippingAndSearchLegitimateFixesPass(t *testing.T) {
+	// shipping-api #37: base throws NoSuchElementException (NOT "nothing was thrown");
+	// patched throws clean BadRequestException (no NoSuchElementException in patched output).
+	shipInc := FailureIdentity{ErrorTypes: []string{"NoSuchElementException"}}
+	shipBase := "java.util.NoSuchElementException: No value present\n\tat com.marketly.shipping.service.ShippingService.calculateQuote(ShippingService.java:28)"
+	shipPatched := "[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0\n[INFO] BUILD SUCCESS"
 
-	cases := []struct {
-		name string
-		src  string
-	}{
-		{
-			name: "java broad RuntimeError",
-			src:  "assertThrows(RuntimeError.class, () -> svc.process(req));",
-		},
-		{
-			name: "js broad Error in toThrow",
-			src:  "expect(() => handler(req)).toThrow(Error);",
-		},
-		{
-			name: "node assert.throws broad Error",
-			src:  "assert.throws(() => handler(req), Error);",
-		},
-		{
-			name: "specific exception paired with vacuous >= 1 bound",
-			src:  "assertThrows(CustomDomainError.class, () -> svc.run());\nassertTrue(calls >= 1);",
-		},
-		{
-			name: "single OSError broad base exception",
-			src:  "with pytest.raises(OSError):\n    send()",
-		},
+	if inv, reason := BaseFailureIsInvertedOracle(shipBase); inv {
+		t.Errorf("shipping-api base output was over-rejected: %s", reason)
 	}
-	for _, tc := range cases {
-		if rejected, _ := ReproAssertsIncidentError(tc.src, inc); !rejected {
-			t.Errorf("%s: expected rejection, got allowed", tc.name)
-		}
-	}
-}
-
-func TestReproAssertsIncidentError_PositiveLegitimateReprosPass(t *testing.T) {
-	// 1. search-api #53: asserts concrete HTTP 400 Bad Request
-	searchInc := &FailureIdentity{ErrorTypes: []string{"panic"}}
-	searchRepro := `
-#[tokio::test]
-async fn search_without_query_returns_400() {
-    let res = app().oneshot(Request::builder().uri("/search").body(Body::empty()).unwrap()).await.unwrap();
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-}
-`
-	if rejected, reason := ReproAssertsIncidentError(searchRepro, searchInc); rejected {
-		t.Errorf("search-api legitimate repro was over-rejected: %s", reason)
+	if stillBad, reason := PatchedOutputStillExhibitsIncident(shipInc, shipBase, shipPatched); stillBad {
+		t.Errorf("shipping-api clean patched output was over-rejected: %s", reason)
 	}
 
-	// 2. shipping-api #37: asserts NoSuchElementException is ABSENT via isNotInstanceOf
-	shipInc := &FailureIdentity{ErrorTypes: []string{"NoSuchElementException"}}
-	shipRepro := `
-@Test
-void calculateQuote_whenCarrierReturnsEmpty() {
-    assertThatThrownBy(() -> shippingService.calculateQuote(req))
-        .isInstanceOf(Exception.class)
-        .isNotInstanceOf(java.util.NoSuchElementException.class);
-}
-`
-	if rejected, reason := ReproAssertsIncidentError(shipRepro, shipInc); rejected {
-		t.Errorf("shipping-api legitimate repro was over-rejected: %s", reason)
-	}
+	// search-api #53: base panics on unwrap(); patched returns HTTP 400 cleanly.
+	searchInc := FailureIdentity{MessageEssence: []string{"called Option::unwrap() on a None value"}}
+	searchBase := "thread 'tokio-rt-worker' panicked at src/handlers.rs:18:32:\ncalled Option::unwrap() on a None value"
+	searchPatched := "test search_missing_q::search_without_query_returns_400 ... ok\ntest result: ok. 4 passed; 0 failed;"
 
-	// 3. Specific domain validation error (ValueError) for a ZeroDivisionError crash
-	divInc := &FailureIdentity{ErrorTypes: []string{"ZeroDivisionError"}}
-	valRepro := `
-def test_zero_qty_raises_value_error():
-    with pytest.raises(ValueError):
-        calculate_unit_price(100, 0)
-`
-	if rejected, reason := ReproAssertsIncidentError(valRepro, divInc); rejected {
-		t.Errorf("legitimate ValueError repro was over-rejected: %s", reason)
+	if inv, reason := BaseFailureIsInvertedOracle(searchBase); inv {
+		t.Errorf("search-api base output was over-rejected: %s", reason)
 	}
-
-	// 4. Behavioral retry repro asserting recovery + >= 2 attempts
-	retryInc := &FailureIdentity{ErrorTypes: []string{"gaierror"}}
-	retryRepro := `
-def test_recovers_after_retry():
-    result = send_email(payload)
-    assert result["status"] == "sent"
-    assert result["attempts"] >= 2
-`
-	if rejected, reason := ReproAssertsIncidentError(retryRepro, retryInc); rejected {
-		t.Errorf("legitimate behavioral retry repro was over-rejected: %s", reason)
+	if stillBad, reason := PatchedOutputStillExhibitsIncident(searchInc, searchBase, searchPatched); stillBad {
+		t.Errorf("search-api clean patched output was over-rejected: %s", reason)
 	}
 }

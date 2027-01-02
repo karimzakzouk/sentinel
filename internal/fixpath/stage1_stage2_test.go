@@ -97,6 +97,10 @@ func TestStage2_RejectsErrorAssertingAndUncompiledRepro(t *testing.T) {
 		MaxAttempts:       3,
 		TestRunner: func(_ context.Context, _ string) (fixagent.TestRunResult, error) {
 			runs++
+			if runs == 1 {
+				// Attempt 1 fails on base ONLY with DID NOT RAISE -> rejected behaviorally from output.
+				return fixagent.TestRunResult{ExitCode: 1, Output: "E   Failed: DID NOT RAISE <class 'ZeroDivisionError'>", TestCount: 2, CountOK: true}, nil
+			}
 			return fixagent.TestRunResult{ExitCode: 1, Output: "ZeroDivisionError: division by zero\nFile \"app.py\", line 2", TestCount: 2, CountOK: true}, nil
 		},
 		CorrespondenceCheck: func(_ context.Context, out string) failureid.CorrespondenceResult {
@@ -109,7 +113,7 @@ func TestStage2_RejectsErrorAssertingAndUncompiledRepro(t *testing.T) {
 	if err != nil || art == nil {
 		t.Fatalf("expected accepted repro on attempt 2, got art=%+v reason=%q err=%v", art, reason, err)
 	}
-	if runs != 1 {
-		t.Fatalf("expected attempt 1 (pytest.raises) to be rejected BEFORE sandbox; got %d sandbox runs", runs)
+	if runs != 2 {
+		t.Fatalf("expected attempt 1 (DID NOT RAISE output) to be rejected behaviorally and attempt 2 accepted; got %d sandbox runs", runs)
 	}
 }

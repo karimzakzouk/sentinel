@@ -31,52 +31,6 @@ FAILED tests/test_repro_dns.py::test_notification_dns_gaierror
 	}
 }
 
-func TestReproAssertsError(t *testing.T) {
-	cases := []struct {
-		src  string
-		want bool
-	}{
-		{"expect { worker.perform }.to raise_error(NoMethodError)", true},
-		{"with pytest.raises(KeyError):\n    fn()", true},
-		{"#[should_panic]\nfn test_oob() {}", true},
-		{"expect(result).to eq(42)", false},
-		{"assert res.status_code == 200", false},
-	}
-	for _, tc := range cases {
-		got, _ := ReproAssertsError(tc.src)
-		if got != tc.want {
-			t.Errorf("ReproAssertsError(%q) = %v, want %v", tc.src, got, tc.want)
-		}
-	}
-}
-
-func TestReproAssertsError_RejectsErrorTextAndFailureStatusOracles(t *testing.T) {
-	// Generic regression: repro asserting failure status + error message substring (like PR #22 pattern)
-	errorTextRepro := `
-def test_dns_failure():
-    result = send_email(payload)
-    assert result["status"] == "failed"
-    assert "gaierror" in result["last_error"].lower()
-    assert "name or service not known" in result["last_error"].lower()
-`
-	if ok, reason := ReproAssertsError(errorTextRepro); !ok {
-		t.Fatalf("expected error-text/status oracle to be rejected, got ok=false")
-	} else if reason == "" {
-		t.Fatalf("expected non-empty rejection reason")
-	}
-
-	// Behavioral oracle asserting healthy/retry behavior MUST be allowed
-	behavioralRepro := `
-def test_dns_retry_recovers():
-    result = send_email(payload)
-    assert result["status"] == "sent"
-    assert result["attempts"] >= 2
-`
-	if ok, reason := ReproAssertsError(behavioralRepro); ok {
-		t.Fatalf("expected behavioral oracle to be allowed, got rejected: %s", reason)
-	}
-}
-
 func TestIsErrorTextOnlyPatch_RejectsErrorMessageRewrite(t *testing.T) {
 	fakePatch := `diff --git a/app/tasks.py b/app/tasks.py
 --- a/app/tasks.py
@@ -106,40 +60,6 @@ func TestIsErrorTextOnlyPatch_RejectsErrorMessageRewrite(t *testing.T) {
 `
 	if ok, reason := IsErrorTextOnlyPatch(realPatch); ok {
 		t.Fatalf("expected real retry-config fix to be allowed, got rejected: %s", reason)
-	}
-}
-
-func TestReproAssertsIncidentError_AllowsLegitimateValidationErrorRepros(t *testing.T) {
-	// Incident was a ZeroDivisionError / panic, and the legitimate fix validates input
-	// and raises ValueError (or returns HTTP 400 Bad Request). Both repros MUST be allowed.
-	inc := &FailureIdentity{ErrorTypes: []string{"ZeroDivisionError"}}
-
-	valErrRepro := `
-def test_zero_quantity_raises_value_error():
-    with pytest.raises(ValueError):
-        calculate_unit_price(total=100, qty=0)
-`
-	if rejected, reason := ReproAssertsIncidentError(valErrRepro, inc); rejected {
-		t.Fatalf("legitimate ValueError validation repro was over-rejected: %s", reason)
-	}
-
-	badReqRepro := `
-def test_invalid_input_returns_400():
-    resp = client.post("/orders", json={"qty": -1})
-    assert resp.status_code == 400
-`
-	if rejected, reason := ReproAssertsIncidentError(badReqRepro, inc); rejected {
-		t.Fatalf("legitimate HTTP 400 validation repro was over-rejected: %s", reason)
-	}
-
-	// Repro asserting the incident's OWN ZeroDivisionError MUST still be rejected.
-	sameErrRepro := `
-def test_zero_div():
-    with pytest.raises(ZeroDivisionError):
-        calculate_unit_price(total=100, qty=0)
-`
-	if rejected, _ := ReproAssertsIncidentError(sameErrRepro, inc); !rejected {
-		t.Fatalf("expected repro asserting incident's own ZeroDivisionError to be rejected")
 	}
 }
 

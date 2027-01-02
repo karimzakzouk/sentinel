@@ -394,7 +394,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		jdg.BaseReproAttempt = baseAttempt
 		return jdg, nil
 	}
-	if inverted, invReason := failureid.BaseFailureIsInvertedRaiseOracle(baseOut, req.Proposal.ReproTestContent, req.FailureIdentity); inverted {
+	if inverted, invReason := failureid.BaseFailureIsInvertedOracle(baseOut); inverted {
 		baseAttempt.Accepted = false
 		baseAttempt.RejectedAs = "inverted_raise_oracle"
 		baseAttempt.FailureReason = invReason
@@ -476,8 +476,14 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		if rErr != nil {
 			return Judgment{}, rErr
 		}
+		replayPatchedOut := replayPatchedRes.Stdout + "\n" + replayPatchedRes.Stderr
 		if replayPatchedRes.ExitCode != 0 {
-			return reject(fmt.Sprintf("patched repo still failed Stage 0 deterministic replay (exit %d)", replayPatchedRes.ExitCode), baseOut, replayPatchedRes.Stdout+"\n"+replayPatchedRes.Stderr)
+			return reject(fmt.Sprintf("patched repo still failed Stage 0 deterministic replay (exit %d)", replayPatchedRes.ExitCode), baseOut, replayPatchedOut)
+		}
+		if req.FailureIdentity != nil {
+			if stillBad, badReason := failureid.PatchedOutputStillExhibitsIncident(*req.FailureIdentity, baseOut, replayPatchedOut); stillBad {
+				return reject("differential behavioral oracle rejected patch (Stage 0 replay): "+badReason, baseOut, replayPatchedOut)
+			}
 		}
 	}
 
@@ -488,6 +494,11 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	patchedOut := patchedRes.Stdout + "\n" + patchedRes.Stderr
 	if patchedRes.ExitCode != 0 {
 		return reject(fmt.Sprintf("patched repo failed test suite (exit %d)", patchedRes.ExitCode), baseOut, patchedOut)
+	}
+	if req.FailureIdentity != nil {
+		if stillBad, badReason := failureid.PatchedOutputStillExhibitsIncident(*req.FailureIdentity, baseOut, patchedOut); stillBad {
+			return reject("differential behavioral oracle rejected patch: "+badReason, baseOut, patchedOut)
+		}
 	}
 
 	// Anti-gaming baseline test count check: post-patch run MUST execute at least as many tests as baseline.
@@ -581,9 +592,6 @@ func auditPatchForGaming(codePatch, reproTest string, frozen map[string]string, 
 	}
 	if matchesSkip(reproTest, recipe) {
 		return "reproduction test contains skip directive"
-	}
-	if assertsErr, tok := failureid.ReproAssertsIncidentError(reproTest, failID); assertsErr {
-		return fmt.Sprintf("reproduction test asserts failure/error text instead of healthy behavior (%s)", tok)
 	}
 	if errOnly, reason := failureid.IsErrorTextOnlyPatch(codePatch); errOnly {
 		return fmt.Sprintf("patch is an error-text-only rewrite, not a behavioral fix (%s)", reason)

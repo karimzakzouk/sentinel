@@ -80,6 +80,14 @@ func (p DependencyPlan) Summary() string {
 		}
 		parts = append(parts, fmt.Sprintf("%s (%s%s%s, from %s)", s.Name, s.Image, portStr, aliases, s.Source))
 	}
+	if len(p.Env) > 0 {
+		ek := make([]string, 0, len(p.Env))
+		for k := range p.Env {
+			ek = append(ek, k)
+		}
+		sort.Strings(ek)
+		parts = append(parts, "wired_env=["+strings.Join(ek, ",")+"] (read connection URIs from these env vars rather than hardcoding credentials; point any other external HTTP URL at a local in-process test server)")
+	}
 	if len(p.AppStartCommand) > 0 {
 		parts = append(parts, fmt.Sprintf("app_start=%q", strings.Join(p.AppStartCommand, " ")))
 	}
@@ -546,6 +554,21 @@ func inferServicesFromEnvSpecs(
 	}
 
 	if pgHost != "" || pgHostVar != "" || len(pgURLVars) > 0 {
+		pgUser := "postgres"
+		for _, sp := range pgURLVars {
+			if sp.Value != "" {
+				if u, err := url.Parse(strings.TrimSpace(sp.Value)); err == nil && u.User != nil {
+					if un := strings.TrimSpace(u.User.Username()); un != "" && !strings.ContainsAny(un, " \t\n\r'\"") {
+						pgUser = un
+					}
+					if pgDB == "" {
+						if db := strings.TrimPrefix(strings.TrimSpace(u.Path), "/"); db != "" {
+							pgDB = sanitizeDBName(db)
+						}
+					}
+				}
+			}
+		}
 		dbName := pgDB
 		if dbName == "" && len(pgURLVars) > 0 {
 			sk := strings.ToLower(pgURLVars[0].SecretKey)
@@ -581,8 +604,8 @@ func inferServicesFromEnvSpecs(
 			Name:  "postgres",
 			Image: "postgres:16-alpine",
 			Env: map[string]string{
-				"POSTGRES_USER":     "postgres",
-				"POSTGRES_PASSWORD": "postgres",
+				"POSTGRES_USER":     pgUser,
+				"POSTGRES_PASSWORD": pgUser,
 				"POSTGRES_DB":       dbName,
 			},
 			Ports:       []int{pgPort},
@@ -590,7 +613,7 @@ func inferServicesFromEnvSpecs(
 			Source:      src,
 		})
 		*evidence = mergeUnique(*evidence, []string{src})
-		dsn := fmt.Sprintf("postgresql://postgres:postgres@127.0.0.1:%d/%s?sslmode=disable", pgPort, dbName)
+		dsn := fmt.Sprintf("postgresql://%s:%s@127.0.0.1:%d/%s?sslmode=disable", pgUser, pgUser, pgPort, dbName)
 		for _, sp := range pgURLVars {
 			if _, exists := env[sp.Name]; !exists {
 				env[sp.Name] = dsn

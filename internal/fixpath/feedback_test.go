@@ -54,3 +54,33 @@ func TestExtractSalientFailure_RealEvalOutputs(t *testing.T) {
 		t.Fatalf("Go salient failure missed file:line:col error:\n%s", gotGo)
 	}
 }
+
+func TestExtractSalientFailure_PreservesRustE0603AndJestTSHint(t *testing.T) {
+	rustOut := strings.Join([]string{
+		"     Running /usr/local/rustup/bin/rustc --crate-name search_api " + strings.Repeat("--extern foo=/work/target/libfoo.rlib ", 60),
+		"error[E0603]: struct import SearchIndex is private",
+		"  --> src/search_test.rs:18:31",
+		"   |",
+		"18 | use crate::handlers::{search, SearchIndex};",
+		"note: the struct import SearchIndex is defined here...",
+		"  --> src/handlers.rs:3:5",
+		"Caused by:",
+		"  process didn't exit successfully: /usr/local/rustup/bin/rustc " + strings.Repeat("--extern bar=/work/target/libbar.rlib ", 60),
+	}, "\n")
+	got := ExtractSalientFailure(rustOut, 1200)
+	if !strings.Contains(got, "error[E0603]") || !strings.Contains(got, "src/handlers.rs:3:5") {
+		t.Fatalf("expected E0603 diagnostic + note location to be preserved, got:\n%s", got)
+	}
+
+	jestOut := strings.Join([]string{
+		"FAIL tests/repro.test.ts",
+		"  Jest encountered an unexpected token",
+		"  Jest failed to parse a file.",
+		"  • If you are trying to use TypeScript, see https://jestjs.io/docs/getting-started#using-typescript",
+		strings.Repeat("  at stackFrame (node_modules/jest/index.js:1:1)\n", 60),
+	}, "\n")
+	gotJest := ExtractSalientFailure(jestOut, 1200)
+	if !strings.Contains(gotJest, "trying to use TypeScript") {
+		t.Fatalf("expected Jest TypeScript config hint to be preserved, got:\n%s", gotJest)
+	}
+}
