@@ -390,6 +390,8 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 
 			// Persist StageFunnel, RollbackRecommendation, and StructuredRCA on incident & ledger.
 			fp.recordStageFunnel(context.WithoutCancel(ctx), inc.ID, outcome.Funnel, outcome.Rollback, outcome.RCA)
+			log.Printf("fix-pipeline[%s]: funnel s0_rb=%v s0_repro=%v s1_files=%v s1_steps=%d s2_src=%s s2_ok=%v s3_valid=%d s3_fmt=%s s4_pass=%d s4_veto=%d outcome=%s",
+				inc.ID, outcome.Funnel.Stage0RollbackRecommended, outcome.Funnel.Stage0DeterministicRepro, outcome.Funnel.Stage1LocalizedFiles, outcome.Funnel.Stage1Steps, outcome.Funnel.Stage2ReproSource, outcome.Funnel.Stage2ReproAccepted, outcome.Funnel.Stage3SyntaxValid, outcome.Funnel.Stage3EditFormatUsed, outcome.Funnel.Stage4MechanicallyPassed, outcome.Funnel.Stage4CriticVetoed, outcome.Funnel.Stage4Outcome)
 
 			tokens, usd := 0, 0.0
 			if incidentBudget != nil {

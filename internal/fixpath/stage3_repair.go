@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/karimzakzouk/sentinel/internal/codemap"
 	"github.com/karimzakzouk/sentinel/internal/judge"
@@ -72,39 +73,41 @@ func GenerateCandidates(ctx context.Context, prov llm.Provider, req RepairReques
 	baseContext := buildStage3Context(req)
 	temps := candidateTemperatures(k)
 
-	var candidates []RepairCandidate
-	applyFailures := 0
+	// Run candidate 0 first (temp=0) so we can empirically detect SEARCH/REPLACE apply failures
+	// and adapt the format for the remaining K-1 parallel candidates (never based on model name).
+	results := make([]*RepairCandidate, k)
+	firstCand, firstApplyFailed, firstErr := generateOneCandidate(ctx, prov, req, baseContext, 1, temps[0], initialFormat, maxRetries)
+	if firstErr != nil && isBudgetOrCancel(firstErr) {
+		return nil, usedFormat, firstErr
+	}
+	results[0] = firstCand
 
-	for i := 0; i < k; i++ {
-		if ctx.Err() != nil {
-			break
-		}
-		// Adaptive format based on empirical apply failures (never model names):
-		// if SEARCH/REPLACE failed to apply earlier in this run, switch to whole-file.
-		format := initialFormat
-		if format == EditFormatSearchReplace && applyFailures >= 1 {
-			format = EditFormatWholeFile
-			usedFormat = EditFormatWholeFile
-		}
-
-		cand, formatFailed, err := generateOneCandidate(ctx, prov, req, baseContext, i+1, temps[i], format, maxRetries)
-		if err != nil {
-			if isBudgetOrCancel(err) {
-				if len(candidates) > 0 {
-					return candidates, usedFormat, nil
-				}
-				return nil, usedFormat, err
-			}
-			continue
-		}
-		if formatFailed {
-			applyFailures++
-		}
-		if cand != nil {
-			candidates = append(candidates, *cand)
-		}
+	restFormat := initialFormat
+	if restFormat == EditFormatSearchReplace && firstApplyFailed {
+		restFormat = EditFormatWholeFile
+		usedFormat = EditFormatWholeFile
 	}
 
+	if k > 1 && ctx.Err() == nil {
+		var wg sync.WaitGroup
+		for i := 1; i < k; i++ {
+			idx := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				cand, _, _ := generateOneCandidate(ctx, prov, req, baseContext, idx+1, temps[idx], restFormat, maxRetries)
+				results[idx] = cand
+			}()
+		}
+		wg.Wait()
+	}
+
+	var candidates []RepairCandidate
+	for _, c := range results {
+		if c != nil {
+			candidates = append(candidates, *c)
+		}
+	}
 	return candidates, usedFormat, nil
 }
 

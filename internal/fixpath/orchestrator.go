@@ -109,7 +109,7 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 		CrashVitals:      crashVitals,
 		LogTail:          logTail,
 		RecentDeployDiff: req.RecentDeployDiff,
-		MaxSteps:         8,
+		MaxSteps:         5,
 	})
 	out.Funnel.Stage1Steps = loc.Steps
 	for _, l := range loc.Locations {
