@@ -722,22 +722,22 @@ func stripTestIdentifiers(output string) string {
 }
 
 var (
-	reAssertsErrorRaised = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\bpytest\.raises\s*\(`),
-		regexp.MustCompile(`(?i)\bassertRaises\s*\(`),
-		regexp.MustCompile(`(?i)\.to\s+raise_error\b`),
-		regexp.MustCompile(`(?i)\bexpect\s*\([^)]*\)\.toThrow\b`),
-		regexp.MustCompile(`(?i)\bassertThrows\s*\(`),
-		regexp.MustCompile(`(?i)#\[should_panic\b`),
+	reAssertsErrorRaisedWithType = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\bpytest\.raises\s*\(\s*([A-Za-z0-9_.]+)`),
+		regexp.MustCompile(`(?i)\bassertRaises\s*\(\s*([A-Za-z0-9_.]+)`),
+		regexp.MustCompile(`(?i)\.to\s+raise_error\s*\(\s*([A-Za-z0-9_.:]+)`),
+		regexp.MustCompile(`(?i)\bassertThrows\s*\(\s*([A-Za-z0-9_.]+)`),
+		regexp.MustCompile(`(?i)\bexpect\s*\([^)]*\)\.toThrow\s*\(\s*([A-Za-z0-9_.]*)`),
+		regexp.MustCompile(`(?i)#\[should_panic(?:\s*\([^\)]*\))?\]`),
 	}
-	// General message-matching / error-state oracle patterns: a reproduction test that asserts
-	// the system returned a failure status or a specific error message substring is asserting
-	// the broken state rather than healthy behavior (and invites error-text-rewriting fake fixes).
+	// General message-matching / failure-state oracle patterns: a reproduction test that asserts
+	// the system returned a 5xx / "failed" state OR asserts a specific error-message substring inside
+	// an error field is a message-matching oracle rather than a behavioral oracle.
+	// Legitimate validation assertions (e.g. HTTP 400 Bad Request, or raising a clean validation
+	// error like ValueError when the incident was a crash/500) are explicitly NOT matched here.
 	reAssertsErrorStateOrText = []*regexp.Regexp{
-		// Asserting status == "failed" / "error" / HTTP 5xx
 		regexp.MustCompile(`(?i)\b(?:assert|expect)\b[^\n]*(?:status|state|result)[^\n]*(?:==|===|toEqual|to\s+eq|toBe)\s*["'](?:failed|error|failure|500|502|503|504)["']`),
 		regexp.MustCompile(`(?i)\b(?:assert|expect)\b[^\n]*status_?code[^\n]*(?:==|===|toEqual|to\s+eq|toBe)\s*5\d{2}\b`),
-		// Asserting an error string / substring inside an error variable or field
 		regexp.MustCompile(`(?i)\bassert\s+["'][^"']+["']\s+in\s+[^\n]*(?:err|error|exc|exception|message|msg|stderr)`),
 		regexp.MustCompile(`(?i)\bassertIn\s*\(\s*["'][^"']+["']\s*,\s*[^\n]*(?:err|error|exc|exception|message|msg)`),
 		regexp.MustCompile(`(?i)\bstrings\.Contains\s*\(\s*[^\n]*err(?:\.Error\(\))?\s*,`),
@@ -745,14 +745,47 @@ var (
 	}
 )
 
-// ReproAssertsError reports whether a reproduction test asserts that an exception,
-// panic, failure status, or specific error-message substring is produced (inverting
-// the required behavioral fail-on-base / pass-on-patched oracle and inviting
-// error-text-rewriting fake fixes).
+// ReproAssertsError checks whether a reproduction test asserts failure/error text or asserts
+// that an exception is raised (without incident context, any exception-raising assertion is flagged;
+// prefer ReproAssertsIncidentError when FailureIdentity is available so legitimate validation-error
+// repros like pytest.raises(ValueError) for a ZeroDivisionError/crash incident are allowed).
 func ReproAssertsError(testSource string) (bool, string) {
-	for _, re := range reAssertsErrorRaised {
-		if m := re.FindString(testSource); m != "" {
-			return true, strings.TrimSpace(m)
+	return ReproAssertsIncidentError(testSource, nil)
+}
+
+// ReproAssertsIncidentError distinguishes behavioral oracles from error-text/broken-state oracles:
+//   - Rejects assertions expecting a 5xx / "failed" status or matching error message text.
+//   - Rejects exception-raising assertions (pytest.raises, raise_error, assertThrows, #[should_panic])
+//     when the expected exception matches one of the incident's own ErrorTypes (or when no incident
+//     types are known), because fixing the incident would invert the test.
+//   - Allows legitimate behavioral error-handling repros such as asserting HTTP 400 or raising a
+//     clean domain validation exception (e.g. ValueError) different from the incident's crash/error.
+func ReproAssertsIncidentError(testSource string, inc *FailureIdentity) (bool, string) {
+	for _, re := range reAssertsErrorRaisedWithType {
+		m := re.FindStringSubmatch(testSource)
+		if len(m) == 0 {
+			continue
+		}
+		if inc == nil || len(inc.ErrorTypes) == 0 {
+			return true, strings.TrimSpace(m[0])
+		}
+		// If the assertion names a specific exception type, only reject if it matches
+		// the incident's own error type (or is a generic catch-all like Exception/Error/panic).
+		assertedType := ""
+		if len(m) >= 2 {
+			assertedType = strings.TrimSpace(m[1])
+			if idx := strings.LastIndexAny(assertedType, ".:"); idx >= 0 {
+				assertedType = assertedType[idx+1:]
+			}
+			assertedType = strings.TrimSuffix(assertedType, ".class")
+		}
+		if assertedType == "" || strings.EqualFold(assertedType, "Exception") || strings.EqualFold(assertedType, "Error") || strings.EqualFold(assertedType, "StandardError") {
+			return true, strings.TrimSpace(m[0])
+		}
+		for _, et := range inc.ErrorTypes {
+			if strings.EqualFold(et, assertedType) {
+				return true, fmt.Sprintf("asserts incident's own error type %s (%s)", et, strings.TrimSpace(m[0]))
+			}
 		}
 	}
 	for _, re := range reAssertsErrorStateOrText {

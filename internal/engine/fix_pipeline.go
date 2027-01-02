@@ -298,7 +298,8 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 		// against the exact same frozen recipe and read-only test file list that Judge enforces.
 		var frozenRecipe *discovery.FrozenRecipe
 		var frozenTestSet map[string]bool
-		defer fp.judge.ReleaseSession(ctx, inc.ID)
+		sbxSession := fp.judge.NewSession(inc.ID)
+		defer sbxSession.Release(ctx)
 		discRecipe, frozenHashes, discErr := fp.judge.DiscoverRecipe(ctx, inc.ID, src.RepoURL, baseDir, 5*time.Minute)
 		if discErr != nil {
 			if errors.Is(discErr, llm.ErrBudgetExceeded) {
@@ -327,7 +328,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				recCopy := *frozenRecipe
 				testRunner = func(rCtx context.Context, wsDir string) (fixagent.TestRunResult, error) {
 					runSeq++
-					res, rErr := fp.judge.RunInSandboxSession(rCtx, inc.ID, fmt.Sprintf("%s-r%d", inc.ID, runSeq), wsDir, recCopy, 2*time.Minute)
+					res, rErr := sbxSession.Run(rCtx, fmt.Sprintf("%s-r%d", inc.ID, runSeq), wsDir, recCopy, 2*time.Minute)
 					if rErr != nil {
 						return fixagent.TestRunResult{}, rErr
 					}
@@ -344,7 +345,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 					runSeq++
 					customRec := recCopy
 					customRec.TestCommand = cmd
-					res, rErr := fp.judge.RunInSandboxSession(rCtx, inc.ID, fmt.Sprintf("%s-s0-%d", inc.ID, runSeq), wsDir, customRec, 45*time.Second)
+					res, rErr := sbxSession.Run(rCtx, fmt.Sprintf("%s-s0-%d", inc.ID, runSeq), wsDir, customRec, 45*time.Second)
 					if rErr != nil {
 						return 1, "", rErr
 					}

@@ -106,3 +106,54 @@ func TestIsErrorTextOnlyPatch_RejectsErrorMessageRewrite(t *testing.T) {
 		t.Fatalf("expected real retry-config fix to be allowed, got rejected: %s", reason)
 	}
 }
+
+func TestReproAssertsIncidentError_AllowsLegitimateValidationErrorRepros(t *testing.T) {
+	// Incident was a ZeroDivisionError / panic, and the legitimate fix validates input
+	// and raises ValueError (or returns HTTP 400 Bad Request). Both repros MUST be allowed.
+	inc := &FailureIdentity{ErrorTypes: []string{"ZeroDivisionError"}}
+
+	valErrRepro := `
+def test_zero_quantity_raises_value_error():
+    with pytest.raises(ValueError):
+        calculate_unit_price(total=100, qty=0)
+`
+	if rejected, reason := ReproAssertsIncidentError(valErrRepro, inc); rejected {
+		t.Fatalf("legitimate ValueError validation repro was over-rejected: %s", reason)
+	}
+
+	badReqRepro := `
+def test_invalid_input_returns_400():
+    resp = client.post("/orders", json={"qty": -1})
+    assert resp.status_code == 400
+`
+	if rejected, reason := ReproAssertsIncidentError(badReqRepro, inc); rejected {
+		t.Fatalf("legitimate HTTP 400 validation repro was over-rejected: %s", reason)
+	}
+
+	// Repro asserting the incident's OWN ZeroDivisionError MUST still be rejected.
+	sameErrRepro := `
+def test_zero_div():
+    with pytest.raises(ZeroDivisionError):
+        calculate_unit_price(total=100, qty=0)
+`
+	if rejected, _ := ReproAssertsIncidentError(sameErrRepro, inc); !rejected {
+		t.Fatalf("expected repro asserting incident's own ZeroDivisionError to be rejected")
+	}
+}
+
+func TestIsErrorTextOnlyPatch_AllowsLegitimateErrorReturningFixes(t *testing.T) {
+	// Legitimate fix: adds input validation and returns an error instead of panicking.
+	validErrFix := `diff --git a/handler.go b/handler.go
+--- a/handler.go
++++ b/handler.go
+@@ -10,3 +10,6 @@ func Charge(amount int) error {
++	if amount <= 0 {
++		return fmt.Errorf("invalid charge amount: %d", amount)
++	}
+ 	return process(amount)
+ }
+`
+	if rejected, reason := IsErrorTextOnlyPatch(validErrFix); rejected {
+		t.Fatalf("legitimate error-returning validation fix was over-rejected: %s", reason)
+	}
+}

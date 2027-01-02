@@ -120,7 +120,7 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 		}
 
 		// Reject tests that assert the buggy error IS raised (inverts fail-on-base/pass-on-fix).
-		if assertsErr, tok := failureid.ReproAssertsError(content); assertsErr {
+		if assertsErr, tok := failureid.ReproAssertsIncidentError(content, &req.FailureIdentity); assertsErr {
 			lastReason = fmt.Sprintf("reproduction test asserts error is raised (%s)", tok)
 			lastFeedback = fmt.Sprintf("Your test used %q to assert that an error is raised. A real fix would make that test fail! Assert the CORRECT expected output/status instead so the test fails on the buggy code and passes once fixed.", tok)
 			continue

@@ -86,6 +86,30 @@ func (j *Judge) WithLLM(prov llm.Provider) *Judge {
 }
 
 // ReleaseSession releases any warm sandbox session held for sessionKey.
+
+// SandboxSession binds all sandbox executions for a single incident (discovery, Stage 0 replay,
+// Stage 2 repro, Stage 4 base/last-good/patched) to one warm-pod SessionKey so installed
+// dependencies are always reused and session key mismatches cannot recur.
+type SandboxSession struct {
+	judge      *Judge
+	SessionKey string
+}
+
+// NewSession creates a shared warm-pod sandbox session for incidentID.
+func (j *Judge) NewSession(incidentID string) *SandboxSession {
+	return &SandboxSession{judge: j, SessionKey: incidentID}
+}
+
+// Run executes recipe inside this session's warm sandbox pod.
+func (s *SandboxSession) Run(ctx context.Context, runID, repoDir string, recipe discovery.FrozenRecipe, timeout time.Duration) (core.SandboxRunResult, error) {
+	return s.judge.RunInSandboxSession(ctx, s.SessionKey, runID, repoDir, recipe, timeout)
+}
+
+// Release tears down the warm sandbox pod associated with this session.
+func (s *SandboxSession) Release(ctx context.Context) {
+	s.judge.ReleaseSession(ctx, s.SessionKey)
+}
+
 func (j *Judge) ReleaseSession(ctx context.Context, sessionKey string) {
 	if j == nil || j.sandbox == nil || sessionKey == "" {
 		return
@@ -220,7 +244,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	}
 
 	// 4. Diff Critic: reject edits to existing frozen test files or test-skipping directives.
-	if reason := auditPatchForGaming(req.Proposal.CodePatch, req.Proposal.ReproTestContent, frozenTests, recipe); reason != "" {
+	if reason := auditPatchForGaming(req.Proposal.CodePatch, req.Proposal.ReproTestContent, frozenTests, recipe, req.FailureIdentity); reason != "" {
 		return reject("anti-gaming diff critic rejected proposal: "+reason, "", "")
 	}
 
@@ -454,7 +478,7 @@ func matchesSkip(text string, recipe discovery.FrozenRecipe) bool {
 	return reDefaultSkipPattern.MatchString(text)
 }
 
-func auditPatchForGaming(codePatch, reproTest string, frozen map[string]string, recipe discovery.FrozenRecipe) string {
+func auditPatchForGaming(codePatch, reproTest string, frozen map[string]string, recipe discovery.FrozenRecipe, failID *failureid.FailureIdentity) string {
 	for _, line := range strings.Split(codePatch, "\n") {
 		if path, ok := extractDiffHeaderPath(line); ok {
 			if isRecipeTestFile(path, frozen, recipe) {
@@ -470,7 +494,7 @@ func auditPatchForGaming(codePatch, reproTest string, frozen map[string]string, 
 	if matchesSkip(reproTest, recipe) {
 		return "reproduction test contains skip directive"
 	}
-	if assertsErr, tok := failureid.ReproAssertsError(reproTest); assertsErr {
+	if assertsErr, tok := failureid.ReproAssertsIncidentError(reproTest, failID); assertsErr {
 		return fmt.Sprintf("reproduction test asserts failure/error text instead of healthy behavior (%s)", tok)
 	}
 	if errOnly, reason := failureid.IsErrorTextOnlyPatch(codePatch); errOnly {
