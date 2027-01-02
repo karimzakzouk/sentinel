@@ -254,6 +254,11 @@ func runServe(ctx context.Context, cfgPath, namespace string) error {
 			}
 		}
 		disc := discovery.New(sbx, llmProv, led).WithPinnedRecipes(pins)
+		if restErr == nil {
+			if kc, err := k8s.NewForConfig(restCfg); err == nil {
+				disc.WithClusterInspector(k8splugin.NewWorkloadDependencyInspector(kc))
+			}
+		}
 		jdg := judge.New(sbx, led).WithDiscoverer(disc).WithLLM(llmProv)
 		var fg forge.Client
 		if cfg.Forge.TokenEnv != "" && os.Getenv(cfg.Forge.TokenEnv) != "" {

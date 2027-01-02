@@ -108,6 +108,7 @@ type RepoOverride struct {
 // them on the unpatched BASE commit in the sealed sandbox, freezes & hashes the recipe in the
 // ledger, and caches by (repoKey, EvidenceHash).
 type Discoverer struct {
+	clusterInspector ClusterDependencyInspector
 	sandbox       plugin.SandboxPlugin
 	provider      llm.Provider // optional independent LLM (no incident/patch context)
 	ledger        *ledger.Ledger
@@ -125,6 +126,11 @@ func New(sb plugin.SandboxPlugin, prov llm.Provider, led *ledger.Ledger) *Discov
 		pinnedRecipes: make(map[string]RecipeCandidate),
 		cache:         make(map[string]FrozenRecipe),
 	}
+}
+
+func (d *Discoverer) WithClusterInspector(fn ClusterDependencyInspector) *Discoverer {
+	d.clusterInspector = fn
+	return d
 }
 
 func (d *Discoverer) WithPinnedRecipes(pins map[string]RecipeCandidate) *Discoverer {
@@ -268,6 +274,10 @@ func GatherEvidence(repoDir string) (EvidenceBundle, error) {
 //  3. Verify each candidate empirically in the sealed sandbox on BASE (must run > 0 tests with parseable count).
 //  4. Freeze, hash, record in ledger, and cache. If none verify, return Verified=false (Tier C draft).
 func (d *Discoverer) Discover(ctx context.Context, incidentID, repoKey, baseRepoDir string, timeout time.Duration) (FrozenRecipe, error) {
+	return d.DiscoverForEntity(ctx, incidentID, "", repoKey, baseRepoDir, timeout)
+}
+
+func (d *Discoverer) DiscoverForEntity(ctx context.Context, incidentID string, entityID core.EntityID, repoKey, baseRepoDir string, timeout time.Duration) (FrozenRecipe, error) {
 	if timeout <= 0 {
 		timeout = 2 * time.Minute
 	}
@@ -275,7 +285,7 @@ func (d *Discoverer) Discover(ctx context.Context, incidentID, repoKey, baseRepo
 	if err != nil {
 		return FrozenRecipe{}, fmt.Errorf("gather evidence: %w", err)
 	}
-	cacheKey := repoKey + "::" + bundle.EvidenceHash
+	cacheKey := repoKey + "::" + string(entityID) + "::" + bundle.EvidenceHash
 	d.mu.Lock()
 	if cached, ok := d.cache[cacheKey]; ok {
 		d.mu.Unlock()
@@ -313,7 +323,11 @@ func (d *Discoverer) Discover(ctx context.Context, incidentID, repoKey, baseRepo
 	// 3. Deterministic parsers over the repo's own CI/build/script files.
 	candidates = append(candidates, ExtractDeterministicCandidates(bundle)...)
 
-	depPlan := DiscoverDependencies(baseRepoDir, nil)
+	var clusterCtx *ClusterDependencyContext
+	if d.clusterInspector != nil && entityID != "" {
+		clusterCtx = d.clusterInspector(ctx, entityID)
+	}
+	depPlan := DiscoverDependenciesWithCluster(baseRepoDir, clusterCtx)
 	for i := range candidates {
 		if len(candidates[i].Services) == 0 && len(depPlan.Services) > 0 {
 			candidates[i].Services = depPlan.Services
@@ -487,7 +501,8 @@ func isOSPackageInstall(cmd []string) bool {
 
 func containsShellOperators(line string) bool {
 	return strings.Contains(line, "&&") || strings.Contains(line, "||") ||
-		strings.Contains(line, "|") || strings.Contains(line, ";")
+		strings.Contains(line, "|") || strings.Contains(line, ";") ||
+		strings.Contains(line, "$(") || strings.Contains(line, "`")
 }
 
 func sessionKeyFromDiscoveryRunID(runID string) string {
@@ -748,7 +763,17 @@ func parseGitHubActionsWorkflow(path, content, fallbackImg string, dockerfileSet
 				if len(args) == 0 {
 					continue
 				}
-				if looksLikeTestInvocation(jName, step.Name, line) {
+				if looksLikeSetupCommand(step.Name, line) {
+					if strings.HasPrefix(line, "sudo ") {
+						line = strings.TrimSpace(strings.TrimPrefix(line, "sudo "))
+						if containsShellOperators(line) {
+							args = []string{"sh", "-c", line}
+						} else {
+							args = splitShellCommand(line)
+						}
+					}
+					jobSetup = append(jobSetup, args)
+				} else if looksLikeTestInvocation(jName, step.Name, line) {
 					setupCopy := make([][]string, len(jobSetup))
 					copy(setupCopy, jobSetup)
 					cand := RecipeCandidate{
@@ -772,8 +797,6 @@ func parseGitHubActionsWorkflow(path, content, fallbackImg string, dockerfileSet
 						alt.Rationale += " (non-alpine fallback)"
 						fallback = append(fallback, alt)
 					}
-				} else if looksLikeSetupCommand(step.Name, line) {
-					jobSetup = append(jobSetup, args)
 				}
 			}
 		}

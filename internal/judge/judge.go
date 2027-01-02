@@ -126,6 +126,10 @@ func (j *Judge) ReleaseSession(ctx context.Context, sessionKey string) {
 // snapshot of baseRepoDir, along with the SHA-256 map of existing frozen test files.
 // Discovery has zero incident or patch visibility.
 func (j *Judge) DiscoverRecipe(ctx context.Context, incidentID, repoKey, baseRepoDir string, timeout time.Duration) (discovery.FrozenRecipe, map[string]string, error) {
+	return j.DiscoverRecipeForEntity(ctx, incidentID, "", repoKey, baseRepoDir, timeout)
+}
+
+func (j *Judge) DiscoverRecipeForEntity(ctx context.Context, incidentID string, entityID core.EntityID, repoKey, baseRepoDir string, timeout time.Duration) (discovery.FrozenRecipe, map[string]string, error) {
 	if j.sandbox == nil {
 		return discovery.FrozenRecipe{}, nil, fmt.Errorf("judge requires a SandboxPlugin")
 	}
@@ -140,7 +144,7 @@ func (j *Judge) DiscoverRecipe(ctx context.Context, incidentID, repoKey, baseRep
 	if repoKey == "" {
 		repoKey = baseRepoDir
 	}
-	recipe, err := j.discoverer.Discover(ctx, incidentID, repoKey, dir, timeout)
+	recipe, err := j.discoverer.DiscoverForEntity(ctx, incidentID, entityID, repoKey, dir, timeout)
 	if err != nil {
 		return discovery.FrozenRecipe{}, nil, err
 	}
@@ -383,7 +387,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		outID := failureid.ExtractFromOutput(baseOut, repoFiles)
 		outID.ReproSource = req.Proposal.ReproTestContent
 		corr := failureid.Match(*req.FailureIdentity, outID)
-		if !corr.Matched && req.FailureIdentity.Ambiguous && !outID.IsCompileOrSetupError && j.llm != nil {
+		if !corr.Matched && req.FailureIdentity.Ambiguous && !outID.IsCompileOrSetupError && corr.RejectedAs != "environmental_failure" && j.llm != nil {
 			if llmCorr, cErr := failureid.ProposeCorrespondence(ctx, j.llm, *req.FailureIdentity, req.IncidentEvidence, outID); cErr == nil {
 				corr = llmCorr
 			}

@@ -254,6 +254,14 @@ func Match(incident FailureIdentity, repro OutputIdentity) CorrespondenceResult 
 // VerifyLLMProposal mechanically validates an LLM's proposed correspondence for an
 // ambiguous incident. Acceptance is strictly evidence-backed.
 func VerifyLLMProposal(prop LLMCorrespondenceProposal, incident FailureIdentity, incidentEvidence string, repro OutputIdentity) CorrespondenceResult {
+	if isEnv, envReason := DetectEnvironmentalFailure(incident, repro); isEnv {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "environmental_failure",
+			Reason:     envReason,
+		}
+	}
 	if !prop.Corresponds {
 		return CorrespondenceResult{
 			Matched:    false,

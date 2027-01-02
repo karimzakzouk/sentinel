@@ -1,10 +1,12 @@
 package discovery
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,9 +15,42 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+// WorkloadEnvSpec captures an environment variable declared on a workload
+// (either literal value or via ConfigMap/Secret reference).
+type WorkloadEnvSpec struct {
+	Name       string `json:"name"`
+	Value      string `json:"value,omitempty"`
+	SecretName string `json:"secret_name,omitempty"`
+	SecretKey  string `json:"secret_key,omitempty"`
+	ConfigName string `json:"config_name,omitempty"`
+	ConfigKey  string `json:"config_key,omitempty"`
+}
+
+// ClusterServiceInfo describes a Service and its backing workload discovered in the live cluster.
+type ClusterServiceInfo struct {
+	Name      string `json:"name"`
+	Namespace string `json:"namespace,omitempty"`
+	Ports     []int  `json:"ports,omitempty"`
+	Image     string `json:"image,omitempty"`
+}
+
+// ClusterDependencyContext holds live-cluster dependency evidence for an incident's workload.
+// Secret values are never stored verbatim; SecretHints may hold sanitized connection topology
+// (scheme, host, port, db name with credentials stripped) when the cluster allows reading Secrets.
+type ClusterDependencyContext struct {
+	Namespace    string               `json:"namespace,omitempty"`
+	WorkloadName string               `json:"workload_name,omitempty"`
+	EnvSpecs     []WorkloadEnvSpec    `json:"env_specs,omitempty"`
+	Services     []ClusterServiceInfo `json:"services,omitempty"`
+	SecretHints  map[string]string    `json:"secret_hints,omitempty"`
+}
+
+// ClusterDependencyInspector queries the live cluster for an incident workload's dependencies.
+type ClusterDependencyInspector func(ctx context.Context, entityID core.EntityID) *ClusterDependencyContext
+
 // DependencyPlan is the evidence-backed set of runtime dependencies (DBs, caches, brokers),
 // environment variables, and optional background app-start command discovered from the repo's
-// own CI configs, docker-compose files, Kubernetes/Helm manifests, and live cluster env.
+// own CI configs, docker-compose files, Kubernetes/Helm manifests, and live cluster state.
 type DependencyPlan struct {
 	Services        []core.SandboxService `json:"services,omitempty"`
 	Env             map[string]string     `json:"env,omitempty"`
@@ -50,9 +85,27 @@ func (p DependencyPlan) Summary() string {
 	return strings.Join(parts, "; ")
 }
 
-// DiscoverDependencies inspects repository evidence (GitHub Actions, GitLab CI, docker-compose,
-// k8s/Helm manifests) and optional live-cluster workload env vars to build a DependencyPlan.
+// DiscoverDependencies inspects repository evidence and optional flat cluster env vars.
 func DiscoverDependencies(repoDir string, clusterEnv map[string]string) DependencyPlan {
+	var cctx *ClusterDependencyContext
+	if len(clusterEnv) > 0 {
+		cctx = &ClusterDependencyContext{}
+		keys := make([]string, 0, len(clusterEnv))
+		for k := range clusterEnv {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			cctx.EnvSpecs = append(cctx.EnvSpecs, WorkloadEnvSpec{Name: k, Value: clusterEnv[k]})
+		}
+	}
+	return DiscoverDependenciesWithCluster(repoDir, cctx)
+}
+
+// DiscoverDependenciesWithCluster inspects repository evidence (GitHub Actions, GitLab CI,
+// docker-compose, k8s/Helm manifests) AND live-cluster workload specs/Services to build a
+// DependencyPlan with clean ephemeral sandbox credentials and matching env wiring.
+func DiscoverDependenciesWithCluster(repoDir string, cluster *ClusterDependencyContext) DependencyPlan {
 	plan := DependencyPlan{
 		Env: map[string]string{},
 	}
@@ -61,6 +114,15 @@ func DiscoverDependencies(repoDir string, clusterEnv map[string]string) Dependen
 		svc.Name = sanitizeServiceName(svc.Name)
 		if svc.Name == "" || strings.TrimSpace(svc.Image) == "" {
 			return
+		}
+		if cluster != nil {
+			if cImg, cPort, cAliases := matchClusterService(cluster, svc.Name, svc.Ports, svc.HostAliases); cImg != "" {
+				svc.Image = cImg
+				if cPort > 0 {
+					svc.Ports = mergeInts(svc.Ports, []int{cPort})
+				}
+				svc.HostAliases = mergeUnique(svc.HostAliases, cAliases)
+			}
 		}
 		if existing, ok := byName[svc.Name]; ok {
 			for k, v := range svc.Env {
@@ -139,7 +201,10 @@ func DiscoverDependencies(repoDir string, clusterEnv map[string]string) Dependen
 		}
 	}
 
-	// 4. Repo Kubernetes / Helm manifests (k8s/, deploy/, manifests/)
+	// 4. Repo Kubernetes / Helm manifests (k8s/, deploy/, manifests/) — literal values AND valueFrom refs.
+	var envSpecs []WorkloadEnvSpec
+	manifestNamespace := ""
+	manifestWorkload := ""
 	for _, dirName := range []string{"k8s", "deploy", "manifests"} {
 		mDir := filepath.Join(repoDir, dirName)
 		if entries, err := os.ReadDir(mDir); err == nil {
@@ -152,10 +217,19 @@ func DiscoverDependencies(repoDir string, clusterEnv map[string]string) Dependen
 				if rerr != nil {
 					continue
 				}
-				envs := parseK8sManifestEnv(string(b))
-				for k, v := range envs {
-					if _, set := plan.Env[k]; !set {
-						plan.Env[k] = v
+				specs, ns, wl := parseK8sManifestEnvSpecs(string(b))
+				if manifestNamespace == "" && ns != "" {
+					manifestNamespace = ns
+				}
+				if manifestWorkload == "" && wl != "" {
+					manifestWorkload = wl
+				}
+				for _, sp := range specs {
+					envSpecs = append(envSpecs, sp)
+					if sp.Value != "" {
+						if _, set := plan.Env[sp.Name]; !set {
+							plan.Env[sp.Name] = sp.Value
+						}
 					}
 					plan.Evidence = mergeUnique(plan.Evidence, []string{rel})
 				}
@@ -163,46 +237,82 @@ func DiscoverDependencies(repoDir string, clusterEnv map[string]string) Dependen
 		}
 	}
 
-	// 5. Merge live cluster workload env (non-empty literal values)
-	for k, v := range clusterEnv {
-		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
-			if _, set := plan.Env[k]; !set {
-				plan.Env[k] = v
-				plan.Evidence = mergeUnique(plan.Evidence, []string{"cluster_env"})
+	// 5. Merge live cluster workload EnvSpecs + sanitized SecretHints.
+	if cluster != nil {
+		if cluster.Namespace != "" {
+			manifestNamespace = cluster.Namespace
+		}
+		if cluster.WorkloadName != "" {
+			manifestWorkload = cluster.WorkloadName
+		}
+		for _, sp := range cluster.EnvSpecs {
+			envSpecs = append(envSpecs, sp)
+			if strings.TrimSpace(sp.Name) != "" && strings.TrimSpace(sp.Value) != "" {
+				if _, set := plan.Env[sp.Name]; !set {
+					plan.Env[sp.Name] = sp.Value
+					plan.Evidence = mergeUnique(plan.Evidence, []string{"cluster_env"})
+				}
+			}
+		}
+		for k, hint := range cluster.SecretHints {
+			if strings.TrimSpace(k) != "" && strings.TrimSpace(hint) != "" {
+				if _, set := plan.Env[k]; !set {
+					plan.Env[k] = hint
+					plan.Evidence = mergeUnique(plan.Evidence, []string{"cluster_secret_topology"})
+				}
 			}
 		}
 	}
 
-	// 6. Infer dependency sidecars from connection-URI env vars (postgresql://, redis://, mysql://, mongodb://, amqp://)
+	// 6. Infer dependency sidecars from connection URIs AND host:port pairs in plan.Env.
 	envKeys := make([]string, 0, len(plan.Env))
 	for k := range plan.Env {
 		envKeys = append(envKeys, k)
 	}
 	sort.Strings(envKeys)
+	attachOrAdd := func(svc core.SandboxService) {
+		if cluster != nil {
+			if cImg, cPort, cAliases := matchClusterService(cluster, svc.Name, svc.Ports, svc.HostAliases); cImg != "" {
+				svc.Image = cImg
+				if cPort > 0 {
+					svc.Ports = mergeInts(svc.Ports, []int{cPort})
+				}
+				svc.HostAliases = mergeUnique(svc.HostAliases, cAliases)
+			}
+		}
+		for _, existing := range byName {
+			if sameServiceKind(existing.Image, svc.Image) {
+				existing.HostAliases = mergeUnique(existing.HostAliases, svc.HostAliases)
+				existing.Ports = mergeInts(existing.Ports, svc.Ports)
+				for ek, ev := range svc.Env {
+					if existing.Env == nil {
+						existing.Env = map[string]string{}
+					}
+					if _, set := existing.Env[ek]; !set {
+						existing.Env[ek] = ev
+					}
+				}
+				return
+			}
+		}
+		addService(svc)
+	}
+
 	for _, k := range envKeys {
 		v := plan.Env[k]
 		if svc, ok := inferServiceFromURI(k, v); ok {
-			attached := false
-			for _, existing := range byName {
-				if sameServiceKind(existing.Image, svc.Image) {
-					existing.HostAliases = mergeUnique(existing.HostAliases, svc.HostAliases)
-					for ek, ev := range svc.Env {
-						if existing.Env == nil {
-							existing.Env = map[string]string{}
-						}
-						if _, set := existing.Env[ek]; !set {
-							existing.Env[ek] = ev
-						}
-					}
-					attached = true
-					break
-				}
-			}
-			if !attached {
-				addService(svc)
-			}
+			attachOrAdd(svc)
+			plan.Env[k] = rewriteURIForSandbox(v, svc)
+			continue
+		}
+		if svc, ok := inferServiceFromHostPort(k, v); ok {
+			attachOrAdd(svc)
 		}
 	}
+
+	// 7. Infer dependencies from split env vars (POSTGRES_HOST/POSTGRES_DB, REDIS_HOST, etc.)
+	//    and valueFrom.secretKeyRef / configMapKeyRef declarations in k8s manifests & live cluster specs.
+	inferServicesFromEnvSpecs(envSpecs, manifestNamespace, manifestWorkload, cluster, plan.Env, attachOrAdd, &plan.Evidence)
 
 	names := make([]string, 0, len(byName))
 	for n := range byName {
@@ -216,6 +326,455 @@ func DiscoverDependencies(repoDir string, clusterEnv map[string]string) Dependen
 		plan.Env = nil
 	}
 	return plan
+}
+
+// SanitizeConnectionURI strips real passwords/tokens from a live Secret value and retains only
+// the structural connection topology (scheme, host, port, db name, query) with clean ephemeral
+// sandbox credentials. Returns ("", false) if the value is not a recognized service URI.
+func SanitizeConnectionURI(raw string) (string, bool) {
+	v := strings.TrimSpace(raw)
+	if !strings.Contains(v, "://") {
+		return "", false
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Scheme == "" {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "postgres", "postgresql":
+		u.User = url.UserPassword("postgres", "postgres")
+		q := u.Query()
+		if q.Get("sslmode") == "" {
+			q.Set("sslmode", "disable")
+		}
+		u.RawQuery = q.Encode()
+		return u.String(), true
+	case "redis", "rediss":
+		u.Scheme = "redis"
+		u.User = nil
+		return u.String(), true
+	case "mysql":
+		u.User = url.UserPassword("root", "root")
+		return u.String(), true
+	case "mongodb", "mongodb+srv":
+		u.User = nil
+		return u.String(), true
+	case "amqp", "amqps":
+		u.Scheme = "amqp"
+		u.User = url.UserPassword("guest", "guest")
+		return u.String(), true
+	default:
+		return "", false
+	}
+}
+
+func rewriteURIForSandbox(raw string, svc core.SandboxService) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" {
+		return raw
+	}
+	port := 0
+	if len(svc.Ports) > 0 {
+		port = svc.Ports[0]
+	} else if p := u.Port(); p != "" {
+		port, _ = strconv.Atoi(p)
+	}
+	host := "127.0.0.1"
+	if port > 0 {
+		u.Host = fmt.Sprintf("%s:%d", host, port)
+	} else {
+		u.Host = host
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "postgres", "postgresql":
+		user := svc.Env["POSTGRES_USER"]
+		if user == "" {
+			user = "postgres"
+		}
+		pass := svc.Env["POSTGRES_PASSWORD"]
+		if pass == "" {
+			pass = "postgres"
+		}
+		u.User = url.UserPassword(user, pass)
+		q := u.Query()
+		if q.Get("sslmode") == "" {
+			q.Set("sslmode", "disable")
+		}
+		u.RawQuery = q.Encode()
+	case "redis", "rediss":
+		u.Scheme = "redis"
+		u.User = nil
+	case "mysql":
+		pass := svc.Env["MYSQL_ROOT_PASSWORD"]
+		if pass == "" {
+			pass = "root"
+		}
+		u.User = url.UserPassword("root", pass)
+	}
+	return u.String()
+}
+
+func matchClusterService(cluster *ClusterDependencyContext, name string, ports []int, aliases []string) (string, int, []string) {
+	if cluster == nil {
+		return "", 0, nil
+	}
+	wantNames := map[string]bool{strings.ToLower(name): true}
+	for _, a := range aliases {
+		a = strings.ToLower(strings.TrimSpace(a))
+		if a != "" {
+			wantNames[a] = true
+			wantNames[strings.Split(a, ".")[0]] = true
+		}
+	}
+	wantPorts := map[int]bool{}
+	for _, p := range ports {
+		if p > 0 {
+			wantPorts[p] = true
+		}
+	}
+	for _, cs := range cluster.Services {
+		csLow := strings.ToLower(cs.Name)
+		matched := wantNames[csLow] || strings.Contains(csLow, strings.ToLower(name))
+		if !matched {
+			for _, pt := range cs.Ports {
+				if wantPorts[pt] {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			var extra []string
+			if cs.Name != "" {
+				extra = append(extra, cs.Name)
+				if cs.Namespace != "" {
+					extra = append(extra, fmt.Sprintf("%s.%s.svc.cluster.local", cs.Name, cs.Namespace))
+					extra = append(extra, fmt.Sprintf("%s.%s.svc", cs.Name, cs.Namespace))
+				}
+			}
+			pt := 0
+			if len(cs.Ports) > 0 {
+				pt = cs.Ports[0]
+			}
+			return cs.Image, pt, extra
+		}
+	}
+	return "", 0, nil
+}
+
+func inferServicesFromEnvSpecs(
+	specs []WorkloadEnvSpec,
+	namespace, workload string,
+	cluster *ClusterDependencyContext,
+	env map[string]string,
+	attach func(core.SandboxService),
+	evidence *[]string,
+) {
+	if len(specs) == 0 {
+		return
+	}
+	pgHost := ""
+	pgDB := ""
+	pgPort := 5432
+	pgUserVar := ""
+	pgPassVar := ""
+	pgHostVar := ""
+	var pgURLVars []WorkloadEnvSpec
+	var redisURLVars []WorkloadEnvSpec
+	redisHost := ""
+	redisHostVar := ""
+	var mysqlURLVars []WorkloadEnvSpec
+	var mongoURLVars []WorkloadEnvSpec
+	var amqpURLVars []WorkloadEnvSpec
+
+	seenSpec := map[string]bool{}
+	for _, sp := range specs {
+		name := strings.TrimSpace(sp.Name)
+		if name == "" {
+			continue
+		}
+		key := name + "|" + sp.Value + "|" + sp.SecretName + "|" + sp.SecretKey
+		if seenSpec[key] {
+			continue
+		}
+		seenSpec[key] = true
+		up := strings.ToUpper(name)
+		secLow := strings.ToLower(sp.SecretName + " " + sp.SecretKey)
+
+		switch {
+		case up == "POSTGRES_HOST" || up == "PGHOST":
+			pgHostVar = name
+			if sp.Value != "" {
+				pgHost = sp.Value
+			}
+		case up == "POSTGRES_DB" || up == "PGDATABASE":
+			if sp.Value != "" {
+				pgDB = sp.Value
+			}
+		case up == "POSTGRES_PORT" || up == "PGPORT":
+			if pt, err := strconv.Atoi(sp.Value); err == nil && pt > 0 {
+				pgPort = pt
+			}
+		case up == "POSTGRES_USER" || up == "PGUSER":
+			pgUserVar = name
+		case up == "POSTGRES_PASSWORD" || up == "PGPASSWORD":
+			pgPassVar = name
+		case strings.HasSuffix(up, "_DATABASE_URL") || up == "DATABASE_URL" || up == "DB_URL" || up == "POSTGRES_URL" || up == "POSTGRESQL_URL" || strings.HasSuffix(up, "_DSN"):
+			if strings.Contains(secLow, "mysql") {
+				mysqlURLVars = append(mysqlURLVars, sp)
+			} else if strings.Contains(secLow, "mongo") {
+				mongoURLVars = append(mongoURLVars, sp)
+			} else {
+				pgURLVars = append(pgURLVars, sp)
+			}
+		case up == "REDIS_URL" || strings.HasSuffix(up, "_REDIS_URL") || up == "VALKEY_URL":
+			redisURLVars = append(redisURLVars, sp)
+		case up == "REDIS_HOST":
+			redisHostVar = name
+			if sp.Value != "" {
+				redisHost = sp.Value
+			}
+		case up == "MYSQL_URL" || strings.HasSuffix(up, "_MYSQL_URL"):
+			mysqlURLVars = append(mysqlURLVars, sp)
+		case up == "MONGO_URL" || up == "MONGODB_URI" || up == "MONGODB_URL":
+			mongoURLVars = append(mongoURLVars, sp)
+		case up == "RABBITMQ_URL" || up == "AMQP_URL":
+			amqpURLVars = append(amqpURLVars, sp)
+		}
+	}
+
+	if pgHost != "" || pgHostVar != "" || len(pgURLVars) > 0 {
+		dbName := pgDB
+		if dbName == "" && len(pgURLVars) > 0 {
+			sk := strings.ToLower(pgURLVars[0].SecretKey)
+			sk = strings.TrimSuffix(sk, "-url")
+			sk = strings.TrimSuffix(sk, "_url")
+			sk = strings.TrimSuffix(sk, "-dsn")
+			sk = strings.TrimSuffix(sk, "_dsn")
+			if sk != "" && sk != "url" && sk != "dsn" {
+				dbName = sanitizeDBName(sk)
+			}
+		}
+		if dbName == "" && workload != "" {
+			dbName = sanitizeDBName(strings.TrimSuffix(strings.TrimSuffix(workload, "-api"), "-worker"))
+		}
+		if dbName == "" {
+			dbName = "postgres"
+		}
+		aliases := []string{"postgres"}
+		if pgHost != "" && pgHost != "localhost" && pgHost != "127.0.0.1" {
+			aliases = append(aliases, pgHost)
+			if short := strings.Split(pgHost, ".")[0]; short != "" {
+				aliases = append(aliases, short)
+			}
+		}
+		if namespace != "" {
+			aliases = append(aliases, fmt.Sprintf("postgres.%s.svc.cluster.local", namespace))
+		}
+		src := "k8s_env:postgres"
+		if cluster != nil {
+			src = "cluster_workload:postgres"
+		}
+		attach(core.SandboxService{
+			Name:  "postgres",
+			Image: "postgres:16-alpine",
+			Env: map[string]string{
+				"POSTGRES_USER":     "postgres",
+				"POSTGRES_PASSWORD": "postgres",
+				"POSTGRES_DB":       dbName,
+			},
+			Ports:       []int{pgPort},
+			HostAliases: mergeUnique(nil, aliases),
+			Source:      src,
+		})
+		*evidence = mergeUnique(*evidence, []string{src})
+		dsn := fmt.Sprintf("postgresql://postgres:postgres@127.0.0.1:%d/%s?sslmode=disable", pgPort, dbName)
+		for _, sp := range pgURLVars {
+			if _, exists := env[sp.Name]; !exists {
+				env[sp.Name] = dsn
+			}
+		}
+		if pgHostVar != "" {
+			env[pgHostVar] = "127.0.0.1"
+		}
+		if pgUserVar != "" {
+			if _, exists := env[pgUserVar]; !exists {
+				env[pgUserVar] = "postgres"
+			}
+		}
+		if pgPassVar != "" {
+			if _, exists := env[pgPassVar]; !exists {
+				env[pgPassVar] = "postgres"
+			}
+		}
+		if pgDB != "" {
+			env["POSTGRES_DB"] = pgDB
+		}
+	}
+
+	if redisHost != "" || redisHostVar != "" || len(redisURLVars) > 0 {
+		aliases := []string{"redis"}
+		if redisHost != "" && redisHost != "localhost" && redisHost != "127.0.0.1" {
+			aliases = append(aliases, redisHost)
+			if short := strings.Split(redisHost, ".")[0]; short != "" {
+				aliases = append(aliases, short)
+			}
+		}
+		if namespace != "" {
+			aliases = append(aliases, fmt.Sprintf("redis.%s.svc.cluster.local", namespace))
+		}
+		src := "k8s_env:redis"
+		if cluster != nil {
+			src = "cluster_workload:redis"
+		}
+		attach(core.SandboxService{
+			Name:        "redis",
+			Image:       "redis:7-alpine",
+			Ports:       []int{6379},
+			HostAliases: mergeUnique(nil, aliases),
+			Source:      src,
+		})
+		*evidence = mergeUnique(*evidence, []string{src})
+		for _, sp := range redisURLVars {
+			if _, exists := env[sp.Name]; !exists {
+				env[sp.Name] = "redis://127.0.0.1:6379/0"
+			}
+		}
+		if redisHostVar != "" {
+			env[redisHostVar] = "127.0.0.1"
+		}
+	}
+
+	if len(mysqlURLVars) > 0 {
+		attach(core.SandboxService{
+			Name:        "mysql",
+			Image:       "mysql:8",
+			Env:         map[string]string{"MYSQL_ROOT_PASSWORD": "root", "MYSQL_DATABASE": "app"},
+			Ports:       []int{3306},
+			HostAliases: []string{"mysql"},
+			Source:      "k8s_env:mysql",
+		})
+		for _, sp := range mysqlURLVars {
+			if _, exists := env[sp.Name]; !exists {
+				env[sp.Name] = "mysql://root:root@127.0.0.1:3306/app"
+			}
+		}
+	}
+
+	if len(mongoURLVars) > 0 {
+		attach(core.SandboxService{
+			Name:        "mongo",
+			Image:       "mongo:7",
+			Ports:       []int{27017},
+			HostAliases: []string{"mongo", "mongodb"},
+			Source:      "k8s_env:mongo",
+		})
+		for _, sp := range mongoURLVars {
+			if _, exists := env[sp.Name]; !exists {
+				env[sp.Name] = "mongodb://127.0.0.1:27017/app"
+			}
+		}
+	}
+
+	if len(amqpURLVars) > 0 {
+		attach(core.SandboxService{
+			Name:        "rabbitmq",
+			Image:       "rabbitmq:3-alpine",
+			Ports:       []int{5672},
+			HostAliases: []string{"rabbitmq"},
+			Source:      "k8s_env:rabbitmq",
+		})
+		for _, sp := range amqpURLVars {
+			if _, exists := env[sp.Name]; !exists {
+				env[sp.Name] = "amqp://guest:guest@127.0.0.1:5672/"
+			}
+		}
+	}
+}
+
+func sanitizeDBName(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+		} else if r == '-' {
+			b.WriteByte('_')
+		}
+	}
+	return strings.Trim(b.String(), "_")
+}
+
+var hostPortRe = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._-]*):(\d{2,5})$`)
+
+func inferServiceFromHostPort(envName, rawVal string) (core.SandboxService, bool) {
+	m := hostPortRe.FindStringSubmatch(strings.TrimSpace(rawVal))
+	if len(m) != 3 {
+		return core.SandboxService{}, false
+	}
+	host := m[1]
+	port, err := strconv.Atoi(m[2])
+	if err != nil || port <= 0 || port > 65535 {
+		return core.SandboxService{}, false
+	}
+	var aliases []string
+	if host != "localhost" && host != "127.0.0.1" && host != "0.0.0.0" {
+		aliases = append(aliases, host)
+		if short := strings.Split(host, ".")[0]; short != "" && short != host {
+			aliases = append(aliases, short)
+		}
+	}
+	lowHost := strings.ToLower(host)
+	switch {
+	case port == 5432 || strings.Contains(lowHost, "postgres"):
+		return core.SandboxService{
+			Name:  "postgres",
+			Image: "postgres:16-alpine",
+			Env: map[string]string{
+				"POSTGRES_USER":     "postgres",
+				"POSTGRES_PASSWORD": "postgres",
+				"POSTGRES_DB":       "postgres",
+			},
+			Ports:       []int{port},
+			HostAliases: aliases,
+			Source:      "hostport:" + envName,
+		}, true
+	case port == 6379 || strings.Contains(lowHost, "redis") || strings.Contains(lowHost, "valkey"):
+		return core.SandboxService{
+			Name:        "redis",
+			Image:       "redis:7-alpine",
+			Ports:       []int{port},
+			HostAliases: aliases,
+			Source:      "hostport:" + envName,
+		}, true
+	case port == 3306 || strings.Contains(lowHost, "mysql") || strings.Contains(lowHost, "mariadb"):
+		return core.SandboxService{
+			Name:        "mysql",
+			Image:       "mysql:8",
+			Env:         map[string]string{"MYSQL_ROOT_PASSWORD": "root"},
+			Ports:       []int{port},
+			HostAliases: aliases,
+			Source:      "hostport:" + envName,
+		}, true
+	case port == 27017 || strings.Contains(lowHost, "mongo"):
+		return core.SandboxService{
+			Name:        "mongo",
+			Image:       "mongo:7",
+			Ports:       []int{port},
+			HostAliases: aliases,
+			Source:      "hostport:" + envName,
+		}, true
+	case port == 5672 || strings.Contains(lowHost, "rabbit"):
+		return core.SandboxService{
+			Name:        "rabbitmq",
+			Image:       "rabbitmq:3-alpine",
+			Ports:       []int{port},
+			HostAliases: aliases,
+			Source:      "hostport:" + envName,
+		}, true
+	}
+	return core.SandboxService{}, false
 }
 
 type ghaFullWorkflow struct {
@@ -271,7 +830,7 @@ func parseGHADependencies(path, content string) ([]core.SandboxService, map[stri
 			}
 			svcs = append(svcs, core.SandboxService{
 				Name:        sName,
-				Image:       s.Image,
+				Image:       strings.TrimSpace(s.Image),
 				Env:         s.Env,
 				Ports:       ports,
 				HostAliases: []string{sName},
@@ -285,12 +844,12 @@ func parseGHADependencies(path, content string) ([]core.SandboxService, map[stri
 				}
 			}
 			if len(appStart) == 0 && step.Run != "" {
-				for _, raw := range strings.Split(step.Run, "\n") {
-					line := strings.TrimSpace(raw)
-					if strings.HasSuffix(line, " &") && !strings.HasPrefix(line, "#") {
-						bg := strings.TrimSpace(strings.TrimSuffix(line, "&"))
-						if bg != "" {
-							appStart = []string{"sh", "-c", bg}
+				for _, line := range strings.Split(step.Run, "\n") {
+					trimmed := strings.TrimSpace(line)
+					if strings.HasSuffix(trimmed, " &") {
+						cmd := strings.TrimSpace(strings.TrimSuffix(trimmed, "&"))
+						if cmd != "" && !strings.HasPrefix(cmd, "#") {
+							appStart = []string{"sh", "-c", cmd}
 							break
 						}
 					}
@@ -302,92 +861,107 @@ func parseGHADependencies(path, content string) ([]core.SandboxService, map[stri
 }
 
 func parseGitLabDependencies(path, content string) ([]core.SandboxService, map[string]string) {
-	var raw map[string]any
-	if err := yaml.Unmarshal([]byte(content), &raw); err != nil {
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(content), &doc); err != nil {
 		return nil, nil
 	}
 	envs := map[string]string{}
+	if vars, ok := doc["variables"].(map[string]any); ok {
+		for k, v := range vars {
+			envs[k] = fmt.Sprint(v)
+		}
+	}
 	var svcs []core.SandboxService
-	extractServices := func(val any) {
-		list, ok := val.([]any)
+	extractSvcList := func(raw any) {
+		list, ok := raw.([]any)
 		if !ok {
 			return
 		}
 		for _, item := range list {
-			switch t := item.(type) {
+			switch v := item.(type) {
 			case string:
-				name := imageBaseName(t)
-				var ports []int
-				if pt := defaultPortForImage(t); pt > 0 {
-					ports = []int{pt}
-				}
-				svcs = append(svcs, core.SandboxService{
-					Name:        name,
-					Image:       t,
-					Ports:       ports,
-					HostAliases: []string{name},
-					Source:      "gitlab_ci:" + path,
-				})
-			case map[string]any:
-				img := fmt.Sprint(t["name"])
-				if img == "" || img == "<nil>" {
+				img := strings.TrimSpace(v)
+				if img == "" {
 					continue
 				}
-				alias := fmt.Sprint(t["alias"])
-				if alias == "" || alias == "<nil>" {
-					alias = imageBaseName(img)
-				}
+				name := imageBaseName(img)
 				var ports []int
 				if pt := defaultPortForImage(img); pt > 0 {
 					ports = []int{pt}
 				}
 				svcs = append(svcs, core.SandboxService{
-					Name:        alias,
+					Name:        name,
 					Image:       img,
 					Ports:       ports,
-					HostAliases: []string{alias},
+					HostAliases: []string{name},
+					Source:      "gitlab_ci:" + path,
+				})
+			case map[string]any:
+				img, _ := v["name"].(string)
+				img = strings.TrimSpace(img)
+				if img == "" {
+					continue
+				}
+				alias, _ := v["alias"].(string)
+				name := alias
+				if name == "" {
+					name = imageBaseName(img)
+				}
+				var ports []int
+				if pt := defaultPortForImage(img); pt > 0 {
+					ports = []int{pt}
+				}
+				aliases := []string{name}
+				if alias != "" && alias != name {
+					aliases = append(aliases, alias)
+				}
+				svcs = append(svcs, core.SandboxService{
+					Name:        name,
+					Image:       img,
+					Ports:       ports,
+					HostAliases: aliases,
 					Source:      "gitlab_ci:" + path,
 				})
 			}
 		}
 	}
-	if vars, ok := raw["variables"].(map[string]any); ok {
-		for k, v := range vars {
-			if s, ok := v.(string); ok {
-				envs[k] = s
+	extractSvcList(doc["services"])
+	for _, val := range doc {
+		if job, ok := val.(map[string]any); ok {
+			extractSvcList(job["services"])
+			if vars, ok := job["variables"].(map[string]any); ok {
+				for k, v := range vars {
+					if _, exists := envs[k]; !exists {
+						envs[k] = fmt.Sprint(v)
+					}
+				}
 			}
-		}
-	}
-	extractServices(raw["services"])
-	for _, v := range raw {
-		if job, ok := v.(map[string]any); ok {
-			extractServices(job["services"])
 		}
 	}
 	return svcs, envs
 }
 
-type composeFile struct {
-	Services map[string]struct {
-		Image       string `yaml:"image"`
-		Build       any    `yaml:"build"`
-		Environment any    `yaml:"environment"`
-		Ports       []any  `yaml:"ports"`
-	} `yaml:"services"`
-}
-
 func parseComposeDependencies(path, content string) ([]core.SandboxService, map[string]string) {
-	var cf composeFile
-	if err := yaml.Unmarshal([]byte(content), &cf); err != nil {
+	var doc struct {
+		Services map[string]struct {
+			Image       string `yaml:"image"`
+			Build       any    `yaml:"build"`
+			Ports       []any  `yaml:"ports"`
+			Environment any    `yaml:"environment"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal([]byte(content), &doc); err != nil {
 		return nil, nil
 	}
-	var svcs []core.SandboxService
 	envs := map[string]string{}
-	for name, s := range cf.Services {
+	var svcs []core.SandboxService
+	for name, s := range doc.Services {
 		sEnv := parseComposeEnv(s.Environment)
 		if s.Build != nil || strings.TrimSpace(s.Image) == "" {
 			for k, v := range sEnv {
-				envs[k] = v
+				if _, exists := envs[k]; !exists {
+					envs[k] = v
+				}
 			}
 			continue
 		}
@@ -404,7 +978,7 @@ func parseComposeDependencies(path, content string) ([]core.SandboxService, map[
 		}
 		svcs = append(svcs, core.SandboxService{
 			Name:        name,
-			Image:       s.Image,
+			Image:       strings.TrimSpace(s.Image),
 			Env:         sEnv,
 			Ports:       ports,
 			HostAliases: []string{name},
@@ -414,28 +988,30 @@ func parseComposeDependencies(path, content string) ([]core.SandboxService, map[
 	return svcs, envs
 }
 
-func parseComposeEnv(v any) map[string]string {
+func parseComposeEnv(raw any) map[string]string {
 	out := map[string]string{}
-	switch t := v.(type) {
+	switch v := raw.(type) {
 	case map[string]any:
-		for k, val := range t {
+		for k, val := range v {
 			if val != nil {
 				out[k] = fmt.Sprint(val)
 			}
 		}
 	case []any:
-		for _, item := range t {
+		for _, item := range v {
 			s := fmt.Sprint(item)
-			if idx := strings.IndexByte(s, '='); idx > 0 {
-				out[strings.TrimSpace(s[:idx])] = strings.TrimSpace(s[idx+1:])
+			if k, val, ok := strings.Cut(s, "="); ok {
+				out[strings.TrimSpace(k)] = strings.TrimSpace(val)
 			}
 		}
 	}
 	return out
 }
 
-func parseK8sManifestEnv(content string) map[string]string {
-	out := map[string]string{}
+func parseK8sManifestEnvSpecs(content string) ([]WorkloadEnvSpec, string, string) {
+	var specs []WorkloadEnvSpec
+	namespace := ""
+	workload := ""
 	dec := yaml.NewDecoder(strings.NewReader(content))
 	for {
 		var doc map[string]any
@@ -444,6 +1020,14 @@ func parseK8sManifestEnv(content string) map[string]string {
 		}
 		if doc == nil {
 			continue
+		}
+		if meta, ok := doc["metadata"].(map[string]any); ok {
+			if ns, _ := meta["namespace"].(string); ns != "" && namespace == "" {
+				namespace = ns
+			}
+			if n, _ := meta["name"].(string); n != "" && workload == "" {
+				workload = n
+			}
 		}
 		spec, _ := doc["spec"].(map[string]any)
 		tmpl, _ := spec["template"].(map[string]any)
@@ -455,14 +1039,30 @@ func parseK8sManifestEnv(content string) map[string]string {
 			for _, ev := range envList {
 				em, _ := ev.(map[string]any)
 				name, _ := em["name"].(string)
-				val, _ := em["value"].(string)
-				if name != "" && val != "" && !strings.Contains(val, "$(") {
-					out[name] = val
+				if strings.TrimSpace(name) == "" {
+					continue
+				}
+				sp := WorkloadEnvSpec{Name: name}
+				if val, ok := em["value"].(string); ok && val != "" && !strings.Contains(val, "$(") {
+					sp.Value = val
+				}
+				if vf, ok := em["valueFrom"].(map[string]any); ok {
+					if skr, ok := vf["secretKeyRef"].(map[string]any); ok {
+						sp.SecretName, _ = skr["name"].(string)
+						sp.SecretKey, _ = skr["key"].(string)
+					}
+					if cmr, ok := vf["configMapKeyRef"].(map[string]any); ok {
+						sp.ConfigName, _ = cmr["name"].(string)
+						sp.ConfigKey, _ = cmr["key"].(string)
+					}
+				}
+				if sp.Value != "" || sp.SecretName != "" || sp.ConfigName != "" {
+					specs = append(specs, sp)
 				}
 			}
 		}
 	}
-	return out
+	return specs, namespace, workload
 }
 
 func inferServiceFromURI(envName, rawVal string) (core.SandboxService, bool) {

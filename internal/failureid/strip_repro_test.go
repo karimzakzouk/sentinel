@@ -2,6 +2,8 @@ package failureid
 
 import (
 	"testing"
+
+	"github.com/karimzakzouk/sentinel/pkg/core"
 )
 
 func TestStripTestIdentifiers_PytestNodeIDDoesNotSpoofFamily(t *testing.T) {
@@ -245,5 +247,24 @@ func TestMatch_RejectsEnvironmentalFailuresFromEval53249321468(t *testing.T) {
 	res4 := Match(incNotif, outNotifGood)
 	if !res4.Matched {
 		t.Fatalf("expected matching gaierror repro for gaierror incident to be accepted, got %+v", res4)
+	}
+}
+
+
+func TestVerifyLLMProposal_PreservesEnvironmentalFailureLabel(t *testing.T) {
+	// Even when the LLM says Corresponds=false, environmental failures must be labeled
+	// environmental_failure (not unrelated_failure) so Stage 2 receives environmental feedback.
+	payInc := ExtractFromIncident(core.Incident{Title: "http.error_rate_anomaly POST /charge 502"}, "", nil)
+	payOut := ExtractFromOutput("charge_repro_test.go:37: connect to DB failed: ping db: dial tcp [::1]:5432: connect: connection refused", nil)
+	res := VerifyLLMProposal(LLMCorrespondenceProposal{Corresponds: false, Rationale: "DB refused"}, payInc, "POST /charge 502", payOut)
+	if res.RejectedAs != "environmental_failure" {
+		t.Fatalf("payments-api: expected environmental_failure, got %+v", res)
+	}
+
+	recInc := ExtractFromIncident(core.Incident{Title: "ContainerCrash exit=139 SIGSEGV"}, "", nil)
+	recOut := ExtractFromOutput("Unable to find executable: /work/build/test_engine", nil)
+	res2 := VerifyLLMProposal(LLMCorrespondenceProposal{Corresponds: false, Rationale: "missing executable"}, recInc, "exit=139", recOut)
+	if res2.RejectedAs != "environmental_failure" {
+		t.Fatalf("recommendation-engine: expected environmental_failure, got %+v", res2)
 	}
 }

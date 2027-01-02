@@ -300,7 +300,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 		var frozenTestSet map[string]bool
 		sbxSession := fp.judge.NewSession(inc.ID)
 		defer sbxSession.Release(ctx)
-		discRecipe, frozenHashes, discErr := fp.judge.DiscoverRecipe(ctx, inc.ID, src.RepoURL, baseDir, 5*time.Minute)
+		discRecipe, frozenHashes, discErr := fp.judge.DiscoverRecipeForEntity(ctx, inc.ID, inc.EntityID, src.RepoURL, baseDir, 5*time.Minute)
 		if discErr != nil {
 			if errors.Is(discErr, llm.ErrBudgetExceeded) {
 				fp.recordBudgetExceeded(ctx, inc, discErr)
@@ -378,7 +378,7 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 					outID := failureid.ExtractFromOutput(out, repoFiles)
 					outID.ReproSource = reproSource
 					corr := failureid.Match(localizedFailID, outID)
-					if !corr.Matched && localizedFailID.Ambiguous && !outID.IsCompileOrSetupError {
+					if !corr.Matched && localizedFailID.Ambiguous && !outID.IsCompileOrSetupError && corr.RejectedAs != "environmental_failure" {
 						if llmCorr, cErr := fp.judge.ProposeCorrespondence(cCtx, localizedFailID, incEvidence, outID); cErr == nil {
 							corr = llmCorr
 						} else if fp.agent != nil && fp.agent.Provider() != nil {
