@@ -28,13 +28,15 @@ type ReproStageRequest struct {
 	LogTail             string
 	TestCommand         []string
 	BaselineTestCount   int
-	FrozenTestFiles     map[string]bool
+	FrozenTestFiles               map[string]bool
+	DiscoveredTestFiles           []string
 	SkipPatterns        []string
 	LastGoodRevision    string
 	SandboxImage        string
 	MaxAttempts         int
 	TestRunner          fixagent.TestRunner
-	CorrespondenceCheck func(ctx context.Context, output string) failureid.CorrespondenceResult
+	CorrespondenceCheck           func(ctx context.Context, output string) failureid.CorrespondenceResult
+	CorrespondenceCheckWithSource func(ctx context.Context, output, reproSource string, inc failureid.FailureIdentity) failureid.CorrespondenceResult
 	OnReproAttempt      func(rec core.ReproAttemptRecord)
 }
 
@@ -105,7 +107,12 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 
 		// Conform path to runner conventions (Go package dir, Rust Cargo tests/*.rs, etc.).
 		reproPath = filepath.ToSlash(filepath.Clean(strings.TrimPrefix(reproPath, "./")))
-		reproPath = judge.ResolveReproTestPath(absWS, reproPath, content)
+		var existingTests []string
+		existingTests = append(existingTests, req.DiscoveredTestFiles...)
+		for tf := range req.FrozenTestFiles {
+			existingTests = append(existingTests, tf)
+		}
+		reproPath = judge.ResolveReproTestPathWithTests(absWS, reproPath, content, existingTests)
 
 		// Must be a NEW file, never overwriting existing or frozen tests.
 		if req.FrozenTestFiles[reproPath] || fileExists(filepath.Join(absWS, filepath.FromSlash(reproPath))) {
@@ -182,8 +189,13 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 		}
 
 		// Verify structured failure correspondence (hardened against test-name spoofing).
-		if req.CorrespondenceCheck != nil {
-			corr := req.CorrespondenceCheck(ctx, runRes.Output)
+		if req.CorrespondenceCheckWithSource != nil || req.CorrespondenceCheck != nil {
+			var corr failureid.CorrespondenceResult
+			if req.CorrespondenceCheckWithSource != nil {
+				corr = req.CorrespondenceCheckWithSource(ctx, runRes.Output, content, req.FailureIdentity)
+			} else {
+				corr = req.CorrespondenceCheck(ctx, runRes.Output)
+			}
 			rec.MatchedFacts = corr.MatchedFacts
 			rec.MissingFacts = corr.MissingFacts
 			if !corr.Matched {
@@ -192,11 +204,8 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 				rec.RejectedAs = corr.RejectedAs
 				rec.FailureReason = corr.Reason
 				lastReason = corr.Reason
-				tail := strings.TrimSpace(runRes.Output)
-				if len(tail) > 1200 {
-					tail = tail[len(tail)-1200:]
-				}
-				lastFeedback = fmt.Sprintf("Test failed for the wrong reason (%s): %s\nTest output tail:\n%s", corr.RejectedAs, corr.Reason, tail)
+				salient := ExtractSalientFailure(runRes.Output, 2200)
+				lastFeedback = fmt.Sprintf("Test failed for the wrong reason (%s): %s\nSalient test/compiler output:\n%s", corr.RejectedAs, corr.Reason, salient)
 				if req.OnReproAttempt != nil {
 					req.OnReproAttempt(rec)
 				}
@@ -213,11 +222,8 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 				rec.RejectedAs = "failed_on_last_good"
 				rec.FailureReason = fmt.Sprintf("repro test ALSO failed on last-known-good revision %s", req.LastGoodRevision)
 				lastReason = rec.FailureReason
-				tail := strings.TrimSpace(lg.Output)
-				if len(tail) > 1000 {
-					tail = tail[len(tail)-1000:]
-				}
-				lastFeedback = rec.FailureReason + ". Your test must PASS on the last-known-good code and FAIL only on the buggy commit.\nLast-good output:\n" + tail
+				salient := ExtractSalientFailure(lg.Output, 1800)
+				lastFeedback = rec.FailureReason + ". Your test must PASS on the last-known-good code and FAIL only on the buggy commit.\nLast-good salient output:\n" + salient
 				if req.OnReproAttempt != nil {
 					req.OnReproAttempt(rec)
 				}
@@ -308,6 +314,48 @@ func buildStage2Prompt(req ReproStageRequest) string {
 				}
 			}
 		}
+	}
+
+	// Include discovered build/test configuration files from the repo root so the model follows
+	// exact test roots, transforms, markers, crate layout (e.g. binary vs lib), and build targets.
+	if req.WorkspaceDir != "" {
+		cfgNames := []string{
+			"pyproject.toml", "pytest.ini", "setup.cfg",
+			"jest.config.js", "jest.config.ts", "jest.config.cjs", "jest.config.mjs", "vitest.config.ts", "package.json",
+			"Cargo.toml", "CMakeLists.txt", "pom.xml", "build.gradle", "go.mod", "Gemfile",
+		}
+		shownCfg := 0
+		for _, name := range cfgNames {
+			data, rerr := os.ReadFile(filepath.Join(req.WorkspaceDir, name))
+			if rerr != nil || len(data) == 0 {
+				continue
+			}
+			if shownCfg == 0 {
+				b.WriteString("\nRepository Build/Test Configuration (follow these conventions, markers, and targets):\n")
+			}
+			body := strings.TrimSpace(string(data))
+			if len(body) > 1500 {
+				body = body[:1500] + "\n... (truncated)"
+			}
+			fmt.Fprintf(&b, "--- %s ---\n%s\n", name, body)
+			shownCfg++
+			if shownCfg >= 2 {
+				break
+			}
+		}
+		// For Rust Cargo projects, explicitly note whether src/lib.rs exists so integration tests know crate type.
+		if _, err := os.Stat(filepath.Join(req.WorkspaceDir, "Cargo.toml")); err == nil {
+			if _, err := os.Stat(filepath.Join(req.WorkspaceDir, "src", "lib.rs")); err != nil {
+				b.WriteString("Note: Cargo project has NO src/lib.rs (binary-only crate); integration tests under tests/ cannot 'use <crate>::...' and should use #[path = \"../src/...\"] or invoke the binary.\n")
+			}
+		}
+	}
+	if len(req.DiscoveredTestFiles) > 0 {
+		limit := len(req.DiscoveredTestFiles)
+		if limit > 8 {
+			limit = 8
+		}
+		fmt.Fprintf(&b, "\nExisting Test Files (place your new test alongside these): %s\n", strings.Join(req.DiscoveredTestFiles[:limit], ", "))
 	}
 
 	b.WriteString("\nWrite ONE new reproduction test file that exercises the real production code, fails on base with the incident failure, and will pass once the bug is fixed.\n")

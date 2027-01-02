@@ -128,3 +128,42 @@ func dirPackageNames(dir, excludeRel string) map[string]bool {
 	_ = excludeRel
 	return out
 }
+
+// ResolveReproTestPathWithTests resolves a candidate reproduction test path using both
+// language-level rules (Go package dir, Cargo tests/) and the repository's own discovered
+// test files: if the candidate sits in a directory containing no existing tests while all
+// existing tests of the same extension live in a single directory, place it alongside them
+// so the repo's runner config (Jest roots/transforms, pytest testpaths, RSpec spec/, etc.)
+// discovers and transforms it identically.
+func ResolveReproTestPathWithTests(repoDir, reproPath, content string, existingTests []string) string {
+	resolved := ResolveReproTestPath(repoDir, reproPath, content)
+	// Go package placement is already governed by package declarations.
+	if strings.HasSuffix(resolved, "_test.go") || len(existingTests) == 0 {
+		return resolved
+	}
+	ext := strings.ToLower(filepath.Ext(resolved))
+	if ext == "" {
+		return resolved
+	}
+	curDir := filepath.ToSlash(filepath.Dir(resolved))
+	extDirs := map[string]bool{}
+	for _, tf := range existingTests {
+		tfClean := filepath.ToSlash(filepath.Clean(tf))
+		if strings.ToLower(filepath.Ext(tfClean)) == ext {
+			d := filepath.ToSlash(filepath.Dir(tfClean))
+			extDirs[d] = true
+		}
+	}
+	if len(extDirs) == 0 || extDirs[curDir] {
+		return resolved
+	}
+	if len(extDirs) == 1 {
+		for onlyDir := range extDirs {
+			if onlyDir == "." {
+				return filepath.Base(resolved)
+			}
+			return filepath.ToSlash(filepath.Join(onlyDir, filepath.Base(resolved)))
+		}
+	}
+	return resolved
+}

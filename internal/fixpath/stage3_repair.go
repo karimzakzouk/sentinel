@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/karimzakzouk/sentinel/internal/codemap"
+	"github.com/karimzakzouk/sentinel/internal/fixagent"
 	"github.com/karimzakzouk/sentinel/internal/judge"
 	"github.com/karimzakzouk/sentinel/internal/llm"
 )
@@ -37,8 +38,10 @@ type RepairRequest struct {
 	ReproBaseOutput  string
 	FrozenTestFiles  map[string]bool
 	SkipPatterns     []string
-	NumCandidates    int // default 4
-	MaxRetries       int // syntax/apply retries per candidate (default 2)
+	NumCandidates        int // default 4
+	MaxRetries           int // syntax/apply retries per candidate (default 2)
+	TestRunner           fixagent.TestRunner // optional sandbox test runner for bounded test-failure feedback
+	MaxTestFeedbackIters int                 // bounded test-failure repair iterations per candidate (default 2)
 }
 
 // RepairCandidate is one syntax-valid, diff-extracted candidate patch produced by Stage 3.
@@ -162,8 +165,15 @@ func generateOneCandidate(
 	curFormat := format
 	feedback := ""
 	anyApplyFailure := false
+	maxTestIters := req.MaxTestFeedbackIters
+	if maxTestIters <= 0 {
+		maxTestIters = 2
+	}
+	testItersUsed := 0
+	var lastSyntaxValid *RepairCandidate
+	totalBudget := maxRetries + maxTestIters + 1
 
-	for attempt := 0; attempt <= maxRetries; attempt++ {
+	for attempt := 0; attempt < totalBudget; attempt++ {
 		// Reset workspace before each retry so partial edits don't accumulate.
 		if attempt > 0 {
 			_ = os.RemoveAll(wsDir)
@@ -264,7 +274,7 @@ func generateOneCandidate(
 			continue
 		}
 
-		return &RepairCandidate{
+		cand := &RepairCandidate{
 			Index:        candIdx,
 			Summary:      summary,
 			CodePatch:    diffOut,
@@ -272,10 +282,33 @@ func generateOneCandidate(
 			EditFormat:   curFormat,
 			SyntaxValid:  true,
 			ApplyRetries: attempt,
-		}, anyApplyFailure, nil
+		}
+		lastSyntaxValid = cand
+
+		// Bounded test-failure feedback loop: run the repro + test suite against this
+		// syntax-valid candidate and feed back the salient failure if tests still fail.
+		if req.TestRunner != nil && req.ReproPath != "" && req.ReproContent != "" && testItersUsed < maxTestIters {
+			testItersUsed++
+			reproAbs := filepath.Join(wsDir, filepath.FromSlash(req.ReproPath))
+			_ = os.MkdirAll(filepath.Dir(reproAbs), 0o755)
+			if werr := os.WriteFile(reproAbs, []byte(req.ReproContent), 0o644); werr == nil {
+				runRes, rerr := req.TestRunner(ctx, wsDir)
+				_ = os.Remove(reproAbs)
+				if rerr == nil && runRes.ExitCode == 0 {
+					return cand, anyApplyFailure, nil
+				}
+				if rerr == nil && runRes.ExitCode != 0 && testItersUsed < maxTestIters {
+					salient := ExtractSalientFailure(runRes.Output, 2000)
+					feedback = fmt.Sprintf("Your candidate patch failed the test suite (exit %d):\n%s\nFix the root cause so both the reproduction test and existing tests pass.", runRes.ExitCode, salient)
+					continue
+				}
+			}
+		}
+
+		return cand, anyApplyFailure, nil
 	}
 
-	return nil, anyApplyFailure, nil
+	return lastSyntaxValid, anyApplyFailure, nil
 }
 
 func repairSystemPrompt(format EditFormat) string {
@@ -316,10 +349,7 @@ func buildStage3Context(req RepairRequest) string {
 		fmt.Fprintf(&b, "\nFailing Reproduction Test (%s):\n%s\n", req.ReproPath, repro)
 	}
 	if out := strings.TrimSpace(req.ReproBaseOutput); out != "" {
-		if len(out) > 2000 {
-			out = out[len(out)-2000:]
-		}
-		fmt.Fprintf(&b, "\nFailing Test Output on Base:\n%s\n", out)
+		fmt.Fprintf(&b, "\nFailing Test Output on Base:\n%s\n", ExtractSalientFailure(out, 2000))
 	}
 
 	if req.RepoMap != nil {

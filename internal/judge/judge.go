@@ -165,6 +165,30 @@ func (j *Judge) RunInSandboxSession(ctx context.Context, sessionKey, runID, repo
 	if len(recipe.TestCommand) == 0 {
 		return core.SandboxRunResult{}, fmt.Errorf("frozen recipe has no test command")
 	}
+	// Re-run any offline build steps from the discovered recipe (e.g. cmake/make/ninja/tsc)
+	// before executing the test command so newly added repro tests and patches are compiled.
+	// Network package-manager install steps are skipped offline because the warm pod already cached them.
+	for i, setupCmd := range recipe.SetupCommands {
+		if !isOfflineBuildStep(setupCmd) {
+			continue
+		}
+		bRes, bErr := j.sandbox.Run(ctx, core.SandboxRunRequest{
+			RunID:         fmt.Sprintf("%s-build-%d", runID, i),
+			SessionKey:    sessionKey,
+			RepoDir:       repoDir,
+			Image:         recipe.SandboxImage,
+			Command:       setupCmd,
+			Env:           recipe.Env,
+			Timeout:       timeout,
+			NetworkEgress: false,
+		})
+		if bErr != nil {
+			return core.SandboxRunResult{}, bErr
+		}
+		if bRes.ExitCode != 0 {
+			return bRes, nil
+		}
+	}
 	return j.sandbox.Run(ctx, core.SandboxRunRequest{
 		RunID:         runID,
 		SessionKey:    sessionKey,
@@ -175,6 +199,28 @@ func (j *Judge) RunInSandboxSession(ctx context.Context, sessionKey, runID, repo
 		Timeout:       timeout,
 		NetworkEgress: false,
 	})
+}
+
+// isOfflineBuildStep returns true for recipe setup commands that compile/build local sources
+// and false for package-manager / network dependency installation commands.
+func isOfflineBuildStep(cmd []string) bool {
+	if len(cmd) == 0 {
+		return false
+	}
+	joined := strings.ToLower(strings.Join(cmd, " "))
+	for _, pkgInstall := range []string{
+		"apt-get", "apt ", "apk ", "yum ", "dnf ", "brew ",
+		"pip install", "pip3 install", "uv pip", "poetry install", "pdm install",
+		"npm install", "npm ci", "yarn install", "pnpm install", "bun install",
+		"bundle install", "gem install", "composer install",
+		"go mod download", "go mod tidy", "go get ",
+		"cargo fetch", "mvn dependency:", "gradle dependencies",
+	} {
+		if strings.Contains(joined, pkgInstall) {
+			return false
+		}
+	}
+	return true
 }
 
 func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error) {
@@ -333,6 +379,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	if req.FailureIdentity != nil {
 		repoFiles := failureid.ListRepoFiles(judgeDir)
 		outID := failureid.ExtractFromOutput(baseOut, repoFiles)
+		outID.ReproSource = req.Proposal.ReproTestContent
 		corr := failureid.Match(*req.FailureIdentity, outID)
 		if !corr.Matched && req.FailureIdentity.Ambiguous && !outID.IsCompileOrSetupError && j.llm != nil {
 			if llmCorr, cErr := failureid.ProposeCorrespondence(ctx, j.llm, *req.FailureIdentity, req.IncidentEvidence, outID); cErr == nil {

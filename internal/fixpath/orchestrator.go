@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/karimzakzouk/sentinel/internal/codemap"
@@ -39,7 +40,8 @@ type PipelineRequest struct {
 	Timeout             time.Duration
 	RunSandboxCmd       func(ctx context.Context, wsDir string, cmd []string) (int, string, error)
 	TestRunner          fixagent.TestRunner
-	CorrespondenceCheck func(ctx context.Context, out string) failureid.CorrespondenceResult
+	CorrespondenceCheck           func(ctx context.Context, out string) failureid.CorrespondenceResult
+	CorrespondenceCheckWithSource func(ctx context.Context, out, reproSource string, inc failureid.FailureIdentity) failureid.CorrespondenceResult
 	OnReproAttempt      func(rec core.ReproAttemptRecord)
 }
 
@@ -114,6 +116,10 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 	out.Funnel.Stage1Steps = loc.Steps
 	for _, l := range loc.Locations {
 		out.Funnel.Stage1LocalizedFiles = append(out.Funnel.Stage1LocalizedFiles, l.File)
+		req.FailureIdentity.LocalizedFiles = append(req.FailureIdentity.LocalizedFiles, l.File)
+		if l.Symbol != "" {
+			req.FailureIdentity.LocalizedSymbols = append(req.FailureIdentity.LocalizedSymbols, l.Symbol)
+		}
 	}
 	if locErr != nil {
 		out.Funnel.Stage4Outcome = "error"
@@ -147,13 +153,15 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 			LogTail:             logTail,
 			TestCommand:         req.FrozenRecipe.TestCommand,
 			BaselineTestCount:   req.FrozenRecipe.BaselineTestCount,
-			FrozenTestFiles:     req.FrozenTestFiles,
-			SkipPatterns:        req.FrozenRecipe.SkipPatterns,
-			LastGoodRevision:    req.LastGoodRevision,
-			SandboxImage:        req.FrozenRecipe.SandboxImage,
-			MaxAttempts:         4,
-			TestRunner:          req.TestRunner,
-			CorrespondenceCheck: req.CorrespondenceCheck,
+			FrozenTestFiles:               req.FrozenTestFiles,
+			DiscoveredTestFiles:           req.FrozenRecipe.DiscoveredTestFiles,
+			SkipPatterns:                  req.FrozenRecipe.SkipPatterns,
+			LastGoodRevision:              req.LastGoodRevision,
+			SandboxImage:                  req.FrozenRecipe.SandboxImage,
+			MaxAttempts:                   4,
+			TestRunner:                    req.TestRunner,
+			CorrespondenceCheck:           req.CorrespondenceCheck,
+			CorrespondenceCheckWithSource: req.CorrespondenceCheckWithSource,
 			OnReproAttempt:      req.OnReproAttempt,
 		})
 		_ = os.RemoveAll(reproWS)
@@ -197,21 +205,32 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 	if req.FrozenRecipe != nil {
 		skipPatterns = req.FrozenRecipe.SkipPatterns
 	}
+	var stage3Runner fixagent.TestRunner
+	if req.TestRunner != nil && req.FrozenRecipe != nil && req.FrozenRecipe.Verified {
+		var runnerMu sync.Mutex
+		stage3Runner = func(rCtx context.Context, wsDir string) (fixagent.TestRunResult, error) {
+			runnerMu.Lock()
+			defer runnerMu.Unlock()
+			return req.TestRunner(rCtx, wsDir)
+		}
+	}
 	cands, usedFmt, cErr := GenerateCandidates(ctx, prov, RepairRequest{
-		IncidentID:       req.Incident.ID,
-		BaseRepoDir:      req.BaseRepoDir,
-		RepoMap:          rm,
-		Localization:     loc,
-		CrashVitals:      crashVitals,
-		LogTail:          logTail,
-		RecentDeployDiff: req.RecentDeployDiff,
-		ReproPath:        reproPath,
-		ReproContent:     reproContent,
-		ReproBaseOutput:  reproBaseOut,
-		FrozenTestFiles:  req.FrozenTestFiles,
-		SkipPatterns:     skipPatterns,
-		NumCandidates:    k,
-		MaxRetries:       2,
+		IncidentID:           req.Incident.ID,
+		BaseRepoDir:          req.BaseRepoDir,
+		RepoMap:              rm,
+		Localization:         loc,
+		CrashVitals:          crashVitals,
+		LogTail:              logTail,
+		RecentDeployDiff:     req.RecentDeployDiff,
+		ReproPath:            reproPath,
+		ReproContent:         reproContent,
+		ReproBaseOutput:      reproBaseOut,
+		FrozenTestFiles:      req.FrozenTestFiles,
+		SkipPatterns:         skipPatterns,
+		NumCandidates:        k,
+		MaxRetries:           2,
+		TestRunner:           stage3Runner,
+		MaxTestFeedbackIters: 2,
 	})
 	out.Funnel.Stage3CandidatesGenerated = len(cands)
 	out.Funnel.Stage3SyntaxValid = len(cands)

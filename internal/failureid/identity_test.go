@@ -156,7 +156,7 @@ func TestVerifyLLMProposalRequiresGroundedEvidence(t *testing.T) {
 		ReproQuote:   "stripe rate_limited 429 causing 502",
 		IncidentFact: "status 502",
 		Rationale:    "repro reproduces the 502 returned by POST /charge",
-	}, incEvidence, repro)
+	}, FailureIdentity{Ambiguous: true}, incEvidence, repro)
 	if !ok.Matched {
 		t.Fatalf("expected grounded proposal to pass, got: %+v", ok)
 	}
@@ -166,7 +166,7 @@ func TestVerifyLLMProposalRequiresGroundedEvidence(t *testing.T) {
 		ReproQuote:   "not actually in the output at all",
 		IncidentFact: "status 502",
 		Rationale:    "hallucinated",
-	}, incEvidence, repro)
+	}, FailureIdentity{Ambiguous: true}, incEvidence, repro)
 	if hallucinated.Matched {
 		t.Fatalf("expected ungrounded quote to be rejected, got: %+v", hallucinated)
 	}

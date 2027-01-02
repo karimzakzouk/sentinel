@@ -130,5 +130,5 @@ func ProposeCorrespondence(ctx context.Context, prov llm.Provider, inc FailureId
 			Reason:     "correspondence proposer returned unparseable response",
 		}, nil
 	}
-	return VerifyLLMProposal(prop, incidentEvidence, repro), nil
+	return VerifyLLMProposal(prop, inc, incidentEvidence, repro), nil
 }

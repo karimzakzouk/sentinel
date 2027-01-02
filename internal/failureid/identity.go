@@ -21,6 +21,8 @@ type StackFrame struct {
 
 // FailureIdentity represents the structured failure facts of an incident or failing test run.
 type FailureIdentity struct {
+	LocalizedFiles   []string     `json:"localized_files,omitempty"`
+	LocalizedSymbols []string     `json:"localized_symbols,omitempty"`
 	ErrorTypes      []string     `json:"error_types,omitempty"`
 	Families        []string     `json:"families,omitempty"`
 	MessageEssence  []string     `json:"message_essence,omitempty"`
@@ -38,6 +40,7 @@ type FailureIdentity struct {
 type OutputIdentity struct {
 	FailureIdentity
 	RawOutput             string `json:"-"`
+	ReproSource           string `json:"-"`
 	IsCompileOrSetupError bool   `json:"is_compile_or_setup_error,omitempty"`
 	CompileReason         string `json:"compile_reason,omitempty"`
 }

@@ -374,14 +374,15 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 				Timeout:          2 * time.Minute,
 				RunSandboxCmd:    runSandboxCmd,
 				TestRunner:       testRunner,
-				CorrespondenceCheck: func(cCtx context.Context, out string) failureid.CorrespondenceResult {
+				CorrespondenceCheckWithSource: func(cCtx context.Context, out, reproSource string, localizedFailID failureid.FailureIdentity) failureid.CorrespondenceResult {
 					outID := failureid.ExtractFromOutput(out, repoFiles)
-					corr := failureid.Match(failID, outID)
-					if !corr.Matched && failID.Ambiguous && !outID.IsCompileOrSetupError {
-						if llmCorr, cErr := fp.judge.ProposeCorrespondence(cCtx, failID, incEvidence, outID); cErr == nil {
+					outID.ReproSource = reproSource
+					corr := failureid.Match(localizedFailID, outID)
+					if !corr.Matched && localizedFailID.Ambiguous && !outID.IsCompileOrSetupError {
+						if llmCorr, cErr := fp.judge.ProposeCorrespondence(cCtx, localizedFailID, incEvidence, outID); cErr == nil {
 							corr = llmCorr
 						} else if fp.agent != nil && fp.agent.Provider() != nil {
-							if llmCorr2, cErr2 := failureid.ProposeCorrespondence(cCtx, fp.agent.Provider(), failID, incEvidence, outID); cErr2 == nil {
+							if llmCorr2, cErr2 := failureid.ProposeCorrespondence(cCtx, fp.agent.Provider(), localizedFailID, incEvidence, outID); cErr2 == nil {
 								corr = llmCorr2
 							}
 						}

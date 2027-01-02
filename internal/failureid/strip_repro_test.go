@@ -157,3 +157,60 @@ func TestIsErrorTextOnlyPatch_AllowsLegitimateErrorReturningFixes(t *testing.T) 
 		t.Fatalf("legitimate error-returning validation fix was over-rejected: %s", reason)
 	}
 }
+
+func TestMatch_AcceptsUnitLevelLogicReproAtLocalizedCode(t *testing.T) {
+	// Mirrors logic-py: HTTP incident logs "reservation rejected: insufficient stock" with no
+	// typed exception, while unit repro calls reserve() in inventory/stock.py directly and fails
+	// with AssertionError: False is not True (without emitting the HTTP log message).
+	inc := FailureIdentity{
+		MessageEssence:   []string{"reservation rejected: insufficient stock"},
+		LocalizedFiles:   []string{"inventory/stock.py"},
+		LocalizedSymbols: []string{"reserve"},
+		Ambiguous:        false,
+	}
+	reproOut := `FAILED tests/test_repro_boundary.py::test_reserve_exact_stock - AssertionError: assert False is True`
+	reproSrc := `from inventory.stock import StockStore
+def test_reserve_exact_stock():
+    s = StockStore({"sku-1": 5})
+    assert s.reserve("sku-1", 5) is True
+`
+	outID := ExtractFromOutput(reproOut, []string{"inventory/stock.py", "app.py"})
+	outID.ReproSource = reproSrc
+
+	res := Match(inc, outID)
+	if !res.Matched {
+		t.Fatalf("expected unit-level logic repro exercising localized code to match, got rejected: %+v", res)
+	}
+}
+
+func TestMatch_RejectsCheckout422ValidationErrorEvenWithLLMProposal(t *testing.T) {
+	// Real checkout-api output from eval 53230971239: incident was a timeout/504, but repro
+	// sent a malformed dict for shipping_address and failed with HTTP 422 Pydantic error.
+	inc := FailureIdentity{
+		MessageEssence: []string{"upstream request timed out"},
+		HTTPStatus:     504,
+		Ambiguous:      true,
+	}
+	incEvidence := "ERROR upstream request timed out after 5s on POST /checkout (504)"
+	reproOut := `FAILED tests/test_checkout_repro_timeout.py::test_checkout_does_not_timeout_and_succeeds - AssertionError: Checkout failed: 422 {"detail":[{"type":"string_type","loc":["body","shipping_address"],"msg":"Input should be a valid string"}]}`
+	outID := ExtractFromOutput(reproOut, []string{"app/main.py"})
+
+	// Direct mechanical Match must reject.
+	res := Match(inc, outID)
+	if res.Matched {
+		t.Fatalf("expected 422 validation error to be rejected by Match, got matched: %+v", res)
+	}
+
+	// Even if an LLM proposes corresponds=true with verbatim quotes, VerifyLLMProposal must
+	// mechanically reject the contradicting 422 validation failure.
+	prop := LLMCorrespondenceProposal{
+		Corresponds:  true,
+		ReproQuote:   "Checkout failed: 422",
+		IncidentFact: "POST /checkout",
+		Rationale:    "Both mention checkout failing",
+	}
+	vRes := VerifyLLMProposal(prop, inc, incEvidence, outID)
+	if vRes.Matched {
+		t.Fatalf("expected VerifyLLMProposal to mechanically reject 422 validation error, got matched: %+v", vRes)
+	}
+}

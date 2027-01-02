@@ -26,3 +26,32 @@ func TestResolveReproTestPathMovesGoTestToDeclaredPackageDir(t *testing.T) {
 		t.Errorf("non-Go test changed: got %q", got)
 	}
 }
+
+func TestResolveReproTestPathWithTests_UsesExistingTestDirectory(t *testing.T) {
+	dir := t.TempDir()
+	// Mirrors user-api (Jest) where existing tests live in src/__tests__/ or tests/ and model guessed test/repro/
+	got := ResolveReproTestPathWithTests(dir, "test/repro/pool_reuse.test.ts", "import { pool } from '../src/db';", []string{"tests/server.test.ts", "tests/db.test.ts"})
+	if got != "tests/pool_reuse.test.ts" {
+		t.Fatalf("got %q, want tests/pool_reuse.test.ts", got)
+	}
+	// Already in existing test directory stays unchanged.
+	got2 := ResolveReproTestPathWithTests(dir, "tests/pool_reuse.test.ts", "import { pool } from '../src/db';", []string{"tests/server.test.ts"})
+	if got2 != "tests/pool_reuse.test.ts" {
+		t.Fatalf("got %q, want tests/pool_reuse.test.ts", got2)
+	}
+}
+
+func TestIsOfflineBuildStep(t *testing.T) {
+	if !isOfflineBuildStep([]string{"cmake", "-S", ".", "-B", "build"}) {
+		t.Fatal("cmake configure must run as offline build step")
+	}
+	if !isOfflineBuildStep([]string{"cmake", "--build", "build"}) {
+		t.Fatal("cmake --build must run as offline build step")
+	}
+	if isOfflineBuildStep([]string{"pip", "install", "-r", "requirements.txt"}) {
+		t.Fatal("pip install must not run offline")
+	}
+	if isOfflineBuildStep([]string{"npm", "ci"}) {
+		t.Fatal("npm ci must not run offline")
+	}
+}

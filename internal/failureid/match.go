@@ -57,6 +57,17 @@ func Match(incident FailureIdentity, repro OutputIdentity) CorrespondenceResult 
 		}
 	}
 
+	// Gate 2: Reject unrelated HTTP 4xx / request-schema validation errors (e.g. 422 Pydantic
+	// payload mismatch in a repro test) when the production incident was not a 4xx validation error.
+	if isUnrelatedClientValidationFailure(incident, repro) {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "unrelated_failure",
+			Reason:     "repro failed with an unrelated HTTP 4xx/request-validation error rather than the production incident mechanism",
+		}
+	}
+
 	var matched []string
 	var missing []string
 
@@ -160,6 +171,20 @@ func Match(incident FailureIdentity, repro OutputIdentity) CorrespondenceResult 
 				Reason:       fmt.Sprintf("repro matched incident diagnostic essence: %s", strings.Join(matched, ", ")),
 			}
 		}
+		// Mechanism-level correspondence for behavioral / logic incidents that have no typed
+		// exception or crash family: a unit-level repro that exercises the localized production
+		// file/symbol and fails a genuine test assertion reproduces the failure mechanism even
+		// when it does not emit the outer HTTP layer's log message.
+		if !hasUnmatchedTypedException && len(incident.Families) == 0 && hasTestAssertionFailure(repro.RawOutput) && !hasUnrelatedRuntimeException(incident, repro) {
+			if mechFact := matchLocalizedMechanism(incident, repro); mechFact != "" {
+				return CorrespondenceResult{
+					Matched:      true,
+					Confidence:   "medium",
+					MatchedFacts: append(matched, mechFact),
+					Reason:       fmt.Sprintf("repro failed a behavioral assertion while exercising localized code (%s)", mechFact),
+				}
+			}
+		}
 		return CorrespondenceResult{
 			Matched:      false,
 			Confidence:   "none",
@@ -216,7 +241,7 @@ func Match(incident FailureIdentity, repro OutputIdentity) CorrespondenceResult 
 
 // VerifyLLMProposal mechanically validates an LLM's proposed correspondence for an
 // ambiguous incident. Acceptance is strictly evidence-backed.
-func VerifyLLMProposal(prop LLMCorrespondenceProposal, incidentEvidence string, repro OutputIdentity) CorrespondenceResult {
+func VerifyLLMProposal(prop LLMCorrespondenceProposal, incident FailureIdentity, incidentEvidence string, repro OutputIdentity) CorrespondenceResult {
 	if !prop.Corresponds {
 		return CorrespondenceResult{
 			Matched:    false,
@@ -251,6 +276,14 @@ func VerifyLLMProposal(prop LLMCorrespondenceProposal, incidentEvidence string, 
 			Reason:     "proposed incident fact not grounded verbatim in incident evidence",
 		}
 	}
+	if isUnrelatedClientValidationFailure(incident, repro) || hasUnrelatedRuntimeException(incident, repro) {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "unrelated_failure",
+			Reason:     "repro failed with an unrelated 4xx/runtime error contradicting the incident mechanism",
+		}
+	}
 	if !hasTestAssertionFailure(repro.RawOutput) {
 		return CorrespondenceResult{
 			Matched:    false,
@@ -259,10 +292,25 @@ func VerifyLLMProposal(prop LLMCorrespondenceProposal, incidentEvidence string, 
 			Reason:     "repro output does not show an executed test failure",
 		}
 	}
+	// Mechanical corroboration: LLM proposes a mapping, but acceptance requires either
+	// non-generic token overlap between the grounded quotes OR localized-code exercise.
+	mechFact := matchLocalizedMechanism(incident, repro)
+	if !hasNonGenericTokenOverlap(rq, inf) && mechFact == "" {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "unrelated_failure",
+			Reason:     "proposed quotes lack mechanical overlap or localized-code evidence",
+		}
+	}
+	facts := []string{"grounded_quote:" + truncateStr(rq, 80), "incident_fact:" + truncateStr(inf, 80)}
+	if mechFact != "" {
+		facts = append(facts, mechFact)
+	}
 	return CorrespondenceResult{
 		Matched:      true,
 		Confidence:   "medium",
-		MatchedFacts: []string{"grounded_quote:" + truncateStr(rq, 80), "incident_fact:" + truncateStr(inf, 80)},
+		MatchedFacts: facts,
 		Reason:       "evidence-backed correspondence verified: " + truncateStr(strings.TrimSpace(prop.Rationale), 160),
 	}
 }
@@ -412,4 +460,147 @@ func hasTestAssertionFailure(out string) bool {
 		}
 	}
 	return false
+}
+
+
+// isUnrelatedClientValidationFailure returns true when the repro failed with an HTTP 4xx
+// request/schema validation error (e.g. 422 Pydantic validation error from a malformed test
+// payload) while the production incident itself was NOT a 4xx or validation error.
+func isUnrelatedClientValidationFailure(incident FailureIdentity, repro OutputIdentity) bool {
+	if incident.HTTPStatus >= 400 && incident.HTTPStatus < 500 {
+		return false
+	}
+	for _, et := range incident.ErrorTypes {
+		low := strings.ToLower(et)
+		if strings.Contains(low, "validation") || strings.Contains(low, "http_4") || strings.Contains(low, "badrequest") {
+			return false
+		}
+	}
+	for _, e := range incident.MessageEssence {
+		low := strings.ToLower(e)
+		if strings.Contains(low, "validation") || strings.Contains(low, "422") || strings.Contains(low, "400") {
+			return false
+		}
+	}
+	if repro.HTTPStatus >= 400 && repro.HTTPStatus < 500 {
+		return true
+	}
+	lowOut := strings.ToLower(repro.RawOutput)
+	for _, marker := range []string{
+		"validationerror",
+		"input should be a valid",
+		"unprocessable entity",
+		"assert 422 ==",
+		"422 {\"detail\":",
+		"failed: 422 ",
+		"status 422",
+		"status_code == 422",
+	} {
+		if strings.Contains(lowOut, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUnrelatedRuntimeException returns true when the repro crashed with a typed runtime
+// exception (e.g. TypeError, AttributeError, KeyError) that is NOT an AssertionError and
+// does not appear in the incident.
+func hasUnrelatedRuntimeException(incident FailureIdentity, repro OutputIdentity) bool {
+	if len(repro.ErrorTypes) == 0 {
+		return false
+	}
+	for _, et := range repro.ErrorTypes {
+		low := strings.ToLower(et)
+		if low == "assertionerror" || low == "assertionfailederror" || low == "panic" || strings.HasPrefix(low, "http_") {
+			continue
+		}
+		if containsLower(incident.ErrorTypes, et) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// matchLocalizedMechanism checks mechanically whether the repro test exercised one of
+// the Stage-1 localized production files or symbols (via stack frames, output, or test source).
+func matchLocalizedMechanism(incident FailureIdentity, repro OutputIdentity) string {
+	haystack := strings.ToLower(repro.RawOutput + "\n" + repro.ReproSource)
+	for _, f := range incident.LocalizedFiles {
+		fNorm := strings.ToLower(strings.TrimSpace(f))
+		if fNorm == "" {
+			continue
+		}
+		for _, fr := range repro.AllFrames {
+			if strings.HasSuffix(strings.ToLower(fr.File), fNorm) || strings.HasSuffix(fNorm, strings.ToLower(fr.File)) {
+				return "mechanism_frame:" + f
+			}
+		}
+		// Module import or path stem check in repro source/output (e.g. inventory/stock.py -> inventory.stock or from stock import)
+		noExt := strings.TrimSuffix(fNorm, ".py")
+		noExt = strings.TrimSuffix(noExt, ".go")
+		noExt = strings.TrimSuffix(noExt, ".ts")
+		noExt = strings.TrimSuffix(noExt, ".js")
+		noExt = strings.TrimSuffix(noExt, ".rb")
+		noExt = strings.TrimSuffix(noExt, ".rs")
+		noExt = strings.TrimSuffix(noExt, ".java")
+		modPath := strings.ReplaceAll(noExt, "/", ".")
+		baseStem := noExt
+		if idx := strings.LastIndex(baseStem, "/"); idx >= 0 {
+			baseStem = baseStem[idx+1:]
+		}
+		if strings.Contains(haystack, fNorm) || (len(modPath) >= 4 && strings.Contains(haystack, modPath)) || (len(baseStem) >= 4 && baseStem != "main" && baseStem != "index" && baseStem != "server" && strings.Contains(haystack, baseStem)) {
+			return "mechanism_file:" + f
+		}
+	}
+	for _, sym := range incident.LocalizedSymbols {
+		s := strings.ToLower(strings.TrimSpace(sym))
+		if len(s) >= 4 && !genericTokens[s] && strings.Contains(haystack, s) {
+			return "mechanism_symbol:" + sym
+		}
+	}
+	return ""
+}
+
+func hasNonGenericTokenOverlap(a, b string) bool {
+	toksA := significantWords(a)
+	if len(toksA) == 0 {
+		return false
+	}
+	toksB := significantWords(b)
+	for w := range toksA {
+		if toksB[w] {
+			return true
+		}
+	}
+	return false
+}
+
+func significantWords(s string) map[string]bool {
+	out := map[string]bool{}
+	var cur strings.Builder
+	flush := func() {
+		w := strings.ToLower(cur.String())
+		allDigits := len(w) >= 3
+		for _, ch := range w {
+			if ch < '0' || ch > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if (len(w) >= 4 || allDigits) && !genericTokens[w] {
+			out[w] = true
+		}
+		cur.Reset()
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
 }
