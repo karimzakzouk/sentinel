@@ -129,6 +129,12 @@ func (j *Judge) DiscoverRecipe(ctx context.Context, incidentID, repoKey, baseRep
 
 // RunInSandbox executes a frozen recipe's test command inside the Judge's egress-sealed SandboxPlugin.
 func (j *Judge) RunInSandbox(ctx context.Context, runID, repoDir string, recipe discovery.FrozenRecipe, timeout time.Duration) (core.SandboxRunResult, error) {
+	return j.RunInSandboxSession(ctx, sessionKeyFromRunID(runID), runID, repoDir, recipe, timeout)
+}
+
+// RunInSandboxSession executes a frozen recipe's test command inside the warm sandbox pod
+// identified by sessionKey (e.g. incident ID) so installed dependencies are reused across stages.
+func (j *Judge) RunInSandboxSession(ctx context.Context, sessionKey, runID, repoDir string, recipe discovery.FrozenRecipe, timeout time.Duration) (core.SandboxRunResult, error) {
 	if j.sandbox == nil {
 		return core.SandboxRunResult{}, fmt.Errorf("judge requires a SandboxPlugin")
 	}
@@ -137,7 +143,7 @@ func (j *Judge) RunInSandbox(ctx context.Context, runID, repoDir string, recipe 
 	}
 	return j.sandbox.Run(ctx, core.SandboxRunRequest{
 		RunID:         runID,
-		SessionKey:    sessionKeyFromRunID(runID),
+		SessionKey:    sessionKey,
 		RepoDir:       repoDir,
 		Image:         recipe.SandboxImage,
 		Command:       recipe.TestCommand,
@@ -679,9 +685,10 @@ const minSignatureSuffixLen = 24
 const minStructuredErrorValLen = 8
 
 func sessionKeyFromRunID(runID string) string {
-	// FixPipeline formats agent test run IDs as "<incidentID>-a<attempt>-r<seq>".
-	if idx := strings.Index(runID, "-a"); idx > 0 {
-		return runID[:idx]
+	for _, sep := range []string{"-a", "-s0-", "-r"} {
+		if idx := strings.LastIndex(runID, sep); idx > 0 {
+			return runID[:idx]
+		}
 	}
 	return runID
 }
