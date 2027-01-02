@@ -726,13 +726,16 @@ func stripTestIdentifiers(output string) string {
 
 var (
 	reAssertsErrorRaisedWithType = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\bpytest\.raises\s*\(\s*([A-Za-z0-9_.]+)`),
-		regexp.MustCompile(`(?i)\bassertRaises\s*\(\s*([A-Za-z0-9_.]+)`),
-		regexp.MustCompile(`(?i)\.to\s+raise_error\s*\(\s*([A-Za-z0-9_.:]+)`),
+		regexp.MustCompile(`(?i)\bpytest\.raises\s*\(\s*(\([^)]*\)|\[[^\]]*\]|[A-Za-z0-9_.]+)`),
+		regexp.MustCompile(`(?i)\bassertRaises\s*\(\s*(\([^)]*\)|\[[^\]]*\]|[A-Za-z0-9_.]+)`),
+		regexp.MustCompile(`(?i)\.to\s+raise_error\s*\(\s*([^)]*)`),
 		regexp.MustCompile(`(?i)\bassertThrows\s*\(\s*([A-Za-z0-9_.]+)`),
-		regexp.MustCompile(`(?i)\bexpect\s*\([^)]*\)\.toThrow\s*\(\s*([A-Za-z0-9_.]*)`),
+		regexp.MustCompile(`(?i)\bassert\.throws\s*\([^\n]*?,\s*([A-Za-z0-9_.]+)`),
+		regexp.MustCompile(`(?i)\.toThrow\s*\(\s*([A-Za-z0-9_.]*)`),
 		regexp.MustCompile(`(?i)#\[should_panic(?:\s*\([^\)]*\))?\]`),
 	}
+	reVacuousCountBound = regexp.MustCompile(`(?i)(?:>=\s*[01]\b|>\s*0\b)`)
+	reBaseDidNotRaise   = regexp.MustCompile(`(?im)(?:DID NOT RAISE\s*\(?([^\n]*)|expected[^\n]*\bto\s+(?:raise|throw)\b[^\n]*|expected\s+exception[^\n]*was\s+not\s+(?:raised|thrown))`)
 	// General message-matching / failure-state oracle patterns: a reproduction test that asserts
 	// the system returned a 5xx / "failed" state OR asserts a specific error-message substring inside
 	// an error field is a message-matching oracle rather than a behavioral oracle.
@@ -763,31 +766,89 @@ func ReproAssertsError(testSource string) (bool, string) {
 //     types are known), because fixing the incident would invert the test.
 //   - Allows legitimate behavioral error-handling repros such as asserting HTTP 400 or raising a
 //     clean domain validation exception (e.g. ValueError) different from the incident's crash/error.
-func ReproAssertsIncidentError(testSource string, inc *FailureIdentity) (bool, string) {
-	for _, re := range reAssertsErrorRaisedWithType {
-		m := re.FindStringSubmatch(testSource)
-		if len(m) == 0 {
+func isBroadExceptionType(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "exception", "baseexception", "error", "standarderror", "runtimeerror",
+		"oserror", "ioerror", "throwable", "systemexception", "panicexception":
+		return true
+	}
+	return false
+}
+
+func extractAssertedExceptionTypes(raw string) ([]string, bool) {
+	s := strings.TrimSpace(raw)
+	isMulti := false
+	if (strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")")) ||
+		(strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")) {
+		inner := strings.TrimSpace(s[1 : len(s)-1])
+		if strings.Contains(inner, ",") {
+			isMulti = true
+		}
+		s = inner
+	} else if strings.Contains(s, ",") {
+		isMulti = true
+	}
+	parts := strings.Split(s, ",")
+	var types []string
+	for _, p := range parts {
+		t := strings.TrimSpace(p)
+		if t == "" {
 			continue
 		}
-		if inc == nil || len(inc.ErrorTypes) == 0 {
-			return true, strings.TrimSpace(m[0])
+		// Skip keyword arguments like match=...
+		if strings.Contains(t, "=") {
+			continue
 		}
-		// If the assertion names a specific exception type, only reject if it matches
-		// the incident's own error type (or is a generic catch-all like Exception/Error/panic).
-		assertedType := ""
-		if len(m) >= 2 {
-			assertedType = strings.TrimSpace(m[1])
-			if idx := strings.LastIndexAny(assertedType, ".:"); idx >= 0 {
-				assertedType = assertedType[idx+1:]
+		t = strings.TrimSuffix(t, ".class")
+		if idx := strings.LastIndexAny(t, ".:"); idx >= 0 {
+			t = t[idx+1:]
+		}
+		t = strings.Trim(t, "'\"()")
+		if t != "" {
+			types = append(types, t)
+		}
+	}
+	return types, isMulti && len(types) > 1
+}
+
+func ReproAssertsIncidentError(testSource string, inc *FailureIdentity) (bool, string) {
+	for _, re := range reAssertsErrorRaisedWithType {
+		matches := re.FindAllStringSubmatch(testSource, -1)
+		for _, m := range matches {
+			if len(m) == 0 {
+				continue
 			}
-			assertedType = strings.TrimSuffix(assertedType, ".class")
-		}
-		if assertedType == "" || strings.EqualFold(assertedType, "Exception") || strings.EqualFold(assertedType, "Error") || strings.EqualFold(assertedType, "StandardError") {
-			return true, strings.TrimSpace(m[0])
-		}
-		for _, et := range inc.ErrorTypes {
-			if strings.EqualFold(et, assertedType) {
-				return true, fmt.Sprintf("asserts incident's own error type %s (%s)", et, strings.TrimSpace(m[0]))
+			tok := strings.TrimSpace(m[0])
+			if inc == nil || len(inc.ErrorTypes) == 0 {
+				return true, tok
+			}
+			rawArg := ""
+			if len(m) >= 2 {
+				rawArg = strings.TrimSpace(m[1])
+			}
+			types, isTuple := extractAssertedExceptionTypes(rawArg)
+			// Multi-type exception tuples/unions (e.g. pytest.raises((A, B, OSError))) accept
+			// multiple unrelated failure modes and never prove the incident outcome is absent.
+			if isTuple {
+				return true, fmt.Sprintf("broad multi-exception tuple (%s)", tok)
+			}
+			if len(types) == 0 {
+				return true, tok
+			}
+			for _, assertedType := range types {
+				if isBroadExceptionType(assertedType) {
+					return true, fmt.Sprintf("broad base exception %s (%s)", assertedType, tok)
+				}
+				for _, et := range inc.ErrorTypes {
+					if strings.EqualFold(et, assertedType) {
+						return true, fmt.Sprintf("asserts incident's own error type %s (%s)", et, tok)
+					}
+				}
+			}
+			// Even for a specific exception type, pairing raises/assertThrows with a vacuous
+			// >= 1 / >= 0 / > 0 bound assertion indicates an under-constrained oracle.
+			if reVacuousCountBound.MatchString(testSource) {
+				return true, fmt.Sprintf("exception assertion paired with vacuous >=0/>=1 bound (%s)", tok)
 			}
 		}
 	}
@@ -795,6 +856,41 @@ func ReproAssertsIncidentError(testSource string, inc *FailureIdentity) (bool, s
 		if m := re.FindString(testSource); m != "" {
 			return true, "error-state/error-text oracle: " + strings.TrimSpace(m)
 		}
+	}
+	return false, ""
+}
+
+// BaseFailureIsInvertedRaiseOracle detects when a reproduction test failed on the unpatched
+// base commit solely because an expected exception was NOT raised ("DID NOT RAISE" /
+// "expected ... to raise/throw") for a broad exception, multi-type tuple, or incident-family
+// exception. Such a test passes as soon as *any* matching exception is raised without proving
+// that the incident's observed bad outcome is resolved.
+func BaseFailureIsInvertedRaiseOracle(baseOutput, testSource string, inc *FailureIdentity) (bool, string) {
+	m := reBaseDidNotRaise.FindStringSubmatch(baseOutput)
+	if len(m) == 0 {
+		return false, ""
+	}
+	line := strings.TrimSpace(m[0])
+	// Tuple of classes in DID NOT RAISE (<class 'A'>, <class 'B'>) or broad base class.
+	if len(m) >= 2 && strings.Contains(m[1], ",") {
+		return true, fmt.Sprintf("base failed only with multi-exception DID NOT RAISE (%s)", truncateStr(line, 120))
+	}
+	low := strings.ToLower(line)
+	for _, broad := range []string{"oserror", "runtimeerror", "standarderror", "baseexception", "ioerror", "throwable", "'exception'", " exception"} {
+		if strings.Contains(low, broad) {
+			return true, fmt.Sprintf("base failed only with broad-exception DID NOT RAISE (%s)", truncateStr(line, 120))
+		}
+	}
+	if inc != nil {
+		for _, et := range inc.ErrorTypes {
+			if et != "" && strings.Contains(low, strings.ToLower(et)) {
+				return true, fmt.Sprintf("base failed only with incident-exception DID NOT RAISE (%s)", truncateStr(line, 120))
+			}
+		}
+	}
+	// Also reject DID NOT RAISE when the test source relies on vacuous >=0/>=1 assertions.
+	if reVacuousCountBound.MatchString(testSource) {
+		return true, fmt.Sprintf("base failed with DID NOT RAISE alongside vacuous >=0/>=1 assertion (%s)", truncateStr(line, 120))
 	}
 	return false, ""
 }

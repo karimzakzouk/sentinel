@@ -206,6 +206,19 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 			continue
 		}
 
+		if inverted, invReason := failureid.BaseFailureIsInvertedRaiseOracle(runRes.Output, content, &req.FailureIdentity); inverted {
+			cleanupRepro()
+			rec.Accepted = false
+			rec.RejectedAs = "inverted_raise_oracle"
+			rec.FailureReason = invReason
+			lastReason = invReason
+			lastFeedback = fmt.Sprintf("Your reproduction test failed on base only because an exception was NOT raised (%s). Assert that the incident's observed bad outcome is ABSENT after the fix (concrete healthy behavior/state), not merely that an exception is raised or a >=1 count holds.", invReason)
+			if req.OnReproAttempt != nil {
+				req.OnReproAttempt(rec)
+			}
+			continue
+		}
+
 		if runRes.ExitCode == 0 {
 			cleanupRepro()
 			if runRes.CountOK && req.BaselineTestCount > 0 && runRes.TestCount <= req.BaselineTestCount {

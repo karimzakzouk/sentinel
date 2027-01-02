@@ -394,6 +394,14 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		jdg.BaseReproAttempt = baseAttempt
 		return jdg, nil
 	}
+	if inverted, invReason := failureid.BaseFailureIsInvertedRaiseOracle(baseOut, req.Proposal.ReproTestContent, req.FailureIdentity); inverted {
+		baseAttempt.Accepted = false
+		baseAttempt.RejectedAs = "inverted_raise_oracle"
+		baseAttempt.FailureReason = invReason
+		jdg, _ := reject(invReason, baseOut, "")
+		jdg.BaseReproAttempt = baseAttempt
+		return jdg, nil
+	}
 	if req.FailureIdentity != nil {
 		repoFiles := failureid.ListRepoFiles(judgeDir)
 		outID := failureid.ExtractFromOutput(baseOut, repoFiles)

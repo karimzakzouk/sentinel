@@ -35,3 +35,23 @@ func TestDiscoverOutboundFaultStub_TimeoutAndRateLimit(t *testing.T) {
 		t.Fatalf("expected 429 status stub, got %+v", spec2)
 	}
 }
+
+
+func TestBuildHTTPReplayScriptWithFault_NilFaultInitializesStubPID(t *testing.T) {
+	replay := &discovery.ReplayRecipe{
+		StartCommand: []string{"./server"},
+		HealthPath:   "/health",
+	}
+	req := &CapturedRequest{Method: "POST", Path: "/charge", Body: "{}"}
+	cmd := BuildHTTPReplayScriptWithFault(replay, req, nil)
+	if len(cmd) < 3 {
+		t.Fatalf("expected sh -c script, got %v", cmd)
+	}
+	script := cmd[2]
+	if !strings.Contains(script, "STUB_PID=\"\"") {
+		t.Fatalf("expected STUB_PID=\"\" initialization so set -u never fails on trap")
+	}
+	if !strings.Contains(script, "${STUB_PID:-}") {
+		t.Fatalf("expected ${STUB_PID:-} guard in EXIT trap")
+	}
+}

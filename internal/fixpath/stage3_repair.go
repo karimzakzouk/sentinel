@@ -316,7 +316,7 @@ func generateOneCandidate(
 }
 
 func repairSystemPrompt(format EditFormat) string {
-	base := "You are a root-cause software repair engineer. Fix the underlying bug cleanly in production code—do NOT silence errors, swallow exceptions, modify test files, or hardcode special cases. "
+	base := "You are a root-cause software repair engineer. Fix the underlying bug cleanly in production code—do NOT silence errors, swallow exceptions, modify test files, or hardcode special cases. Keep the diff strictly minimal: change ONLY what is required to fix the reproduced incident; do NOT add speculative input validations, defensive null/blank checks on unrelated fields, or unrelated refactors, even inside the same method. "
 	if format == EditFormatSearchReplace {
 		return base + "Output plain text ONLY (no JSON, no tool calls). Start with SUMMARY: <one line>, then one or more blocks:\n" +
 			"FILE: <relative/path>\n" +

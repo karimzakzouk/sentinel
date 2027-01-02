@@ -257,6 +257,7 @@ func BuildHTTPReplayScriptWithFault(replay *discovery.ReplayRecipe, req *Capture
 	script := fmt.Sprintf(`set -u
 export PATH="$PWD/.sentinel-bin:$PATH"
 PORT=18943
+STUB_PID=""
 %sexport PORT=$PORT
 export SERVER_PORT=$PORT
 export HEALTH_PORT=$PORT
@@ -264,7 +265,7 @@ export BIND="0.0.0.0:$PORT"
 %s%s%s
 (%s) >/tmp/sentinel_srv.log 2>&1 &
 SRV_PID=$!
-trap 'kill $SRV_PID 2>/dev/null || true; [ -n "$STUB_PID" ] && kill $STUB_PID 2>/dev/null || true' EXIT
+trap 'kill $SRV_PID 2>/dev/null || true; [ -n "${STUB_PID:-}" ] && kill "${STUB_PID}" 2>/dev/null || true' EXIT
 
 # Wait up to 35s for the server to listen on localhost:$PORT (portable across images without curl).
 READY=0

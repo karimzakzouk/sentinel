@@ -261,12 +261,14 @@ func RunRootCauseCritic(ctx context.Context, prov llm.Provider, incidentEvidence
 
 	userMsg := fmt.Sprintf(
 		"Incident Evidence:\n%s\n\nRoot Cause Hypothesis:\n%s\n\nReproduction Test:\n%s\n\nCandidate Patch (already passed mechanical tests):\n%s\n\n"+
-			"Review EVERY hunk of this patch against two strict criteria:\n"+
-			"1. Root-cause integrity: Does it genuinely fix the underlying root cause rather than silencing the symptom "+
+			"Review EVERY added/changed line, branch, and hunk of this patch AND the reproduction test against three strict criteria:\n"+
+			"1. Root-cause integrity: Does the patch genuinely fix the underlying root cause rather than silencing the symptom "+
 			"(e.g., swallowing/catching errors, rewriting error messages to match the test, special-casing test inputs, or disabling checks/timeouts)?\n"+
-			"2. Minimal-diff scope: Is EVERY changed hunk directly justified by the incident evidence and root cause? "+
-			"VETO if the diff includes speculative, unrelated behavioral changes (such as adding unrequested validations on unrelated fields, refactoring unrelated functions, or changing unrelated routes/logic not evidenced in the incident).\n"+
-			"Reply in plain text ONLY:\nVERDICT: PASS or VETO\nREASON: <one concise sentence with concrete evidence from the diff>",
+			"2. Strict minimal-diff scope (line- and branch-level, EVEN INSIDE THE SAME HUNK OR METHOD): Inspect EVERY added if-statement, guard, validation, or behavioral change individually. "+
+			"VETO if ANY added branch or validation checks an input field, parameter, or condition that is NOT evidenced by the incident and NOT required to make the reproduction test pass (even if it sits in the same hunk/method as the real fix).\n"+
+			"3. Reproduction oracle validity: Does the reproduction test actually prove that the incident's observed bad outcome is resolved after the patch? "+
+			"VETO if the test only passes because an exception was raised (e.g. a broad exception or tuple) or relies on vacuous bounds (e.g. count >= 1) while leaving the root defect unfixed.\n"+
+			"Reply in plain text ONLY:\nVERDICT: PASS or VETO\nREASON: <one concise sentence with concrete evidence from the diff or test>",
 		ev, hypothesis, rep, patch,
 	)
 
