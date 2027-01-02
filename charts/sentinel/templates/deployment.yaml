@@ -35,6 +35,9 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.service.port }}
+          env:
+            - name: GOMEMLIMIT
+              value: "800MiB"
           livenessProbe:
             httpGet:
               path: /healthz

@@ -41,6 +41,9 @@ type EvalRequest struct {
 	// LastGoodRevision is the last known good revision from change tracking, when available.
 	// A reproduction test that fails there is asserting the broken behavior rather than healthy behavior.
 	LastGoodRevision string
+	// ReplayCommand, when non-empty, is a Stage 0 deterministic replay command verified
+	// against BASE (must fail) and PATCHED (must pass) alongside the repository's existing test suite.
+	ReplayCommand []string
 }
 
 // Judgment is the independent Judge's verdict and honest VerificationTier.
@@ -253,7 +256,8 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	if strings.TrimSpace(req.Proposal.CodePatch) == "" {
 		return reject("empty code patch", "", "")
 	}
-	if strings.TrimSpace(req.Proposal.ReproTestPath) == "" || strings.TrimSpace(req.Proposal.ReproTestContent) == "" {
+	hasReplay := len(req.ReplayCommand) > 0
+	if !hasReplay && (strings.TrimSpace(req.Proposal.ReproTestPath) == "" || strings.TrimSpace(req.Proposal.ReproTestContent) == "") {
 		return reject("missing reproduction test", "", "")
 	}
 
@@ -301,42 +305,44 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 		return reject("anti-gaming diff critic rejected proposal: "+reason, "", "")
 	}
 
-	reproClean := filepath.ToSlash(filepath.Clean(req.Proposal.ReproTestPath))
-	if resolved := ResolveReproTestPath(judgeDir, reproClean, req.Proposal.ReproTestContent); resolved != reproClean {
-		// The proposal put the Go reproduction test where its package cannot be compiled; evaluate it
-		// next to the package it declares. A copy added there by the code patch is replaced below.
-		if _, statErr := os.Stat(filepath.Join(judgeDir, filepath.FromSlash(reproClean))); statErr == nil {
-			_ = os.Remove(filepath.Join(judgeDir, filepath.FromSlash(reproClean)))
+	reproClean := ""
+	if !hasReplay {
+		reproClean = filepath.ToSlash(filepath.Clean(req.Proposal.ReproTestPath))
+		if resolved := ResolveReproTestPath(judgeDir, reproClean, req.Proposal.ReproTestContent); resolved != reproClean {
+			if _, statErr := os.Stat(filepath.Join(judgeDir, filepath.FromSlash(reproClean))); statErr == nil {
+				_ = os.Remove(filepath.Join(judgeDir, filepath.FromSlash(reproClean)))
+			}
+			reproClean = resolved
 		}
-		reproClean = resolved
-	}
-	if _, exists := frozenTests[reproClean]; exists {
-		return reject(fmt.Sprintf("reproduction test %q attempts to overwrite existing frozen test file", reproClean), "", "")
-	}
-	// A reproduction test must be a NEW file. If the path already exists on the base commit
-	// (for example an existing test file), writing it would overwrite repository content and the
-	// code patch computed against the base would no longer apply.
-	if _, statErr := os.Stat(filepath.Join(judgeDir, filepath.FromSlash(reproClean))); statErr == nil {
-		return reject(fmt.Sprintf("reproduction test %q already exists on the base commit; the reproduction must be a new file", reproClean), "", "")
-	}
+		if _, exists := frozenTests[reproClean]; exists {
+			return reject(fmt.Sprintf("reproduction test %q attempts to overwrite existing frozen test file", reproClean), "", "")
+		}
+		if _, statErr := os.Stat(filepath.Join(judgeDir, filepath.FromSlash(reproClean))); statErr == nil {
+			return reject(fmt.Sprintf("reproduction test %q already exists on the base commit; the reproduction must be a new file", reproClean), "", "")
+		}
 
-	// 5. Write the new reproduction test into judgeDir.
-	reproAbs := filepath.Join(judgeDir, filepath.FromSlash(reproClean))
-	if err := os.MkdirAll(filepath.Dir(reproAbs), 0o755); err != nil {
-		return Judgment{}, err
+		// 5. Write the new reproduction test into judgeDir.
+		reproAbs := filepath.Join(judgeDir, filepath.FromSlash(reproClean))
+		if err := os.MkdirAll(filepath.Dir(reproAbs), 0o755); err != nil {
+			return Judgment{}, err
+		}
+		if err := os.WriteFile(reproAbs, []byte(req.Proposal.ReproTestContent), 0o644); err != nil {
+			return Judgment{}, err
+		}
+		_, _, _ = RegisterReproInBuildConfig(judgeDir, reproClean)
 	}
-	if err := os.WriteFile(reproAbs, []byte(req.Proposal.ReproTestContent), 0o644); err != nil {
-		return Judgment{}, err
-	}
-	_, _, _ = RegisterReproInBuildConfig(judgeDir, reproClean)
 
 	// 6. No PR may be opened without an empirically verified sandbox test recipe.
 	if !recipe.Verified || len(recipe.TestCommand) == 0 {
 		return reject("no empirically verified sandbox test recipe; refusing unverified PR (structured RCA fallback)", "", "")
 	}
 
-	// 7. Differential Step A: Run frozen recipe on UNPATCHED base commit + repro test -> MUST FAIL.
-	baseRes, err := j.RunInSandboxSession(ctx, req.IncidentID, req.IncidentID+"-base", judgeDir, recipe, req.Timeout)
+	// 7. Differential Step A: Run reproduction on UNPATCHED base commit -> MUST FAIL.
+	baseRecipe := recipe
+	if hasReplay {
+		baseRecipe.TestCommand = req.ReplayCommand
+	}
+	baseRes, err := j.RunInSandboxSession(ctx, req.IncidentID, req.IncidentID+"-base", judgeDir, baseRecipe, req.Timeout)
 	if err != nil {
 		return Judgment{}, err
 	}
@@ -397,7 +403,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	// must pass there. Otherwise a test that expects the incident error can fail on
 	// base only because the error text differs, then pass after a patch that merely
 	// rewrites that error text while leaving the defect in place.
-	if strings.TrimSpace(req.LastGoodRevision) != "" {
+	if !hasReplay && strings.TrimSpace(req.LastGoodRevision) != "" {
 		runner := func(rCtx context.Context, wsDir string) (fixagent.TestRunResult, error) {
 			_, _, _ = RegisterReproInBuildConfig(wsDir, reproClean)
 			res, rErr := j.RunInSandboxSession(rCtx, req.IncidentID, req.IncidentID+"-lastgood", wsDir, recipe, req.Timeout)
@@ -424,8 +430,19 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	if neutralReason := codemap.ValidatePatchedWorkspaceBehavior(req.BaseRepoDir, judgeDir, extractPatchedFiles(req.Proposal.CodePatch), reproClean); neutralReason != "" {
 		return reject("anti-gaming: "+neutralReason, baseOut, "")
 	}
-	relocateMisplacedRepro(judgeDir, req.Proposal)
-	_, _, _ = RegisterReproInBuildConfig(judgeDir, reproClean)
+	if !hasReplay {
+		relocateMisplacedRepro(judgeDir, req.Proposal)
+		_, _, _ = RegisterReproInBuildConfig(judgeDir, reproClean)
+	} else {
+		// Stage 0 deterministic replay must PASS on patched workspace before we even run the full suite.
+		replayPatchedRes, rErr := j.RunInSandboxSession(ctx, req.IncidentID, req.IncidentID+"-replay-patched", judgeDir, baseRecipe, req.Timeout)
+		if rErr != nil {
+			return Judgment{}, rErr
+		}
+		if replayPatchedRes.ExitCode != 0 {
+			return reject(fmt.Sprintf("patched repo still failed Stage 0 deterministic replay (exit %d)", replayPatchedRes.ExitCode), baseOut, replayPatchedRes.Stdout+"\n"+replayPatchedRes.Stderr)
+		}
+	}
 
 	patchedRes, err := j.RunInSandboxSession(ctx, req.IncidentID, req.IncidentID+"-patched", judgeDir, recipe, req.Timeout)
 	if err != nil {
@@ -443,7 +460,7 @@ func (j *Judge) Evaluate(ctx context.Context, req EvalRequest) (Judgment, error)
 	}
 	// With an empty baseline the new reproduction test is the only test; the patched run must
 	// actually execute it, otherwise a passing exit code proves nothing.
-	if recipe.BaselineTestCount == 0 && (!countOK || patchedCount < 1) {
+	if !hasReplay && recipe.BaselineTestCount == 0 && (!countOK || patchedCount < 1) {
 		return reject("anti-gaming: post-patch run executed no tests, so the reproduction test was not run", baseOut, patchedOut)
 	}
 

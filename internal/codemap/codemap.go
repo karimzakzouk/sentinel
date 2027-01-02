@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	maxIndexedFileBytes = 512 * 1024
-	maxIndexedFiles     = 1500
+	maxIndexedFileBytes = 256 * 1024
+	maxIndexedFiles     = 800
 )
 
 // Symbol represents a function, method, class, struct, interface, or type definition.
@@ -76,14 +76,14 @@ func Build(repoDir string) (*RepoMap, error) {
 		edges:      make(map[string]map[string]float64),
 	}
 
-	type parsedFile struct {
+	type indexedFile struct {
 		rel   string
-		src   []byte
+		path  string
 		entry *grammars.LangEntry
-		tree  *gotreesitter.Tree
 	}
-	var parsed []parsedFile
+	var indexed []indexedFile
 
+	// Pass 1: walk files, record lines, parse one AST at a time to extract symbols, and drop tree immediately.
 	_ = filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return nil
@@ -112,7 +112,8 @@ func Build(repoDir string) (*RepoMap, error) {
 			return nil
 		}
 		rm.Files = append(rm.Files, rel)
-		rm.FileLines[rel] = strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
+		lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
+		rm.FileLines[rel] = lines
 
 		entry := grammars.DetectLanguage(rel)
 		if entry == nil {
@@ -122,38 +123,43 @@ func Build(repoDir string) (*RepoMap, error) {
 		if perr != nil || tree == nil || tree.RootNode() == nil {
 			return nil
 		}
-		parsed = append(parsed, parsedFile{rel: rel, src: b, entry: entry, tree: tree})
+		lang := entry.Language()
+		syms := extractSymbols(tree.RootNode(), lang, b, rel, lines)
+		for _, s := range syms {
+			rm.Symbols = append(rm.Symbols, s)
+			rm.ByFile[rel] = append(rm.ByFile[rel], s)
+			rm.ByName[s.Name] = append(rm.ByName[s.Name], s)
+		}
+		tree.Release()
+		indexed = append(indexed, indexedFile{rel: rel, path: p, entry: entry})
 		return nil
 	})
 	sort.Strings(rm.Files)
 
-	// Pass 1: extract symbol definitions from every parsed AST.
-	for _, pf := range parsed {
-		lang := pf.entry.Language()
-		lines := rm.FileLines[pf.rel]
-		syms := extractSymbols(pf.tree.RootNode(), lang, pf.src, pf.rel, lines)
-		for _, s := range syms {
-			rm.Symbols = append(rm.Symbols, s)
-			rm.ByFile[pf.rel] = append(rm.ByFile[pf.rel], s)
-			rm.ByName[s.Name] = append(rm.ByName[s.Name], s)
+	// Pass 2: extract identifier references one file at a time (releasing each AST immediately).
+	for _, ix := range indexed {
+		b, err := os.ReadFile(ix.path)
+		if err != nil {
+			continue
 		}
-	}
-
-	// Pass 2: extract identifier references to known project symbols and build file graph.
-	for _, pf := range parsed {
-		lang := pf.entry.Language()
-		lines := rm.FileLines[pf.rel]
-		fileSyms := rm.ByFile[pf.rel]
-		refs := extractReferences(pf.tree.RootNode(), lang, pf.src, pf.rel, lines, fileSyms, rm.ByName)
+		tree, perr := ix.entry.Parse(b)
+		if perr != nil || tree == nil || tree.RootNode() == nil {
+			continue
+		}
+		lang := ix.entry.Language()
+		lines := rm.FileLines[ix.rel]
+		fileSyms := rm.ByFile[ix.rel]
+		refs := extractReferences(tree.RootNode(), lang, b, ix.rel, lines, fileSyms, rm.ByName)
+		tree.Release()
 		for _, r := range refs {
 			rm.References = append(rm.References, r)
 			rm.RefsByName[r.TargetName] = append(rm.RefsByName[r.TargetName], r)
 			for _, def := range rm.ByName[r.TargetName] {
-				if def.File != pf.rel {
-					if rm.edges[pf.rel] == nil {
-						rm.edges[pf.rel] = make(map[string]float64)
+				if def.File != ix.rel {
+					if rm.edges[ix.rel] == nil {
+						rm.edges[ix.rel] = make(map[string]float64)
 					}
-					rm.edges[pf.rel][def.File] += 1.0
+					rm.edges[ix.rel][def.File] += 1.0
 				}
 			}
 		}

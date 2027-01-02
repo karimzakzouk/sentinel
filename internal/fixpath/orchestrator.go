@@ -206,12 +206,25 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 	if req.FrozenRecipe != nil {
 		skipPatterns = req.FrozenRecipe.SkipPatterns
 	}
+	var replayCmd []string
+	if detRepro != nil {
+		replayCmd = detRepro.Command
+	}
 	var stage3Runner fixagent.TestRunner
 	if req.TestRunner != nil && req.FrozenRecipe != nil && req.FrozenRecipe.Verified {
 		var runnerMu sync.Mutex
 		stage3Runner = func(rCtx context.Context, wsDir string) (fixagent.TestRunResult, error) {
 			runnerMu.Lock()
 			defer runnerMu.Unlock()
+			if len(replayCmd) > 0 && req.RunSandboxCmd != nil {
+				code, out, err := req.RunSandboxCmd(rCtx, wsDir, replayCmd)
+				if err != nil {
+					return fixagent.TestRunResult{}, err
+				}
+				if code != 0 {
+					return fixagent.TestRunResult{ExitCode: code, Output: out}, nil
+				}
+			}
 			return req.TestRunner(rCtx, wsDir)
 		}
 	}
@@ -264,6 +277,7 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 		Localization:      loc,
 		ReproPath:         reproPath,
 		ReproContent:      reproContent,
+		ReplayCommand:     replayCmd,
 		Candidates:        cands,
 		Rollback:          out.Rollback,
 		Funnel:            &out.Funnel,

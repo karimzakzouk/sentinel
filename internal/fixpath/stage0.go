@@ -2,7 +2,9 @@ package fixpath
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,13 +15,14 @@ import (
 	"github.com/karimzakzouk/sentinel/pkg/core"
 )
 
-// CapturedRequest represents a failing HTTP request extracted from eBPF telemetry or logs.
+// CapturedRequest represents a failing HTTP request extracted from eBPF telemetry, probes, or logs.
 type CapturedRequest struct {
-	Method     string
-	Path       string
-	StatusCode int
-	Body       string
-	Source     string // "ebpf" | "signal" | "log"
+	Method      string
+	Path        string
+	StatusCode  int
+	Body        string
+	BodyMissing bool   // true when method normally carries a body (POST/PUT/PATCH) and telemetry/logs had none
+	Source      string // "ebpf" | "probe" | "signal" | "log"
 }
 
 // DeterministicRepro is a Stage 0 model-free reproduction artifact verified against BASE.
@@ -112,17 +115,43 @@ func CorrelateDeploy(
 }
 
 var (
-	reLogHTTPReq  = regexp.MustCompile(`\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/[A-Za-z0-9_./?&=%{}:-]+)`)
-	reLogHTTPCode = regexp.MustCompile(`(?i)(?:status[=: ]+|HTTP/\d\.\d\s+|->\s*)([45]\d{2})\b`)
-	reJSONPayload = regexp.MustCompile(`(?i)(?:body|payload|request)[=: ]+(\{[^\r\n]{2,500}\})`)
+	reLogHTTPReq      = regexp.MustCompile(`\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/[A-Za-z0-9_./?&=%{}:-]+)`)
+	reLogHTTPCode     = regexp.MustCompile(`(?i)(?:status[=: ]+|HTTP/\d\.\d\s+|->\s*)([45]\d{2})\b`)
+	reJSONPayload     = regexp.MustCompile(`(?i)(?:body|payload|request)[=: ]+(\{[^\r\n]{2,500}\})`)
+	reOutboundClient  = regexp.MustCompile(`(?i)(?:request for|calling|upstream|client|outbound)\s+["']?https?://`)
+	rePortFlag        = regexp.MustCompile(`(--port|-p)(?:=|\s+)\d+`)
 )
 
+func extractBodyFromLogs(rawLogs string) string {
+	if m := reJSONPayload.FindStringSubmatch(rawLogs); len(m) == 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+func methodTakesBody(method string) bool {
+	switch strings.ToUpper(method) {
+	case "POST", "PUT", "PATCH":
+		return true
+	}
+	return false
+}
+
 // ExtractFailingRequest extracts a deterministic HTTP request from eBPF signal labels,
-// FailureIdentity, or raw error logs.
+// synthetic probe URLs, FailureIdentity, or raw inbound access/error logs.
 func ExtractFailingRequest(inc core.Incident, rawLogs string, failID failureid.FailureIdentity) *CapturedRequest {
 	// 1. Prefer structured eBPF / signal labels first.
 	for _, s := range inc.Signals {
 		route := firstNonEmpty(s.Labels["http.route"], s.Labels["route"], s.Labels["url.path"], s.Labels["path"])
+		src := "signal"
+		if route == "" {
+			if rawURL := strings.TrimSpace(s.Labels["url"]); rawURL != "" {
+				if parsed, err := url.Parse(rawURL); err == nil && strings.HasPrefix(parsed.Path, "/") {
+					route = parsed.RequestURI()
+					src = "probe"
+				}
+			}
+		}
 		if route == "" || !strings.HasPrefix(route, "/") {
 			continue
 		}
@@ -134,16 +163,20 @@ func ExtractFailingRequest(inc core.Incident, rawLogs string, failID failureid.F
 		if status == 0 {
 			status = failID.HTTPStatus
 		}
-		src := "signal"
 		if strings.Contains(strings.ToLower(s.Name), "ebpf") || s.Labels["source"] == "ebpf" {
 			src = "ebpf"
 		}
+		body := strings.TrimSpace(s.Labels["http.body"])
+		if body == "" && methodTakesBody(method) {
+			body = extractBodyFromLogs(rawLogs)
+		}
 		return &CapturedRequest{
-			Method:     method,
-			Path:       route,
-			StatusCode: status,
-			Body:       s.Labels["http.body"],
-			Source:     src,
+			Method:      method,
+			Path:        route,
+			StatusCode:  status,
+			Body:        body,
+			BodyMissing: methodTakesBody(method) && body == "",
+			Source:      src,
 		}
 	}
 
@@ -151,22 +184,27 @@ func ExtractFailingRequest(inc core.Incident, rawLogs string, failID failureid.F
 	if failID.HTTPRoute != "" {
 		parts := strings.Fields(failID.HTTPRoute)
 		if len(parts) == 2 && strings.HasPrefix(parts[1], "/") {
+			method := strings.ToUpper(parts[0])
 			body := ""
-			if m := reJSONPayload.FindStringSubmatch(rawLogs); len(m) == 2 {
-				body = m[1]
+			if methodTakesBody(method) {
+				body = extractBodyFromLogs(rawLogs)
 			}
 			return &CapturedRequest{
-				Method:     strings.ToUpper(parts[0]),
-				Path:       parts[1],
-				StatusCode: failID.HTTPStatus,
-				Body:       body,
-				Source:     "log",
+				Method:      method,
+				Path:        parts[1],
+				StatusCode:  failID.HTTPStatus,
+				Body:        body,
+				BodyMissing: methodTakesBody(method) && body == "",
+				Source:      "log",
 			}
 		}
 	}
 
-	// 3. Scan raw logs for a failing HTTP method + path.
+	// 3. Scan raw logs for an inbound failing HTTP method + path (ignoring outbound client calls).
 	for _, line := range strings.Split(rawLogs, "\n") {
+		if reOutboundClient.MatchString(line) {
+			continue
+		}
 		m := reLogHTTPReq.FindStringSubmatch(line)
 		if len(m) != 3 {
 			continue
@@ -178,58 +216,116 @@ func ExtractFailingRequest(inc core.Incident, rawLogs string, failID failureid.F
 		if status < 500 && status != 0 {
 			continue
 		}
+		method := strings.ToUpper(m[1])
 		body := ""
 		if bm := reJSONPayload.FindStringSubmatch(line); len(bm) == 2 {
 			body = bm[1]
 		}
 		return &CapturedRequest{
-			Method:     strings.ToUpper(m[1]),
-			Path:       m[2],
-			StatusCode: status,
-			Body:       body,
-			Source:     "log",
+			Method:      method,
+			Path:        m[2],
+			StatusCode:  status,
+			Body:        body,
+			BodyMissing: methodTakesBody(method) && body == "",
+			Source:      "log",
 		}
 	}
 
 	return nil
 }
 
-// DiscoverReplayStartCommand inspects a repository's Dockerfile (if present) for a runnable
-// CMD/ENTRYPOINT that can be launched locally inside the sandbox for deterministic HTTP replay.
-// Returns nil when no self-contained start command is discoverable.
+// DiscoverReplayStartCommand inspects the repository's own build/start files (Dockerfile,
+// package.json, go.mod, Cargo.toml, pom.xml) to produce a shell command that builds (when needed)
+// and launches the HTTP service in the sandbox on $PORT / $SERVER_PORT / $BIND.
 func DiscoverReplayStartCommand(repoDir string) []string {
-	b, err := os.ReadFile(filepath.Join(repoDir, "Dockerfile"))
-	if err != nil {
-		return nil
-	}
-	var cmdLine string
-	for _, raw := range strings.Split(string(b), "\n") {
-		line := strings.TrimSpace(raw)
-		if strings.HasPrefix(strings.ToUpper(line), "CMD ") {
-			cmdLine = strings.TrimSpace(line[4:])
+	// 1. Go service: build and run the discovered main package directly from source.
+	if fileExists(filepath.Join(repoDir, "go.mod")) {
+		if mainPkg := findGoMainPackage(repoDir); mainPkg != "" {
+			return []string{"sh", "-c", fmt.Sprintf("go build -o /tmp/sentinel_replay_srv %s && exec /tmp/sentinel_replay_srv", shellQuote(mainPkg))}
 		}
 	}
-	if cmdLine == "" {
-		return nil
+
+	// 2. Rust binary service: cargo run from source (uses warm pod's cargo cache).
+	if fileExists(filepath.Join(repoDir, "Cargo.toml")) && fileExists(filepath.Join(repoDir, "src", "main.rs")) {
+		return []string{"sh", "-c", "cargo build --quiet && exec cargo run --quiet"}
 	}
-	// Parse JSON array form: CMD ["python", "app.py"]
-	if strings.HasPrefix(cmdLine, "[") && strings.HasSuffix(cmdLine, "]") {
-		inner := strings.TrimSpace(cmdLine[1 : len(cmdLine)-1])
-		var out []string
-		for _, tok := range strings.Split(inner, ",") {
-			tok = strings.Trim(strings.TrimSpace(tok), "\"'")
-			if tok != "" {
-				out = append(out, tok)
+
+	// 3. Java Maven service: build jar (skip tests) and launch with -Dserver.port=$PORT.
+	if fileExists(filepath.Join(repoDir, "pom.xml")) {
+		return []string{"sh", "-c", "mvn -B -q -DskipTests package && JAR=$(ls target/*.jar 2>/dev/null | grep -v original | head -1) && exec java -Dserver.port=$PORT -jar \"$JAR\""}
+	}
+
+	// 4. Node / TypeScript service: build if package.json has a build script, then start.
+	if pkgBytes, err := os.ReadFile(filepath.Join(repoDir, "package.json")); err == nil {
+		var pkg struct {
+			Scripts map[string]string `json:"scripts"`
+		}
+		if json.Unmarshal(pkgBytes, &pkg) == nil {
+			if _, hasStart := pkg.Scripts["start"]; hasStart {
+				if _, hasBuild := pkg.Scripts["build"]; hasBuild {
+					return []string{"sh", "-c", "npm run build >/tmp/sentinel_build.log 2>&1 && exec npm start"}
+				}
+				return []string{"sh", "-c", "exec npm start"}
+			}
+			if _, hasDev := pkg.Scripts["dev"]; hasDev {
+				return []string{"sh", "-c", "exec npm run dev"}
 			}
 		}
-		return out
 	}
-	return []string{"sh", "-c", cmdLine}
+
+	// 5. Dockerfile CMD / ENTRYPOINT (e.g. Python uvicorn/gunicorn/flask, Ruby, etc.).
+	if b, err := os.ReadFile(filepath.Join(repoDir, "Dockerfile")); err == nil {
+		var cmdLine string
+		for _, raw := range strings.Split(string(b), "\n") {
+			line := strings.TrimSpace(raw)
+			upper := strings.ToUpper(line)
+			if strings.HasPrefix(upper, "CMD ") {
+				cmdLine = strings.TrimSpace(line[4:])
+			} else if cmdLine == "" && strings.HasPrefix(upper, "ENTRYPOINT ") {
+				cmdLine = strings.TrimSpace(line[11:])
+			}
+		}
+		if cmdLine != "" {
+			var parts []string
+			if strings.HasPrefix(cmdLine, "[") && strings.HasSuffix(cmdLine, "]") {
+				var arr []string
+				if json.Unmarshal([]byte(cmdLine), &arr) == nil && len(arr) > 0 {
+					parts = arr
+				}
+			}
+			if len(parts) > 0 {
+				joined := strings.Join(parts, " ")
+				joined = rePortFlag.ReplaceAllString(joined, "$1 $PORT")
+				return []string{"sh", "-c", "exec " + joined}
+			}
+			cmdLine = rePortFlag.ReplaceAllString(cmdLine, "$1 $PORT")
+			return []string{"sh", "-c", cmdLine}
+		}
+	}
+
+	return nil
 }
 
-// BuildHTTPReplayScript constructs a self-contained shell replay command that starts the service
-// on an ephemeral localhost port, waits briefly for readiness, replays the exact failing HTTP request,
-// and exits non-zero when the server returns >= 500 or crashes (failing on base, passing once fixed).
+func findGoMainPackage(repoDir string) string {
+	if fileExists(filepath.Join(repoDir, "main.go")) {
+		return "."
+	}
+	entries, err := os.ReadDir(filepath.Join(repoDir, "cmd"))
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		if e.IsDir() && fileExists(filepath.Join(repoDir, "cmd", e.Name(), "main.go")) {
+			return "./cmd/" + e.Name()
+		}
+	}
+	return ""
+}
+
+// BuildHTTPReplayScript constructs a portable shell replay script that starts the service
+// on an ephemeral localhost port, waits for readiness without requiring curl, replays the
+// captured/logged HTTP request, prints status + body essence + server logs, and exits
+// non-zero when the server returns >= 500, times out, or crashes.
 func BuildHTTPReplayScript(startCmd []string, req *CapturedRequest) []string {
 	if len(startCmd) == 0 || req == nil {
 		return nil
@@ -238,41 +334,108 @@ func BuildHTTPReplayScript(startCmd []string, req *CapturedRequest) []string {
 	for _, a := range startCmd {
 		quotedStart = append(quotedStart, shellQuote(a))
 	}
-	curlArgs := fmt.Sprintf("curl -sS -o /tmp/sentinel_replay_body -w '%%{http_code}' -X %s", shellQuote(req.Method))
-	if req.Body != "" {
-		curlArgs += fmt.Sprintf(" -H 'Content-Type: application/json' -d %s", shellQuote(req.Body))
+	bodyToSend := req.Body
+	bodyNote := ""
+	if bodyToSend == "" && methodTakesBody(req.Method) {
+		bodyToSend = "{}"
+		bodyNote = "echo 'NOTE: HTTP request body was not captured by telemetry/logs; replaying with empty JSON {}'"
 	}
 	script := fmt.Sprintf(`set -u
 PORT=18943
 export PORT=$PORT
+export SERVER_PORT=$PORT
+export BIND="0.0.0.0:$PORT"
+%s
 (%s) >/tmp/sentinel_srv.log 2>&1 &
 SRV_PID=$!
 trap 'kill $SRV_PID 2>/dev/null || true' EXIT
-for i in 1 2 3 4 5 6 7 8 9 10; do
+
+# Wait up to 25s for the server to listen on localhost:$PORT (portable across images without curl).
+READY=0
+for i in $(seq 1 25); do
   if ! kill -0 $SRV_PID 2>/dev/null; then
-    echo "SENTINEL_REPLAY: server exited prematurely"
-    cat /tmp/sentinel_srv.log
-    exit 1
+    echo "server exited prematurely"
+    tail -n 60 /tmp/sentinel_srv.log
+    exit 2
   fi
-  if curl -s -o /dev/null http://127.0.0.1:$PORT/ 2>/dev/null; then
-    break
+  if command -v curl >/dev/null 2>&1; then
+    curl -sS --max-time 1 "http://127.0.0.1:$PORT/" >/dev/null 2>&1 && READY=1 && break
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c "import socket; s=socket.create_connection(('127.0.0.1', $PORT), 1); s.close()" 2>/dev/null && READY=1 && break
+  elif command -v node >/dev/null 2>&1; then
+    node -e "const n=require('net'); const s=n.connect($PORT,'127.0.0.1',()=>{s.end();process.exit(0)}); s.on('error',()=>process.exit(1)); setTimeout(()=>process.exit(1),1000)" 2>/dev/null && READY=1 && break
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 1 -O /dev/null "http://127.0.0.1:$PORT/" >/dev/null 2>&1 && READY=1 && break
+  else
+    (echo >/dev/tcp/127.0.0.1/$PORT) >/dev/null 2>&1 && READY=1 && break
   fi
-  sleep 0.5
+  sleep 1
 done
-CODE=$(%s "http://127.0.0.1:$PORT%s" 2>/tmp/sentinel_curl.err || echo "000")
-echo "SENTINEL_REPLAY: %s %s -> HTTP $CODE"
-cat /tmp/sentinel_replay_body 2>/dev/null || true
+
+if [ "$READY" -ne 1 ]; then
+  echo "server did not become ready on port $PORT within 25s"
+  tail -n 60 /tmp/sentinel_srv.log
+  exit 2
+fi
+
+METHOD=%s
+REQ_PATH=%s
+REQ_BODY=%s
+URL="http://127.0.0.1:$PORT$REQ_PATH"
+CODE="000"
+
+if command -v curl >/dev/null 2>&1; then
+  if [ -n "$REQ_BODY" ]; then
+    CODE=$(curl -sS --max-time 15 -o /tmp/sentinel_replay_body -w '%%{http_code}' -X "$METHOD" -H 'Content-Type: application/json' -d "$REQ_BODY" "$URL" || echo "000")
+  else
+    CODE=$(curl -sS --max-time 15 -o /tmp/sentinel_replay_body -w '%%{http_code}' -X "$METHOD" "$URL" || echo "000")
+  fi
+elif command -v python3 >/dev/null 2>&1; then
+  CODE=$(python3 - "$METHOD" "$URL" "$REQ_BODY" <<'PY'
+import sys, urllib.request, urllib.error
+method, url, body = sys.argv[1], sys.argv[2], sys.argv[3]
+data = body.encode('utf-8') if body else None
+hdrs = {'Content-Type': 'application/json'} if data is not None else {}
+req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+try:
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        open('/tmp/sentinel_replay_body', 'wb').write(resp.read()[:4096])
+        print(resp.status)
+except urllib.error.HTTPError as e:
+    open('/tmp/sentinel_replay_body', 'wb').write(e.read()[:4096])
+    print(e.code)
+except Exception as e:
+    open('/tmp/sentinel_replay_body', 'w').write(str(e))
+    print('000')
+PY
+)
+elif command -v node >/dev/null 2>&1; then
+  CODE=$(node -e '
+const fs=require("fs");
+const [method,url,body]=process.argv.slice(1);
+const opts={method, signal: AbortSignal.timeout(15000)};
+if (body) { opts.headers={"Content-Type":"application/json"}; opts.body=body; }
+fetch(url, opts).then(async r=>{ fs.writeFileSync("/tmp/sentinel_replay_body", (await r.text()).slice(0,4096)); console.log(r.status); }).catch(e=>{ fs.writeFileSync("/tmp/sentinel_replay_body", String(e)); console.log("000"); });
+' "$METHOD" "$URL" "$REQ_BODY")
+elif command -v wget >/dev/null 2>&1; then
+  CODE=$(wget -S -T 15 -O /tmp/sentinel_replay_body "$URL" 2>&1 | awk '/HTTP\//{c=$2} END{print c+0}')
+fi
+
+echo "SENTINEL_REPLAY_HTTP $METHOD $REQ_PATH -> HTTP $CODE"
+head -c 500 /tmp/sentinel_replay_body 2>/dev/null || true
 echo ""
-if [ "$CODE" = "000" ] || [ "$CODE" -ge 500 ]; then
-  cat /tmp/sentinel_srv.log
+echo "--- server log tail ---"
+tail -n 40 /tmp/sentinel_srv.log 2>/dev/null || true
+
+if [ "$CODE" -eq 0 ] || [ "$CODE" -ge 500 ]; then
   exit 1
 fi
-exit 0`, strings.Join(quotedStart, " "), curlArgs, req.Path, req.Method, req.Path)
+exit 0`, bodyNote, strings.Join(quotedStart, " "), shellQuote(req.Method), shellQuote(req.Path), shellQuote(bodyToSend))
 	return []string{"sh", "-c", script}
 }
 
 // TryDeterministicReplay runs the HTTP replay script in the sandbox against BASE.
-// Returns (repro, "") when the replay genuinely reproduces a 5xx/crash on BASE,
+// Returns (repro, "") when the replay genuinely reproduces a 5xx/crash/timeout on BASE,
 // or (nil, reason) when Stage 0 cannot deterministically reproduce (so Stage 2 takes over).
 func TryDeterministicReplay(
 	ctx context.Context,
@@ -299,10 +462,14 @@ func TryDeterministicReplay(
 		return nil, fmt.Sprintf("replay execution error: %v", err)
 	}
 	if exitCode == 0 {
-		return nil, fmt.Sprintf("replay of %s %s succeeded (HTTP <500) on base; requires richer state/unit repro", req.Method, req.Path)
+		note := ""
+		if req.BodyMissing {
+			note = " (request body not captured by telemetry; sent {})"
+		}
+		return nil, fmt.Sprintf("replay of %s %s succeeded (HTTP <500) on base%s; requires richer state/unit repro", req.Method, req.Path, note)
 	}
-	if strings.Contains(out, "server exited prematurely") || strings.Contains(out, "HTTP 000") {
-		return nil, "service could not start standalone in sealed sandbox (likely requires external dependencies)"
+	if exitCode == 2 || strings.Contains(out, "server exited prematurely") || strings.Contains(out, "did not become ready on port") {
+		return nil, fmt.Sprintf("service could not start standalone in sandbox for %s %s: %s", req.Method, req.Path, ExtractSalientFailure(out, 400))
 	}
 	return &DeterministicRepro{
 		Kind:       "http_replay",

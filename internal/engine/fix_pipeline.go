@@ -339,13 +339,13 @@ func (fp *FixPipeline) execute(ctx context.Context, x *fixExecution, src resolve
 			}
 
 			var runSandboxCmd func(ctx context.Context, wsDir string, cmd []string) (int, string, error)
-			if frozenRecipe != nil {
+			if frozenRecipe != nil && frozenRecipe.Verified {
 				recCopy := *frozenRecipe
 				runSandboxCmd = func(rCtx context.Context, wsDir string, cmd []string) (int, string, error) {
 					runSeq++
 					customRec := recCopy
 					customRec.TestCommand = cmd
-					res, rErr := sbxSession.Run(rCtx, fmt.Sprintf("%s-s0-%d", inc.ID, runSeq), wsDir, customRec, 45*time.Second)
+					res, rErr := sbxSession.Run(rCtx, fmt.Sprintf("%s-s0-%d", inc.ID, runSeq), wsDir, customRec, 90*time.Second)
 					if rErr != nil {
 						return 1, "", rErr
 					}

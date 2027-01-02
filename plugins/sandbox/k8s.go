@@ -448,11 +448,10 @@ func (k *K8sSandbox) applyDenyAllEgress(ctx context.Context, nsName string) erro
 }
 
 func (k *K8sSandbox) syncWorkspace(ctx context.Context, sess *k8sSession, repoDir string) error {
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
+	// First collect file list (fast, no file reads) so we can prune stale files before streaming tar.
 	currentFiles := make(map[string]struct{})
-
-	err := filepath.WalkDir(repoDir, func(path string, d os.DirEntry, wErr error) error {
+	var entries []string
+	if err := filepath.WalkDir(repoDir, func(path string, d os.DirEntry, wErr error) error {
 		if wErr != nil {
 			return wErr
 		}
@@ -463,63 +462,18 @@ func (k *K8sSandbox) syncWorkspace(ctx context.Context, sess *k8sSession, repoDi
 		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
 			base := d.Name()
-			if base == ".git" || base == "node_modules" || base == "target" || base == ".venv" || base == "__pycache__" {
+			if base == ".git" || base == "node_modules" || base == "target" || base == ".venv" || base == "__pycache__" || base == "build" {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			linkTarget, lErr := os.Readlink(path)
-			if lErr != nil {
-				return nil
-			}
-			hdr := &tar.Header{
-				Name:     rel,
-				Mode:     0o777,
-				Typeflag: tar.TypeSymlink,
-				Linkname: linkTarget,
-			}
-			if err := tw.WriteHeader(hdr); err != nil {
-				return err
-			}
-			currentFiles[rel] = struct{}{}
-			return nil
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		hdr := &tar.Header{
-			Name:    rel,
-			Mode:    int64(info.Mode().Perm()),
-			Size:    int64(len(data)),
-			ModTime: info.ModTime(),
-		}
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
-		if _, err := tw.Write(data); err != nil {
-			return err
-		}
 		currentFiles[rel] = struct{}{}
+		entries = append(entries, rel)
 		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if err := tw.Close(); err != nil {
+	}); err != nil {
 		return err
 	}
 
-	// Remove files that existed in a previous sync (e.g. a prior attempt's repro test)
-	// but are no longer present in repoDir, without wiping build/dependency caches.
 	var stale []string
 	for prev := range sess.syncedFiles {
 		if _, ok := currentFiles[prev]; !ok {
@@ -536,7 +490,65 @@ func (k *K8sSandbox) syncWorkspace(ctx context.Context, sess *k8sSession, repoDi
 		_, _, _, _ = k.execInPod(ctx, sess.nsName, sess.podName, rmArgs, nil)
 	}
 
-	_, stderr, exitCode, err := k.execInPod(ctx, sess.nsName, sess.podName, []string{"tar", "-xf", "-", "-C", "/work"}, bytes.NewReader(buf.Bytes()))
+	// Stream tar archive directly into pod stdin via io.Pipe (never buffers entire repo in RAM).
+	pr, pw := io.Pipe()
+	go func() {
+		tw := tar.NewWriter(pw)
+		for _, rel := range entries {
+			full := filepath.Join(repoDir, filepath.FromSlash(rel))
+			info, err := os.Lstat(full)
+			if err != nil {
+				continue
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				linkTarget, lErr := os.Readlink(full)
+				if lErr != nil {
+					continue
+				}
+				if err := tw.WriteHeader(&tar.Header{
+					Name:     rel,
+					Mode:     0o777,
+					Typeflag: tar.TypeSymlink,
+					Linkname: linkTarget,
+				}); err != nil {
+					_ = pw.CloseWithError(err)
+					return
+				}
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			f, err := os.Open(full)
+			if err != nil {
+				continue
+			}
+			if err := tw.WriteHeader(&tar.Header{
+				Name:    rel,
+				Mode:    int64(info.Mode().Perm()),
+				Size:    info.Size(),
+				ModTime: info.ModTime(),
+			}); err != nil {
+				_ = f.Close()
+				_ = pw.CloseWithError(err)
+				return
+			}
+			if _, err := io.Copy(tw, f); err != nil {
+				_ = f.Close()
+				_ = pw.CloseWithError(err)
+				return
+			}
+			_ = f.Close()
+		}
+		if err := tw.Close(); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		_ = pw.Close()
+	}()
+
+	_, stderr, exitCode, err := k.execInPod(ctx, sess.nsName, sess.podName, []string{"tar", "-xf", "-", "-C", "/work"}, pr)
+	_ = pr.Close()
 	if err != nil || exitCode != 0 {
 		return fmt.Errorf("tar extract exit=%d err=%v stderr=%s", exitCode, err, strings.TrimSpace(stderr))
 	}
@@ -591,11 +603,12 @@ func (k *K8sSandbox) execInPod(ctx context.Context, nsName, podName string, cmd 
 	if err != nil {
 		return "", "", -1, fmt.Errorf("create SPDY executor: %w", err)
 	}
-	var stdout, stderr bytes.Buffer
+	stdout := newCappedBuffer(2 * 1024 * 1024)
+	stderr := newCappedBuffer(2 * 1024 * 1024)
 	err = executor.StreamWithContext(ctx, remotecommand.StreamOptions{
 		Stdin:  stdin,
-		Stdout: &stdout,
-		Stderr: &stderr,
+		Stdout: stdout,
+		Stderr: stderr,
 	})
 	if err != nil {
 		var codeErr executil.CodeExitError
@@ -741,4 +754,53 @@ func (k *K8sSandbox) waitForSidecarPorts(ctx context.Context, sess *k8sSession, 
 	}
 	script := fmt.Sprintf("for i in $(seq 1 25); do if %s; then exit 0; fi; sleep 1; done; exit 0", strings.Join(checks, " && "))
 	_, _, _, _ = k.execInPod(wCtx, sess.nsName, sess.podName, []string{"sh", "-c", script}, nil)
+}
+
+
+// cappedBuffer bounds memory used by sandbox stdout/stderr while preserving both
+// the beginning and the tail of large build/test logs.
+type cappedBuffer struct {
+	max       int
+	head      bytes.Buffer
+	tail      []byte
+	truncated bool
+}
+
+func newCappedBuffer(max int) *cappedBuffer {
+	if max < 4096 {
+		max = 4096
+	}
+	return &cappedBuffer{max: max}
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	half := c.max / 2
+	if !c.truncated && c.head.Len()+len(p) <= half {
+		_, _ = c.head.Write(p)
+		return len(p), nil
+	}
+	if !c.truncated {
+		rem := half - c.head.Len()
+		if rem > 0 {
+			_, _ = c.head.Write(p[:rem])
+			p = p[rem:]
+		}
+		c.truncated = true
+	}
+	if len(p) >= half {
+		c.tail = append(c.tail[:0], p[len(p)-half:]...)
+	} else {
+		c.tail = append(c.tail, p...)
+		if len(c.tail) > half {
+			c.tail = c.tail[len(c.tail)-half:]
+		}
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string {
+	if !c.truncated {
+		return c.head.String()
+	}
+	return c.head.String() + "\n... [output truncated to bound memory] ...\n" + string(c.tail)
 }

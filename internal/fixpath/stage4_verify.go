@@ -44,6 +44,7 @@ type VerifyRequest struct {
 	Localization      LocalizationResult
 	ReproPath         string
 	ReproContent      string
+	ReplayCommand     []string
 	Candidates        []RepairCandidate
 	Rollback          *core.RollbackRecommendation
 	Funnel            *core.StageFunnel
@@ -97,6 +98,7 @@ func VerifyAndSelect(ctx context.Context, prov llm.Provider, jdg *judge.Judge, r
 			Recipe:           req.Recipe,
 			Timeout:          timeout,
 			LastGoodRevision: req.LastGoodRevision,
+			ReplayCommand:    req.ReplayCommand,
 		})
 		if jErr != nil {
 			if isBudgetOrCancel(jErr) {

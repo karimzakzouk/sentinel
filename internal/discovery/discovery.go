@@ -574,6 +574,7 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 			Image:         cand.SandboxImage,
 			Command:       setup,
 			Env:           cand.Env,
+			Services:      cand.Services,
 			Timeout:       timeout,
 			NetworkEgress: true,
 		})
