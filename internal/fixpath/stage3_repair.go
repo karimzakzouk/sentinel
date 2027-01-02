@@ -385,7 +385,7 @@ type parsedFileEdit struct {
 
 var (
 	reSummaryLine  = regexp.MustCompile(`(?im)^SUMMARY:\s*(.+)$`)
-	reFileHeader   = regexp.MustCompile("(?im)^(?:FILE|PATH):\\s*`?([^\\s`]+)`?\\s*$")
+	reFileHeader   = regexp.MustCompile("(?im)^[\\s#*>_-]*(?:\\*\\*)?(?:FILE|PATH)(?:\\*\\*)?:\\s*(?:\\*\\*)?`?([^\\s`*\"']+)(?:\\*\\*)?`?\\s*$")
 	reSRBlock      = regexp.MustCompile(`(?s)<<<<<<<\s*SEARCH\r?\n(.*?)\r?\n=======\r?\n(.*?)\r?\n>>>>>>>\s*REPLACE`)
 )
 
@@ -428,8 +428,8 @@ func parsePlainTextEdits(text string, format EditFormat, rm *codemap.RepoMap) ([
 
 		// Otherwise extract fenced code block as whole-file replacement.
 		cm := reCodeFence.FindStringSubmatch(section)
-		if len(cm) >= 2 && strings.TrimSpace(cm[1]) != "" {
-			edits = append(edits, parsedFileEdit{File: resolved, WholeFile: cm[1]})
+		if len(cm) >= 3 && strings.TrimSpace(cm[2]) != "" {
+			edits = append(edits, parsedFileEdit{File: resolved, WholeFile: cm[2]})
 			continue
 		}
 	}

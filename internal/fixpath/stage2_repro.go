@@ -96,7 +96,7 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 			continue
 		}
 
-		reproPath, content, parseErr := parsePlainTextFileBlock(resp.Message.Content)
+		reproPath, content, parseErr := parsePlainTextFileBlock(resp.Message.Content, req.RepoMap)
 		if parseErr != nil {
 			lastReason = parseErr.Error()
 			lastFeedback = parseErr.Error()
@@ -315,20 +315,47 @@ func buildStage2Prompt(req ReproStageRequest) string {
 }
 
 var (
-	rePathLine  = regexp.MustCompile("(?im)^(?:PATH|FILE):\\s*`?([^\\s`]+)`?\\s*$")
-	reCodeFence = regexp.MustCompile("(?s)```[^\\n]*\\n(.*?)```")
+	rePathLine  = regexp.MustCompile("(?im)^[\\s#*>_-]*(?:\\*\\*)?(?:PATH|FILE)(?:\\*\\*)?:\\s*(?:\\*\\*)?`?([^\\s`*\"']+)(?:\\*\\*)?`?\\s*$")
+	reCodeFence = regexp.MustCompile("(?s)```([^\\n]*)\\n(.*?)```")
 )
 
-func parsePlainTextFileBlock(text string) (string, string, error) {
-	pm := rePathLine.FindStringSubmatch(text)
-	if len(pm) < 2 {
-		return "", "", fmt.Errorf("missing 'PATH: <relative/path>' header in response")
-	}
+func parsePlainTextFileBlock(text string, rm *codemap.RepoMap) (string, string, error) {
 	cm := reCodeFence.FindStringSubmatch(text)
-	if len(cm) < 2 || strings.TrimSpace(cm[1]) == "" {
+	if len(cm) < 3 || strings.TrimSpace(cm[2]) == "" {
 		return "", "", fmt.Errorf("missing fenced code block with test source in response")
 	}
-	return strings.TrimSpace(pm[1]), cm[1], nil
+	langHint := strings.ToLower(strings.TrimSpace(cm[1]))
+	code := cm[2]
+
+	if pm := rePathLine.FindStringSubmatch(text); len(pm) >= 2 {
+		return strings.TrimSpace(pm[1]), code, nil
+	}
+
+	// Lenient fallback: infer a new test path from the repository's existing test files
+	// so small models that omit the PATH: header are not rejected on formatting alone.
+	if rm != nil {
+		for _, f := range rm.Files {
+			if isLikelyTestFile(f) {
+				dir := filepath.Dir(f)
+				ext := filepath.Ext(f)
+				baseName := "test_sentinel_repro" + ext
+				if strings.HasSuffix(f, "_test.go") {
+					baseName = "sentinel_repro_test.go"
+				} else if strings.HasSuffix(f, ".test.ts") {
+					baseName = "sentinel_repro.test.ts"
+				} else if strings.HasSuffix(f, ".test.js") {
+					baseName = "sentinel_repro.test.js"
+				} else if strings.HasSuffix(f, "_spec.rb") {
+					baseName = "sentinel_repro_spec.rb"
+				}
+				return filepath.ToSlash(filepath.Join(dir, baseName)), code, nil
+			}
+		}
+	}
+	if langHint != "" {
+		return "sentinel_repro_test." + langHint, code, nil
+	}
+	return "", "", fmt.Errorf("missing 'PATH: <relative/path>' header in response")
 }
 
 func fileExists(p string) bool {
