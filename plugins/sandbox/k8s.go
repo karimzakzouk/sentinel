@@ -169,10 +169,15 @@ func (k *K8sSandbox) runExecInPod(ctx context.Context, req core.SandboxRunReques
 	defer sess.mu.Unlock()
 
 	// Seal egress permanently as soon as a sealed (NetworkEgress=false) run is requested.
+	// Also switch /etc/resolv.conf to loopback 127.0.0.1 so unmocked external hostnames fail
+	// fast (<1ms) instead of hanging 15-40s on NetworkPolicy-dropped CoreDNS packets.
 	if !req.NetworkEgress && !sess.sealed {
 		if err := k.applyDenyAllEgress(ctx, sess.nsName); err != nil {
 			return core.SandboxRunResult{}, err
 		}
+		_, _, _, _ = k.execInPod(ctx, sess.nsName, sess.podName, []string{
+			"sh", "-c", "printf 'nameserver 127.0.0.1\noptions ndots:1 timeout:1 attempts:1\n' > /etc/resolv.conf 2>/dev/null || true",
+		}, nil)
 		sess.sealed = true
 	}
 
@@ -377,6 +382,20 @@ func (k *K8sSandbox) createSessionPod(ctx context.Context, runID, img string, se
 			IP:        "127.0.0.1",
 			Hostnames: hostAliases,
 		}}
+	}
+	if sealed {
+		ndots := "1"
+		to := "1"
+		att := "1"
+		pod.Spec.DNSPolicy = corev1.DNSNone
+		pod.Spec.DNSConfig = &corev1.PodDNSConfig{
+			Nameservers: []string{"127.0.0.1"},
+			Options: []corev1.PodDNSConfigOption{
+				{Name: "ndots", Value: &ndots},
+				{Name: "timeout", Value: &to},
+				{Name: "attempts", Value: &att},
+			},
+		}
 	}
 
 	if _, err := k.client.CoreV1().Pods(nsName).Create(ctx, pod, metav1.CreateOptions{}); err != nil {

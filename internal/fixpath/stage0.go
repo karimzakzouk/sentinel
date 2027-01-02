@@ -232,6 +232,10 @@ func renderBuildSteps(buildCmds [][]string) string {
 // TCP/HTTP readiness without requiring curl, replays the captured/logged HTTP request, and exits
 // non-zero when the server returns >= 500, times out, or crashes.
 func BuildHTTPReplayScript(replay *discovery.ReplayRecipe, req *CapturedRequest) []string {
+	return BuildHTTPReplayScriptWithFault(replay, req, nil)
+}
+
+func BuildHTTPReplayScriptWithFault(replay *discovery.ReplayRecipe, req *CapturedRequest, fault *OutboundFaultSpec) []string {
 	if replay == nil || len(replay.StartCommand) == 0 || req == nil {
 		return nil
 	}
@@ -257,10 +261,10 @@ PORT=18943
 export SERVER_PORT=$PORT
 export HEALTH_PORT=$PORT
 export BIND="0.0.0.0:$PORT"
-%s%s
+%s%s%s
 (%s) >/tmp/sentinel_srv.log 2>&1 &
 SRV_PID=$!
-trap 'kill $SRV_PID 2>/dev/null || true' EXIT
+trap 'kill $SRV_PID 2>/dev/null || true; [ -n "$STUB_PID" ] && kill $STUB_PID 2>/dev/null || true' EXIT
 
 # Wait up to 35s for the server to listen on localhost:$PORT (portable across images without curl).
 READY=0
@@ -343,7 +347,7 @@ tail -n 40 /tmp/sentinel_srv.log 2>/dev/null || true
 if [ "$CODE" -eq 0 ] || [ "$CODE" -ge 500 ]; then
   exit 1
 fi
-exit 0`, envBlock, buildBlock, bodyNote, startLine, healthPath, healthPath, shellQuote(req.Method), shellQuote(req.Path), shellQuote(bodyToSend))
+exit 0`, envBlock, buildBlock, renderOutboundStubShell(fault), bodyNote, startLine, healthPath, healthPath, shellQuote(req.Method), shellQuote(req.Path), shellQuote(bodyToSend))
 	return []string{"sh", "-c", script}
 }
 
@@ -502,7 +506,8 @@ func TryDeterministicReplay(
 	}
 
 	runReplay := func(r *discovery.ReplayRecipe) (int, string, []string, error) {
-		cmd := BuildHTTPReplayScript(r, req)
+		fault := DiscoverOutboundFaultStub(inc, rawLogs, r)
+		cmd := BuildHTTPReplayScriptWithFault(r, req, fault)
 		code, out, err := runSandbox(ctx, cmd)
 		return code, out, cmd, err
 	}
@@ -558,7 +563,7 @@ func TryDeterministicReplay(
 			trialReq := *req
 			trialReq.Body = candBody
 			trialReq.BodyMissing = false
-			trialCmd := BuildHTTPReplayScript(replay, &trialReq)
+			trialCmd := BuildHTTPReplayScriptWithFault(replay, &trialReq, DiscoverOutboundFaultStub(inc, rawLogs, replay))
 			tCode, tOut, tErr := runSandbox(ctx, trialCmd)
 			if tErr == nil && tCode != 0 && tCode != 2 && !strings.Contains(tOut, "server exited prematurely") && !strings.Contains(tOut, "did not become ready on port") && !strings.Contains(tOut, "build step failed:") {
 				req.Body = candBody
