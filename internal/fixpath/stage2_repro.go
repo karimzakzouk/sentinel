@@ -1,0 +1,359 @@
+package fixpath
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/karimzakzouk/sentinel/internal/codemap"
+	"github.com/karimzakzouk/sentinel/internal/failureid"
+	"github.com/karimzakzouk/sentinel/internal/fixagent"
+	"github.com/karimzakzouk/sentinel/internal/judge"
+	"github.com/karimzakzouk/sentinel/internal/llm"
+	"github.com/karimzakzouk/sentinel/pkg/core"
+)
+
+// ReproStageRequest carries the clean, isolated inputs for Stage 2 model-written repro generation.
+type ReproStageRequest struct {
+	IncidentID          string
+	WorkspaceDir        string
+	RepoMap             *codemap.RepoMap
+	Localization        LocalizationResult
+	FailureIdentity     failureid.FailureIdentity
+	CrashVitals         string
+	LogTail             string
+	TestCommand         []string
+	BaselineTestCount   int
+	FrozenTestFiles     map[string]bool
+	SkipPatterns        []string
+	LastGoodRevision    string
+	SandboxImage        string
+	MaxAttempts         int
+	TestRunner          fixagent.TestRunner
+	CorrespondenceCheck func(ctx context.Context, output string) failureid.CorrespondenceResult
+	OnReproAttempt      func(rec core.ReproAttemptRecord)
+}
+
+// ReproArtifact is an empirically verified reproduction test (failed on base with matching
+// failure facts, compiled & executed, did not assert the buggy error, and passed on last-good).
+type ReproArtifact struct {
+	Path       string
+	Content    string
+	BaseOutput string
+	BaseExit   int
+}
+
+// GenerateIsolatedRepro runs Stage 2 in a clean, isolated context using plain-text PATH + code-block
+// output (no JSON tool calling), deterministic Tree-sitter syntax checking, test-execution verification,
+// error-assertion rejection, hardened failure correspondence, and last-known-good verification.
+func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStageRequest) (*ReproArtifact, string, error) {
+	if prov == nil || req.TestRunner == nil {
+		return nil, "no LLM provider or test runner for Stage 2 repro", nil
+	}
+	maxAttempts := req.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 4
+	}
+	absWS, err := filepath.Abs(req.WorkspaceDir)
+	if err != nil {
+		return nil, "", err
+	}
+
+	basePrompt := buildStage2Prompt(req)
+	lastFeedback := ""
+	lastReason := "no valid reproduction test produced"
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		userMsg := basePrompt
+		if lastFeedback != "" {
+			userMsg += "\n\nPrevious attempt failed verification:\n" + lastFeedback + "\nFix the issue above and output a complete replacement PATH and code block."
+		}
+
+		resp, err := prov.Chat(ctx, llm.ChatRequest{
+			Messages: []llm.Message{
+				{
+					Role: llm.RoleSystem,
+					Content: "You write a single NEW standalone reproduction test file for a production bug. " +
+						"Exercise the real production code—do NOT mock out the failing component. " +
+						"Assert the CORRECT expected behavior so the test FAILS on the buggy code and PASSES once fixed " +
+						"(never assert that the buggy exception/error is raised). " +
+						"Output ONLY:\nPATH: <relative/path/to/new_test_file>\n```<lang>\n<complete file content>\n```",
+				},
+				{Role: llm.RoleUser, Content: userMsg},
+			},
+			Temperature: 0,
+		})
+		if err != nil {
+			if isBudgetOrCancel(err) {
+				return nil, lastReason, err
+			}
+			lastReason = fmt.Sprintf("LLM error: %v", err)
+			lastFeedback = lastReason
+			continue
+		}
+
+		reproPath, content, parseErr := parsePlainTextFileBlock(resp.Message.Content)
+		if parseErr != nil {
+			lastReason = parseErr.Error()
+			lastFeedback = parseErr.Error()
+			continue
+		}
+
+		// Conform path to runner conventions (Go package dir, Rust Cargo tests/*.rs, etc.).
+		reproPath = filepath.ToSlash(filepath.Clean(strings.TrimPrefix(reproPath, "./")))
+		reproPath = judge.ResolveReproTestPath(absWS, reproPath, content)
+
+		// Must be a NEW file, never overwriting existing or frozen tests.
+		if req.FrozenTestFiles[reproPath] || fileExists(filepath.Join(absWS, filepath.FromSlash(reproPath))) {
+			reproPath = suggestUniqueReproPath(absWS, reproPath)
+		}
+
+		// Reject skip directives.
+		if hasAnySkip(content, req.SkipPatterns) {
+			lastReason = "reproduction test contains skip directive"
+			lastFeedback = "Remove any test-skipping directive; the reproduction test must execute."
+			continue
+		}
+
+		// Reject tests that assert the buggy error IS raised (inverts fail-on-base/pass-on-fix).
+		if assertsErr, tok := failureid.ReproAssertsError(content); assertsErr {
+			lastReason = fmt.Sprintf("reproduction test asserts error is raised (%s)", tok)
+			lastFeedback = fmt.Sprintf("Your test used %q to assert that an error is raised. A real fix would make that test fail! Assert the CORRECT expected output/status instead so the test fails on the buggy code and passes once fixed.", tok)
+			continue
+		}
+
+		// Deterministic Tree-sitter syntax gate BEFORE touching the sandbox.
+		if syn := codemap.CheckSyntax(reproPath, []byte(content)); syn.Supported && !syn.Valid {
+			lastReason = "syntax error in reproduction test"
+			lastFeedback = syn.FormatErrors()
+			continue
+		}
+
+		// Write candidate repro file temporarily, run in sealed sandbox, then clean up if rejected.
+		absPath := filepath.Join(absWS, filepath.FromSlash(reproPath))
+		if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+			return nil, "", err
+		}
+		if err := os.WriteFile(absPath, []byte(content), 0o644); err != nil {
+			return nil, "", err
+		}
+
+		runRes, runErr := req.TestRunner(ctx, absWS)
+		if runErr != nil {
+			_ = os.Remove(absPath)
+			lastReason = fmt.Sprintf("sandbox execution error: %v", runErr)
+			lastFeedback = lastReason
+			continue
+		}
+
+		rec := core.ReproAttemptRecord{
+			Attempt:      attempt,
+			Step:         attempt,
+			Phase:        "stage2_repro",
+			TestPath:     reproPath,
+			TestSource:   failureid.BoundSource(content, failureid.MaxPersistedSourceBytes),
+			Command:      append([]string(nil), req.TestCommand...),
+			SandboxImage: req.SandboxImage,
+			ExitCode:     runRes.ExitCode,
+			Output:       failureid.BoundOutput(runRes.Output, failureid.MaxPersistedOutputBytes),
+			RecordedAt:   time.Now().UTC(),
+		}
+
+		if runRes.ExitCode == 0 {
+			_ = os.Remove(absPath)
+			if runRes.CountOK && req.BaselineTestCount > 0 && runRes.TestCount <= req.BaselineTestCount {
+				rec.RejectedAs = "not_executed"
+				rec.FailureReason = fmt.Sprintf("repro file %q was not compiled or executed by the test runner (test count remained %d)", reproPath, runRes.TestCount)
+				lastFeedback = rec.FailureReason + ". Place the test file in a directory and filename pattern discovered by `" + strings.Join(req.TestCommand, " ") + "`."
+			} else {
+				rec.RejectedAs = "passed_on_base"
+				rec.FailureReason = "reproduction test PASSED on unpatched base commit"
+				lastFeedback = "Your test PASSED on the buggy base commit. Make sure it triggers the exact failing input/code path and asserts the CORRECT behavior."
+			}
+			lastReason = rec.FailureReason
+			if req.OnReproAttempt != nil {
+				req.OnReproAttempt(rec)
+			}
+			continue
+		}
+
+		// Verify structured failure correspondence (hardened against test-name spoofing).
+		if req.CorrespondenceCheck != nil {
+			corr := req.CorrespondenceCheck(ctx, runRes.Output)
+			rec.MatchedFacts = corr.MatchedFacts
+			rec.MissingFacts = corr.MissingFacts
+			if !corr.Matched {
+				_ = os.Remove(absPath)
+				rec.Accepted = false
+				rec.RejectedAs = corr.RejectedAs
+				rec.FailureReason = corr.Reason
+				lastReason = corr.Reason
+				tail := strings.TrimSpace(runRes.Output)
+				if len(tail) > 1200 {
+					tail = tail[len(tail)-1200:]
+				}
+				lastFeedback = fmt.Sprintf("Test failed for the wrong reason (%s): %s\nTest output tail:\n%s", corr.RejectedAs, corr.Reason, tail)
+				if req.OnReproAttempt != nil {
+					req.OnReproAttempt(rec)
+				}
+				continue
+			}
+		}
+
+		// Verify pass-on-last-known-good when a previous good revision exists.
+		if req.LastGoodRevision != "" {
+			lg, _ := fixagent.CheckReproOnLastGood(ctx, absWS, req.LastGoodRevision, reproPath, content, req.TestRunner)
+			if lg.Checked && !lg.Passed && !lg.Inconclusive {
+				_ = os.Remove(absPath)
+				rec.Accepted = false
+				rec.RejectedAs = "failed_on_last_good"
+				rec.FailureReason = fmt.Sprintf("repro test ALSO failed on last-known-good revision %s", req.LastGoodRevision)
+				lastReason = rec.FailureReason
+				tail := strings.TrimSpace(lg.Output)
+				if len(tail) > 1000 {
+					tail = tail[len(tail)-1000:]
+				}
+				lastFeedback = rec.FailureReason + ". Your test must PASS on the last-known-good code and FAIL only on the buggy commit.\nLast-good output:\n" + tail
+				if req.OnReproAttempt != nil {
+					req.OnReproAttempt(rec)
+				}
+				continue
+			}
+		}
+
+		// Accepted! Leave the file in absWS? Clean up and return the artifact cleanly so callers control workspace state.
+		_ = os.Remove(absPath)
+		rec.Accepted = true
+		if req.OnReproAttempt != nil {
+			req.OnReproAttempt(rec)
+		}
+		return &ReproArtifact{
+			Path:       reproPath,
+			Content:    content,
+			BaseOutput: runRes.Output,
+			BaseExit:   runRes.ExitCode,
+		}, "", nil
+	}
+
+	return nil, lastReason, nil
+}
+
+func buildStage2Prompt(req ReproStageRequest) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Root Cause Hypothesis: %s\n", req.Localization.RootCauseHypothesis)
+	if req.CrashVitals != "" {
+		fmt.Fprintf(&b, "Crash Vitals: %s\n", req.CrashVitals)
+	}
+	if summary := req.FailureIdentity.Summary(); summary != "" {
+		fmt.Fprintf(&b, "Incident Failure Facts: %s\n", summary)
+	}
+	if len(req.TestCommand) > 0 {
+		fmt.Fprintf(&b, "Test Command: %s (baseline test count: %d)\n", strings.Join(req.TestCommand, " "), req.BaselineTestCount)
+	}
+	if logs := strings.TrimSpace(req.LogTail); logs != "" {
+		if len(logs) > 2500 {
+			logs = logs[len(logs)-2500:]
+		}
+		fmt.Fprintf(&b, "\nError Log Tail:\n%s\n", logs)
+	}
+
+	// Include localized files cleanly (bounded).
+	if req.RepoMap != nil {
+		b.WriteString("\nLocalized Source Files:\n")
+		chars := 0
+		for _, loc := range req.Localization.Locations {
+			lines, ok := req.RepoMap.FileLines[loc.File]
+			if !ok {
+				continue
+			}
+			var snippet string
+			if len(lines) <= 200 {
+				snippet, _ = req.RepoMap.ReadRange(loc.File, 1, len(lines))
+			} else if loc.StartLine > 0 && loc.EndLine >= loc.StartLine {
+				s := loc.StartLine - 20
+				if s < 1 {
+					s = 1
+				}
+				e := loc.EndLine + 20
+				snippet, _ = req.RepoMap.ReadRange(loc.File, s, e)
+			} else {
+				snippet, _ = req.RepoMap.ReadRange(loc.File, 1, 180)
+			}
+			if chars+len(snippet) > 14000 {
+				break
+			}
+			chars += len(snippet)
+			b.WriteString(snippet)
+			b.WriteString("\n")
+		}
+
+		// Show 1-2 existing test files (headers/imports only) so the model matches exact runner & module conventions.
+		shownTests := 0
+		for _, f := range req.RepoMap.Files {
+			if req.FrozenTestFiles[f] || isLikelyTestFile(f) {
+				if shownTests == 0 {
+					b.WriteString("\nExisting Test Convention Reference (do NOT modify these files; create a NEW file):\n")
+				}
+				if rng, err := req.RepoMap.ReadRange(f, 1, 40); err == nil {
+					b.WriteString(rng)
+					b.WriteString("\n")
+					shownTests++
+					if shownTests >= 2 {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	b.WriteString("\nWrite ONE new reproduction test file that exercises the real production code, fails on base with the incident failure, and will pass once the bug is fixed.\n")
+	return b.String()
+}
+
+var (
+	rePathLine  = regexp.MustCompile("(?im)^(?:PATH|FILE):\\s*`?([^\\s`]+)`?\\s*$")
+	reCodeFence = regexp.MustCompile("(?s)```[^\\n]*\\n(.*?)```")
+)
+
+func parsePlainTextFileBlock(text string) (string, string, error) {
+	pm := rePathLine.FindStringSubmatch(text)
+	if len(pm) < 2 {
+		return "", "", fmt.Errorf("missing 'PATH: <relative/path>' header in response")
+	}
+	cm := reCodeFence.FindStringSubmatch(text)
+	if len(cm) < 2 || strings.TrimSpace(cm[1]) == "" {
+		return "", "", fmt.Errorf("missing fenced code block with test source in response")
+	}
+	return strings.TrimSpace(pm[1]), cm[1], nil
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func suggestUniqueReproPath(absWS, rel string) string {
+	ext := filepath.Ext(rel)
+	base := strings.TrimSuffix(rel, ext)
+	for i := 1; i <= 20; i++ {
+		cand := fmt.Sprintf("%s_sentinel_repro_%d%s", base, i, ext)
+		if !fileExists(filepath.Join(absWS, filepath.FromSlash(cand))) {
+			return cand
+		}
+	}
+	return base + "_sentinel_repro" + ext
+}
+
+func hasAnySkip(content string, patterns []string) bool {
+	low := strings.ToLower(content)
+	for _, p := range patterns {
+		if p != "" && strings.Contains(low, strings.ToLower(p)) {
+			return true
+		}
+	}
+	return false
+}
