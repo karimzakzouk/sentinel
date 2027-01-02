@@ -208,6 +208,7 @@ type FixPipelineConfig struct {
 	TriggerWithoutMitigation *bool         `yaml:"trigger_without_mitigation,omitempty" json:"trigger_without_mitigation,omitempty"`
 	MaxConcurrent            int           `yaml:"max_concurrent,omitempty" json:"max_concurrent,omitempty"`
 	RunTimeout               time.Duration `yaml:"run_timeout,omitempty" json:"run_timeout,omitempty"`
+	Candidates               int           `yaml:"candidates,omitempty" json:"candidates,omitempty"`
 }
 
 func (c FixPipelineConfig) ShouldTriggerWithoutMitigation() bool {

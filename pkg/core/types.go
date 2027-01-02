@@ -238,6 +238,51 @@ type ReproAttemptRecord struct {
 	RecordedAt    time.Time `json:"recorded_at"`
 }
 
+
+// RollbackRecommendation captures a Stage 0 model-free rollback recommendation when an incident
+// correlates with a recent binary or config deploy. Respects mode & policy (observe mode recommends only).
+type RollbackRecommendation struct {
+	Recommended    bool   `json:"recommended"`
+	Action         string `json:"action"` // "recommend_only" | "eligible_for_rollback"
+	PolicyMode     string `json:"policy_mode,omitempty"`
+	Reason         string `json:"reason"`
+	TriggerSummary string `json:"trigger_summary,omitempty"`
+	FromRevision   string `json:"from_revision,omitempty"`
+	ToRevision     string `json:"to_revision,omitempty"`
+	FromImage      string `json:"from_image,omitempty"`
+	ToImage        string `json:"to_image,omitempty"`
+}
+
+// StageFunnel records the per-stage outcome of the 5-stage fix pipeline for observability and evals.
+type StageFunnel struct {
+	Stage0RollbackRecommended bool     `json:"stage0_rollback_recommended,omitempty"`
+	Stage0DeterministicRepro  bool     `json:"stage0_deterministic_repro,omitempty"`
+	Stage0ReproReason         string   `json:"stage0_repro_reason,omitempty"`
+	Stage1LocalizedFiles      []string `json:"stage1_localized_files,omitempty"`
+	Stage1Steps               int      `json:"stage1_steps,omitempty"`
+	Stage2ReproSource         string   `json:"stage2_repro_source,omitempty"` // "stage0_replay" | "stage2_model" | "none"
+	Stage2ReproPath           string   `json:"stage2_repro_path,omitempty"`
+	Stage2ReproAccepted       bool     `json:"stage2_repro_accepted,omitempty"`
+	Stage2ReproReason         string   `json:"stage2_repro_reason,omitempty"`
+	Stage3CandidatesGenerated int      `json:"stage3_candidates_generated,omitempty"`
+	Stage3SyntaxValid         int      `json:"stage3_syntax_valid,omitempty"`
+	Stage3EditFormatUsed      string   `json:"stage3_edit_format_used,omitempty"`
+	Stage4MechanicallyPassed  int      `json:"stage4_mechanically_passed,omitempty"`
+	Stage4CriticVetoed        int      `json:"stage4_critic_vetoed,omitempty"`
+	Stage4SelectedCandidate   int      `json:"stage4_selected_candidate,omitempty"`
+	Stage4Outcome             string   `json:"stage4_outcome,omitempty"` // "pr_opened" | "rca_fallback" | "error"
+	Stage4Reason              string   `json:"stage4_reason,omitempty"`
+}
+
+// StructuredRCA is emitted when no candidate passes all Stage 4 verification gates.
+type StructuredRCA struct {
+	RootCause          string                  `json:"root_cause"`
+	LocalizedLocations []string                `json:"localized_locations,omitempty"`
+	FailureReasons     []string                `json:"failure_reasons,omitempty"`
+	Rollback           *RollbackRecommendation `json:"rollback,omitempty"`
+	StageFunnel        *StageFunnel            `json:"stage_funnel,omitempty"`
+}
+
 type Incident struct {
 	ID                   string               `json:"id"`
 	EntityID             EntityID             `json:"entity_id"`
@@ -258,6 +303,9 @@ type Incident struct {
 	FixDeferralExpiresAt *time.Time           `json:"fix_deferral_expires_at,omitempty"`
 	FixNotRequired       bool                 `json:"fix_not_required,omitempty"`
 	ReproAttempts        []ReproAttemptRecord `json:"repro_attempts,omitempty"`
+	RollbackRecommendation *RollbackRecommendation `json:"rollback_recommendation,omitempty"`
+	StageFunnel          *StageFunnel          `json:"stage_funnel,omitempty"`
+	StructuredRCA        *StructuredRCA        `json:"structured_rca,omitempty"`
 	OpenedAt             time.Time            `json:"opened_at"`
 	UpdatedAt            time.Time            `json:"updated_at"`
 }
