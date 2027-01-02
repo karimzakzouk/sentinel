@@ -49,7 +49,8 @@ type RecipeCandidate struct {
 	TestCommand   []string          `yaml:"test_command" json:"test_command"`
 	ListCommand   []string          `yaml:"list_command,omitempty" json:"list_command,omitempty"`
 	SandboxImage  string            `yaml:"sandbox_image,omitempty" json:"sandbox_image,omitempty"`
-	Env           map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
+	Env           map[string]string     `yaml:"env,omitempty" json:"env,omitempty"`
+	Services      []core.SandboxService `yaml:"services,omitempty" json:"services,omitempty"`
 	TestFileGlobs []string          `yaml:"test_file_globs,omitempty" json:"test_file_globs,omitempty"`
 	SkipPatterns  []string          `yaml:"skip_patterns,omitempty" json:"skip_patterns,omitempty"`
 	CitedFiles    []string          `yaml:"cited_files,omitempty" json:"cited_files,omitempty"`
@@ -68,7 +69,9 @@ type FrozenRecipe struct {
 	TestCommand         []string          `json:"test_command,omitempty"`
 	ListCommand         []string          `json:"list_command,omitempty"`
 	SandboxImage        string            `json:"sandbox_image,omitempty"`
-	Env                 map[string]string `json:"env,omitempty"`
+	Env                 map[string]string     `json:"env,omitempty"`
+	Services            []core.SandboxService `json:"services,omitempty"`
+	DependencySummary   string                `json:"dependency_summary,omitempty"`
 	BaselineTestCount   int               `json:"baseline_test_count"`
 	DiscoveredTestFiles []string          `json:"discovered_test_files,omitempty"`
 	TestFileGlobs       []string          `json:"test_file_globs,omitempty"`
@@ -94,7 +97,8 @@ type RepoOverride struct {
 	TestCommand   []string          `yaml:"test_command,omitempty" json:"test_command,omitempty"`
 	ListCommand   []string          `yaml:"list_command,omitempty" json:"list_command,omitempty"`
 	SandboxImage  string            `yaml:"sandbox_image,omitempty" json:"sandbox_image,omitempty"`
-	Env           map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
+	Env           map[string]string     `yaml:"env,omitempty" json:"env,omitempty"`
+	Services      []core.SandboxService `yaml:"services,omitempty" json:"services,omitempty"`
 	TestFileGlobs []string          `yaml:"test_file_globs,omitempty" json:"test_file_globs,omitempty"`
 	SkipPatterns  []string          `yaml:"skip_patterns,omitempty" json:"skip_patterns,omitempty"`
 }
@@ -309,6 +313,22 @@ func (d *Discoverer) Discover(ctx context.Context, incidentID, repoKey, baseRepo
 	// 3. Deterministic parsers over the repo's own CI/build/script files.
 	candidates = append(candidates, ExtractDeterministicCandidates(bundle)...)
 
+	depPlan := DiscoverDependencies(baseRepoDir, nil)
+	for i := range candidates {
+		if len(candidates[i].Services) == 0 && len(depPlan.Services) > 0 {
+			candidates[i].Services = depPlan.Services
+		}
+		if len(depPlan.Env) > 0 {
+			if candidates[i].Env == nil {
+				candidates[i].Env = map[string]string{}
+			}
+			for k, v := range depPlan.Env {
+				if _, exists := candidates[i].Env[k]; !exists {
+					candidates[i].Env[k] = v
+				}
+			}
+		}
+	}
 	candidates = deduplicateCandidates(candidates)
 
 	var failureReasons []string
@@ -318,22 +338,20 @@ func (d *Discoverer) Discover(ctx context.Context, incidentID, repoKey, baseRepo
 				continue
 			}
 			cand.TestCommand = ObservableTestCommand(cand.TestCommand)
-			verified, count, discoveredFiles, reason, setupFailed := d.verifyCandidate(ctx, fmt.Sprintf("%s-disc-%d", incidentID, offset+i), baseRepoDir, cand, timeout)
+			verified, count, discoveredFiles, reason, passedSetup := d.verifyCandidate(ctx, fmt.Sprintf("%s-disc-%d", incidentID, offset+i), baseRepoDir, cand, timeout)
 			if verified {
-				setup := cand.SetupCommands
-				if setupFailed {
-					setup = nil
-				}
 				recipe := FrozenRecipe{
 					RepoKey:             repoKey,
 					EvidenceHash:        bundle.EvidenceHash,
 					Verified:            true,
 					Source:              cand.Source,
-					SetupCommands:       setup,
+					SetupCommands:       passedSetup,
 					TestCommand:         cand.TestCommand,
 					ListCommand:         cand.ListCommand,
 					SandboxImage:        cand.SandboxImage,
 					Env:                 cand.Env,
+					Services:            cand.Services,
+					DependencySummary:   depPlan.Summary(),
 					BaselineTestCount:   count,
 					DiscoveredTestFiles: discoveredFiles,
 					TestFileGlobs:       cand.TestFileGlobs,
@@ -382,13 +400,9 @@ func (d *Discoverer) Discover(ctx context.Context, incidentID, repoKey, baseRepo
 		// Freeze the command in a form whose output reports how many tests ran, so the
 		// baseline count and the judge's anti-gaming check see the same observable output.
 		cand.TestCommand = ObservableTestCommand(cand.TestCommand)
-		verified, count, discoveredFiles, reason, setupFailed := d.verifyCandidate(ctx, fmt.Sprintf("%s-disc-%d", incidentID, idx), baseRepoDir, cand, timeout)
+		verified, count, discoveredFiles, reason, passedSetup := d.verifyCandidate(ctx, fmt.Sprintf("%s-disc-%d", incidentID, idx), baseRepoDir, cand, timeout)
 		if verified {
-			setup := cand.SetupCommands
-			if setupFailed {
-				// The suite ran without these setup steps, so they are not part of the verified recipe.
-				setup = nil
-			}
+			setup := passedSetup
 			recipe := FrozenRecipe{
 				RepoKey:             repoKey,
 				EvidenceHash:        bundle.EvidenceHash,
@@ -483,23 +497,24 @@ func sessionKeyFromDiscoveryRunID(runID string) string {
 	return runID
 }
 
-func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir string, cand RecipeCandidate, timeout time.Duration) (bool, int, []string, string, bool) {
+func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir string, cand RecipeCandidate, timeout time.Duration) (bool, int, []string, string, [][]string) {
 	if d.sandbox == nil {
-		return false, 0, nil, "no sandbox plugin configured", false
+		return false, 0, nil, "no sandbox plugin configured", nil
 	}
 	cand.TestCommand = normalizeCommandArgv(cand.TestCommand)
 	if len(cand.TestCommand) == 0 {
-		return false, 0, nil, "empty test command", false
+		return false, 0, nil, "empty test command", nil
 	}
 	sessionKey := sessionKeyFromDiscoveryRunID(runID)
 	isLocal := d.sandbox.Info().Name == "sandbox-local"
 
 	if isLocal {
 		if _, err := exec.LookPath(cand.TestCommand[0]); err != nil {
-			return false, 0, nil, fmt.Sprintf("command %q not available in local sandbox", cand.TestCommand[0]), false
+			return false, 0, nil, fmt.Sprintf("command %q not available in local sandbox", cand.TestCommand[0]), nil
 		}
 	}
 	var setupFailures []string
+	var passedSetup [][]string
 	for i, rawSetup := range cand.SetupCommands {
 		setup := normalizeCommandArgv(rawSetup)
 		if len(setup) == 0 {
@@ -529,6 +544,8 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 		})
 		if err != nil || res.ExitCode != 0 {
 			setupFailures = append(setupFailures, fmt.Sprintf("setup command %v failed (exit=%d err=%v)", setup, res.ExitCode, err))
+		} else {
+			passedSetup = append(passedSetup, setup)
 		}
 	}
 
@@ -539,6 +556,7 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 		Image:         cand.SandboxImage,
 		Command:       cand.TestCommand,
 		Env:           cand.Env,
+		Services:      cand.Services,
 		Timeout:       timeout,
 		NetworkEgress: true,
 	})
@@ -549,7 +567,7 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 		return reason
 	}
 	if err != nil {
-		return false, 0, nil, withSetup(fmt.Sprintf("sandbox execution error: %v", err)), false
+		return false, 0, nil, withSetup(fmt.Sprintf("sandbox execution error: %v", err)), nil
 	}
 	out := res.Stdout + "\n" + res.Stderr
 	count, ok := ParseTestCount(out)
@@ -561,7 +579,7 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 		if (res.ExitCode == 0 || res.ExitCode == 1 || res.ExitCode == 5) && reportsNoTests(out) {
 			ok = true
 		} else {
-			return false, 0, nil, withSetup(fmt.Sprintf("executed 0 parseable tests (exit=%d)", res.ExitCode)), false
+			return false, 0, nil, withSetup(fmt.Sprintf("executed 0 parseable tests (exit=%d)", res.ExitCode)), nil
 		}
 		count = 0
 	}
@@ -596,7 +614,7 @@ func (d *Discoverer) verifyCandidate(ctx context.Context, runID, baseRepoDir str
 			discoveredFiles = mergeUnique(discoveredFiles, extractTestFilesFromOutput(baseRepoDir, lRes.Stdout))
 		}
 	}
-	return true, count, discoveredFiles, "", len(setupFailures) > 0
+	return true, count, discoveredFiles, "", passedSetup
 }
 
 // ExtractDeterministicCandidates parses CI workflows, Makefiles, package.json, and Dockerfiles

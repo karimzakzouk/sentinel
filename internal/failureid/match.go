@@ -57,6 +57,18 @@ func Match(incident FailureIdentity, repro OutputIdentity) CorrespondenceResult 
 		}
 	}
 
+	// Gate 1b: Mechanically reject environmental/sandbox-dependency failures (connection refused
+	// to an unstarted server or missing DB, DNS failures to unavailable external deps, missing
+	// compiled test executable) when they are distinct from the production incident's mechanism.
+	if isEnv, envReason := DetectEnvironmentalFailure(incident, repro); isEnv {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "environmental_failure",
+			Reason:     envReason,
+		}
+	}
+
 	// Gate 2: Reject unrelated HTTP 4xx / request-schema validation errors (e.g. 422 Pydantic
 	// payload mismatch in a repro test) when the production incident was not a 4xx validation error.
 	if isUnrelatedClientValidationFailure(incident, repro) {
@@ -274,6 +286,14 @@ func VerifyLLMProposal(prop LLMCorrespondenceProposal, incident FailureIdentity,
 			Confidence: "none",
 			RejectedAs: "unrelated_failure",
 			Reason:     "proposed incident fact not grounded verbatim in incident evidence",
+		}
+	}
+	if isEnv, envReason := DetectEnvironmentalFailure(incident, repro); isEnv {
+		return CorrespondenceResult{
+			Matched:    false,
+			Confidence: "none",
+			RejectedAs: "environmental_failure",
+			Reason:     envReason,
 		}
 	}
 	if isUnrelatedClientValidationFailure(incident, repro) || hasUnrelatedRuntimeException(incident, repro) {
@@ -603,4 +623,57 @@ func significantWords(s string) map[string]bool {
 	}
 	flush()
 	return out
+}
+
+
+// DetectEnvironmentalFailure mechanically identifies repro failures caused by missing
+// sandbox dependencies or an unstarted local server (connection refused, unreachable DB,
+// DNS failure to unavailable external host, missing test executable) when the production
+// incident itself did not fail with that mechanism.
+func DetectEnvironmentalFailure(incident FailureIdentity, repro OutputIdentity) (bool, string) {
+	lowOut := strings.ToLower(repro.RawOutput)
+	incText := strings.ToLower(incident.Summary() + " " + incident.PrimaryEvidence)
+
+	// 1. Missing test executable (e.g. CTest without built binary).
+	for _, m := range []string{"unable to find executable", "could not find executable", "executable file not found"} {
+		if strings.Contains(lowOut, m) {
+			return true, "environmental failure: test executable missing in sandbox (" + m + ")"
+		}
+	}
+
+	// 2. TCP connection refused (unstarted localhost server or missing DB/Redis in sealed sandbox).
+	incIsConnRefused := strings.Contains(incText, "connection refused") || strings.Contains(incText, "econnrefused") || strings.Contains(incText, "connectionrefusederror")
+	if !incIsConnRefused {
+		for _, m := range []string{
+			"connection refused",
+			"econnrefused",
+			"connectionrefusederror",
+			"connect call failed ('127.0.0.1'",
+			"connect call failed ('::1'",
+			"all connection attempts failed",
+			"connection to localhost:",
+			"failed to connect to database",
+		} {
+			if strings.Contains(lowOut, m) {
+				return true, "environmental failure: repro hit connection refused (" + m + ") against an unstarted local server or unavailable dependency in the sealed sandbox"
+			}
+		}
+	}
+
+	// 3. DNS resolution failure to unavailable external dependency when incident was NOT a DNS/gaierror failure.
+	incIsDNS := strings.Contains(incText, "gaierror") || strings.Contains(incText, "name or service not known") || strings.Contains(incText, "enotfound") || strings.Contains(incText, "no such host") || strings.Contains(incText, "dns")
+	if !incIsDNS {
+		for _, m := range []string{
+			"name or service not known",
+			"temporary failure in name resolution",
+			"getaddrinfo enotfound",
+			"nodename nor servname provided",
+		} {
+			if strings.Contains(lowOut, m) {
+				return true, "environmental failure: repro hit DNS resolution failure (" + m + ") in sealed sandbox without external egress"
+			}
+		}
+	}
+
+	return false, ""
 }

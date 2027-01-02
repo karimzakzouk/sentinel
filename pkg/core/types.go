@@ -147,6 +147,18 @@ type CheckResult struct {
 	CheckedAt  time.Time `json:"checked_at"`
 }
 
+// SandboxService describes an ephemeral dependency container (e.g. Postgres, Redis)
+// discovered from CI, docker-compose, k8s manifests, or live cluster env and run as a
+// sidecar inside the sealed sandbox pod so tests can reach it over loopback/HostAliases.
+type SandboxService struct {
+	Name        string            `yaml:"name" json:"name"`
+	Image       string            `yaml:"image" json:"image"`
+	Env         map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
+	Ports       []int             `yaml:"ports,omitempty" json:"ports,omitempty"`
+	HostAliases []string          `yaml:"host_aliases,omitempty" json:"host_aliases,omitempty"`
+	Source      string            `yaml:"source,omitempty" json:"source,omitempty"`
+}
+
 // SandboxRunRequest is the sixth core concept: isolated fix verification.
 type SandboxRunRequest struct {
 	RunID         string            `json:"run_id"`
@@ -155,6 +167,7 @@ type SandboxRunRequest struct {
 	Image         string            `json:"image,omitempty"`
 	Command       []string          `json:"command"`
 	Env           map[string]string `json:"env,omitempty"`
+	Services      []SandboxService  `json:"services,omitempty"`
 	Timeout       time.Duration     `json:"timeout"`
 	NetworkEgress bool              `json:"network_egress"` // must default to false (sealed)
 }

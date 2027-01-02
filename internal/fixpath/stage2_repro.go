@@ -30,6 +30,7 @@ type ReproStageRequest struct {
 	BaselineTestCount   int
 	FrozenTestFiles               map[string]bool
 	DiscoveredTestFiles           []string
+	DependencySummary             string
 	SkipPatterns        []string
 	LastGoodRevision    string
 	SandboxImage        string
@@ -205,7 +206,15 @@ func GenerateIsolatedRepro(ctx context.Context, prov llm.Provider, req ReproStag
 				rec.FailureReason = corr.Reason
 				lastReason = corr.Reason
 				salient := ExtractSalientFailure(runRes.Output, 2200)
-				lastFeedback = fmt.Sprintf("Test failed for the wrong reason (%s): %s\nSalient test/compiler output:\n%s", corr.RejectedAs, corr.Reason, salient)
+				if corr.RejectedAs == "environmental_failure" {
+					depInfo := req.DependencySummary
+					if depInfo == "" {
+						depInfo = "none (sealed sandbox)"
+					}
+					lastFeedback = fmt.Sprintf("ENVIRONMENTAL FAILURE (not the production bug): %s\nActive sandbox dependencies: %s\nExercise the production code directly in-process (e.g. httptest.NewServer, TestClient(app), supertest, or unit call) or connect only to the active sandbox dependencies listed above rather than an unstarted localhost server or unreachable external host.\nSalient output:\n%s", corr.Reason, depInfo, salient)
+				} else {
+					lastFeedback = fmt.Sprintf("Test failed for the wrong reason (%s): %s\nSalient test/compiler output:\n%s", corr.RejectedAs, corr.Reason, salient)
+				}
 				if req.OnReproAttempt != nil {
 					req.OnReproAttempt(rec)
 				}
@@ -259,6 +268,9 @@ func buildStage2Prompt(req ReproStageRequest) string {
 	}
 	if len(req.TestCommand) > 0 {
 		fmt.Fprintf(&b, "Test Command: %s (baseline test count: %d)\n", strings.Join(req.TestCommand, " "), req.BaselineTestCount)
+	}
+	if req.DependencySummary != "" {
+		fmt.Fprintf(&b, "Active Sandbox Dependencies: %s\n", req.DependencySummary)
 	}
 	if logs := strings.TrimSpace(req.LogTail); logs != "" {
 		if len(logs) > 2500 {

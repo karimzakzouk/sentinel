@@ -155,6 +155,7 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 			BaselineTestCount:   req.FrozenRecipe.BaselineTestCount,
 			FrozenTestFiles:               req.FrozenTestFiles,
 			DiscoveredTestFiles:           req.FrozenRecipe.DiscoveredTestFiles,
+			DependencySummary:             req.FrozenRecipe.DependencySummary,
 			SkipPatterns:                  req.FrozenRecipe.SkipPatterns,
 			LastGoodRevision:              req.LastGoodRevision,
 			SandboxImage:                  req.FrozenRecipe.SandboxImage,

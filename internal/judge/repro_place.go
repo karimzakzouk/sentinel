@@ -137,8 +137,8 @@ func dirPackageNames(dir, excludeRel string) map[string]bool {
 // discovers and transforms it identically.
 func ResolveReproTestPathWithTests(repoDir, reproPath, content string, existingTests []string) string {
 	resolved := ResolveReproTestPath(repoDir, reproPath, content)
-	// Go package placement is already governed by package declarations.
-	if strings.HasSuffix(resolved, "_test.go") || len(existingTests) == 0 {
+	// Go package placement and Cargo integration tests (tests/*.rs) are governed by compiler rules.
+	if strings.HasSuffix(resolved, "_test.go") || strings.HasSuffix(resolved, ".rs") || len(existingTests) == 0 {
 		return resolved
 	}
 	ext := strings.ToLower(filepath.Ext(resolved))

@@ -148,7 +148,7 @@ func (k *K8sSandbox) runExecInPod(ctx context.Context, req core.SandboxRunReques
 	ephemeral := req.SessionKey == ""
 	if ephemeral {
 		var err error
-		sess, err = k.createSessionPod(ctx, req.RunID, img, req.NetworkEgress, timeout)
+		sess, err = k.createSessionPod(ctx, req.RunID, img, req.Services, req.NetworkEgress, timeout)
 		if err != nil {
 			return core.SandboxRunResult{}, err
 		}
@@ -159,7 +159,7 @@ func (k *K8sSandbox) runExecInPod(ctx context.Context, req core.SandboxRunReques
 		}(sess.nsName)
 	} else {
 		var err error
-		sess, err = k.getOrCreateSession(ctx, req.SessionKey, img, req.NetworkEgress, timeout)
+		sess, err = k.getOrCreateSession(ctx, req.SessionKey, img, req.Services, req.NetworkEgress, timeout)
 		if err != nil {
 			return core.SandboxRunResult{}, err
 		}
@@ -217,8 +217,8 @@ func (k *K8sSandbox) runExecInPod(ctx context.Context, req core.SandboxRunReques
 	}, nil
 }
 
-func (k *K8sSandbox) getOrCreateSession(ctx context.Context, sessionKey, img string, allowEgress bool, timeout time.Duration) (*k8sSession, error) {
-	mapKey := sessionKey + "|" + img
+func (k *K8sSandbox) getOrCreateSession(ctx context.Context, sessionKey, img string, services []core.SandboxService, allowEgress bool, timeout time.Duration) (*k8sSession, error) {
+	mapKey := sessionKey + "|" + img + "|" + servicesSignature(services)
 	k.mu.Lock()
 	if existing, ok := k.sessions[mapKey]; ok {
 		k.mu.Unlock()
@@ -234,7 +234,7 @@ func (k *K8sSandbox) getOrCreateSession(ctx context.Context, sessionKey, img str
 		k.mu.Unlock()
 	}
 
-	sess, err := k.createSessionPod(ctx, sessionKey+"-"+uuid.NewString()[:6], img, allowEgress, timeout)
+	sess, err := k.createSessionPod(ctx, sessionKey+"-"+uuid.NewString()[:6], img, services, allowEgress, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +244,7 @@ func (k *K8sSandbox) getOrCreateSession(ctx context.Context, sessionKey, img str
 	return sess, nil
 }
 
-func (k *K8sSandbox) createSessionPod(ctx context.Context, runID, img string, allowEgress bool, timeout time.Duration) (*k8sSession, error) {
+func (k *K8sSandbox) createSessionPod(ctx context.Context, runID, img string, services []core.SandboxService, allowEgress bool, timeout time.Duration) (*k8sSession, error) {
 	nsName := "sentinel-sbx-" + sanitizeRunID(runID)
 	if _, err := k.client.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
@@ -314,6 +314,71 @@ func (k *K8sSandbox) createSessionPod(ctx context.Context, runID, img string, al
 			}},
 		},
 	}
+	// Attach discovered dependency sidecars (DBs, caches, brokers) inside the same pod
+	// network namespace so they are reachable over 127.0.0.1 and HostAliases even while
+	// the deny-all-egress NetworkPolicy seals all external network traffic.
+	var hostAliases []string
+	seenAlias := map[string]bool{}
+	var readyPorts []int
+	for idx, svc := range services {
+		if strings.TrimSpace(svc.Image) == "" {
+			continue
+		}
+		cName := "svc-" + sanitizeRunID(svc.Name)
+		if cName == "svc-" || cName == "svc-runner" {
+			cName = fmt.Sprintf("svc-%d", idx)
+		}
+		if len(cName) > 40 {
+			cName = cName[:40]
+		}
+		var envVars []corev1.EnvVar
+		for ek, ev := range svc.Env {
+			envVars = append(envVars, corev1.EnvVar{Name: ek, Value: ev})
+		}
+		sort.Slice(envVars, func(i, j int) bool { return envVars[i].Name < envVars[j].Name })
+		var ports []corev1.ContainerPort
+		for _, pt := range svc.Ports {
+			if pt > 0 && pt <= 65535 {
+				ports = append(ports, corev1.ContainerPort{ContainerPort: int32(pt)})
+				readyPorts = append(readyPorts, pt)
+			}
+		}
+		pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{
+			Name:            cName,
+			Image:           svc.Image,
+			ImagePullPolicy: corev1.PullIfNotPresent,
+			Env:             envVars,
+			Ports:           ports,
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("100m"),
+					corev1.ResourceMemory: resource.MustParse("128Mi"),
+				},
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("500m"),
+					corev1.ResourceMemory: resource.MustParse("512Mi"),
+				},
+			},
+			SecurityContext: &corev1.SecurityContext{
+				AllowPrivilegeEscalation: &allowPrivEsc,
+			},
+		})
+		for _, alias := range append([]string{svc.Name}, svc.HostAliases...) {
+			a := strings.TrimSpace(alias)
+			if a != "" && a != "localhost" && a != "127.0.0.1" && !seenAlias[a] {
+				seenAlias[a] = true
+				hostAliases = append(hostAliases, a)
+			}
+		}
+	}
+	if len(hostAliases) > 0 {
+		sort.Strings(hostAliases)
+		pod.Spec.HostAliases = []corev1.HostAlias{{
+			IP:        "127.0.0.1",
+			Hostnames: hostAliases,
+		}}
+	}
+
 	if _, err := k.client.CoreV1().Pods(nsName).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		cleanupNS()
 		return nil, fmt.Errorf("create sandbox pod (%s): %w", img, err)
@@ -332,13 +397,17 @@ func (k *K8sSandbox) createSessionPod(ctx context.Context, runID, img string, al
 			return nil, fmt.Errorf("poll sandbox pod: %w", err)
 		}
 		if p.Status.Phase == corev1.PodRunning {
-			return &k8sSession{
+			sess := &k8sSession{
 				nsName:      nsName,
 				podName:     "runner",
 				image:       img,
 				sealed:      sealed,
 				syncedFiles: make(map[string]struct{}),
-			}, nil
+			}
+			if len(readyPorts) > 0 && k.restCfg != nil {
+				k.waitForSidecarPorts(ctx, sess, readyPorts, 25*time.Second)
+			}
+			return sess, nil
 		}
 		if p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded {
 			cleanupNS()
@@ -643,4 +712,30 @@ func sanitizeRunID(id string) string {
 		out = uuid.NewString()[:8]
 	}
 	return out
+}
+
+func servicesSignature(svcs []core.SandboxService) string {
+	if len(svcs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(svcs))
+	for _, s := range svcs {
+		parts = append(parts, s.Name+"="+s.Image)
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ",")
+}
+
+func (k *K8sSandbox) waitForSidecarPorts(ctx context.Context, sess *k8sSession, ports []int, maxWait time.Duration) {
+	if len(ports) == 0 {
+		return
+	}
+	wCtx, cancel := context.WithTimeout(ctx, maxWait)
+	defer cancel()
+	var checks []string
+	for _, pt := range ports {
+		checks = append(checks, fmt.Sprintf("(exec 3<>/dev/tcp/127.0.0.1/%d 2>/dev/null || nc -z 127.0.0.1 %d 2>/dev/null || python3 -c 'import socket; s=socket.create_connection((chr(49)+chr(50)+chr(55)+chr(46)+chr(48)+chr(46)+chr(48)+chr(46)+chr(49),%d),1); s.close()' 2>/dev/null)", pt, pt, pt))
+	}
+	script := fmt.Sprintf("for i in $(seq 1 25); do if %s; then exit 0; fi; sleep 1; done; exit 0", strings.Join(checks, " && "))
+	_, _, _, _ = k.execInPod(wCtx, sess.nsName, sess.podName, []string{"sh", "-c", script}, nil)
 }

@@ -179,6 +179,7 @@ func (j *Judge) RunInSandboxSession(ctx context.Context, sessionKey, runID, repo
 			Image:         recipe.SandboxImage,
 			Command:       setupCmd,
 			Env:           recipe.Env,
+			Services:      recipe.Services,
 			Timeout:       timeout,
 			NetworkEgress: false,
 		})
@@ -196,6 +197,7 @@ func (j *Judge) RunInSandboxSession(ctx context.Context, sessionKey, runID, repo
 		Image:         recipe.SandboxImage,
 		Command:       recipe.TestCommand,
 		Env:           recipe.Env,
+		Services:      recipe.Services,
 		Timeout:       timeout,
 		NetworkEgress: false,
 	})

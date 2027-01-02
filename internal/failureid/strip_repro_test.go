@@ -214,3 +214,36 @@ func TestMatch_RejectsCheckout422ValidationErrorEvenWithLLMProposal(t *testing.T
 		t.Fatalf("expected VerifyLLMProposal to mechanically reject 422 validation error, got matched: %+v", vRes)
 	}
 }
+
+func TestMatch_RejectsEnvironmentalFailuresFromEval53249321468(t *testing.T) {
+	// 1. checkout-api: Postgres :5432 connection refused when incident was httpx timeout/502.
+	incCheckout := FailureIdentity{MessageEssence: []string{"upstream request timed out"}, HTTPStatus: 502, Ambiguous: true}
+	outCheckout := ExtractFromOutput("E   OSError: Multiple exceptions: [Errno 111] Connect call failed ('127.0.0.1', 5432)", []string{"app/main.py"})
+	res1 := Match(incCheckout, outCheckout)
+	if res1.Matched || res1.RejectedAs != "environmental_failure" {
+		t.Fatalf("expected checkout DB connect refused to be rejected as environmental_failure, got %+v", res1)
+	}
+
+	// 2. user-api: localhost:8080 connection refused when incident was tokenStore OOM / ready probe.
+	incUser := FailureIdentity{HTTPStatus: 500, HTTPRoute: "GET /ready", Ambiguous: true}
+	outUser := ExtractFromOutput("FAIL tests/ready_endpoint.test.js\nConnection to localhost:8080 /ready failed: ECONNREFUSED", []string{"src/server.ts"})
+	res2 := Match(incUser, outUser)
+	if res2.Matched || res2.RejectedAs != "environmental_failure" {
+		t.Fatalf("expected user-api unstarted localhost:8080 to be rejected as environmental_failure, got %+v", res2)
+	}
+
+	// 3. notification-worker: ConnectionRefusedError when incident was gaierror DNS failure.
+	incNotif := FailureIdentity{ErrorTypes: []string{"gaierror"}, MessageEssence: []string{"name or service not known"}}
+	outNotif := ExtractFromOutput("FAILED tests/test_dns.py - ConnectionRefusedError: [Errno 111] Connection refused", []string{"app/tasks.py"})
+	res3 := Match(incNotif, outNotif)
+	if res3.Matched || res3.RejectedAs != "environmental_failure" {
+		t.Fatalf("expected ConnectionRefusedError vs gaierror to be rejected as environmental_failure, got %+v", res3)
+	}
+
+	// 4. Positive test: legitimate gaierror repro when incident IS gaierror must NOT be rejected as environmental_failure.
+	outNotifGood := ExtractFromOutput("FAILED tests/test_dns.py - socket.gaierror: [Errno -2] Name or service not known", []string{"app/tasks.py"})
+	res4 := Match(incNotif, outNotifGood)
+	if !res4.Matched {
+		t.Fatalf("expected matching gaierror repro for gaierror incident to be accepted, got %+v", res4)
+	}
+}
