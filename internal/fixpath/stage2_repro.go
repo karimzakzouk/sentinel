@@ -393,11 +393,16 @@ func buildStage2Prompt(req ReproStageRequest) string {
 				break
 			}
 		}
-		// For Rust Cargo projects, explicitly note whether src/lib.rs exists so integration tests know crate type.
-		if _, err := os.Stat(filepath.Join(req.WorkspaceDir, "Cargo.toml")); err == nil {
-			if _, err := os.Stat(filepath.Join(req.WorkspaceDir, "src", "lib.rs")); err != nil {
-				b.WriteString("Note: Cargo project has NO src/lib.rs (binary-only crate); integration tests under tests/ cannot 'use <crate>::...' and should use #[path = \"../src/...\"] or invoke the binary.\n")
+		// Include top-level src/ layout as generic workspace evidence (no per-language hardcoding).
+		if entries, rerr := os.ReadDir(filepath.Join(req.WorkspaceDir, "src")); rerr == nil && len(entries) > 0 {
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+				if len(names) >= 12 {
+					break
+				}
 			}
+			fmt.Fprintf(&b, "Workspace src/ entries: %s\n", strings.Join(names, ", "))
 		}
 	}
 	if len(req.DiscoveredTestFiles) > 0 {

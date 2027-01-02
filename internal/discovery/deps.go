@@ -43,6 +43,7 @@ type ClusterDependencyContext struct {
 	EnvSpecs     []WorkloadEnvSpec    `json:"env_specs,omitempty"`
 	Services     []ClusterServiceInfo `json:"services,omitempty"`
 	SecretHints  map[string]string    `json:"secret_hints,omitempty"`
+	Runtime      *WorkloadRuntimeSpec `json:"runtime,omitempty"`
 }
 
 // ClusterDependencyInspector queries the live cluster for an incident workload's dependencies.

@@ -68,6 +68,38 @@ func InspectWorkloadDependencies(ctx context.Context, client k8s.Interface, enti
 	}
 
 	if podSpec != nil {
+		if len(podSpec.Containers) > 0 {
+			c0 := podSpec.Containers[0]
+			rt := &discovery.WorkloadRuntimeSpec{
+				Image:   c0.Image,
+				Command: append([]string(nil), c0.Command...),
+				Args:    append([]string(nil), c0.Args...),
+				Env:     map[string]string{},
+			}
+			for _, pt := range c0.Ports {
+				if pt.ContainerPort > 0 {
+					rt.Ports = append(rt.Ports, int(pt.ContainerPort))
+				}
+			}
+			if c0.ReadinessProbe != nil && c0.ReadinessProbe.HTTPGet != nil {
+				rt.ReadinessPath = c0.ReadinessProbe.HTTPGet.Path
+				if c0.ReadinessProbe.HTTPGet.Port.IntVal > 0 {
+					rt.ReadinessPort = int(c0.ReadinessProbe.HTTPGet.Port.IntVal)
+				}
+			}
+			if c0.LivenessProbe != nil && c0.LivenessProbe.HTTPGet != nil {
+				rt.LivenessPath = c0.LivenessProbe.HTTPGet.Path
+				if c0.LivenessProbe.HTTPGet.Port.IntVal > 0 {
+					rt.LivenessPort = int(c0.LivenessProbe.HTTPGet.Port.IntVal)
+				}
+			}
+			for _, ev := range c0.Env {
+				if ev.Name != "" && ev.Value != "" {
+					rt.Env[ev.Name] = ev.Value
+				}
+			}
+			out.Runtime = rt
+		}
 		for _, c := range podSpec.Containers {
 			for _, ef := range c.EnvFrom {
 				if ef.ConfigMapRef != nil && ef.ConfigMapRef.Name != "" {

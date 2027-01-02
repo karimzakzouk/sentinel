@@ -80,7 +80,7 @@ func TestTryDeterministicReplay(t *testing.T) {
 			Labels: map[string]string{"http.method": "GET", "http.route": "/search?q=shoe", "http.status": "500"},
 		}},
 	}
-	repro, reason := TryDeterministicReplay(context.Background(), inc, "", failureid.FailureIdentity{}, dir, func(_ context.Context, cmd []string) (int, string, error) {
+	repro, reason := TryDeterministicReplay(context.Background(), nil, nil, inc, "", failureid.FailureIdentity{}, dir, func(_ context.Context, cmd []string) (int, string, error) {
 		return 1, "SENTINEL_REPLAY: GET /search?q=shoe -> HTTP 500\nInternal Server Error", nil
 	})
 	if repro == nil || reason != "" {
@@ -91,7 +91,7 @@ func TestTryDeterministicReplay(t *testing.T) {
 	}
 
 	// Standalone startup failure cleanly falls back to Stage 2
-	repro2, reason2 := TryDeterministicReplay(context.Background(), inc, "", failureid.FailureIdentity{}, dir, func(_ context.Context, cmd []string) (int, string, error) {
+	repro2, reason2 := TryDeterministicReplay(context.Background(), nil, nil, inc, "", failureid.FailureIdentity{}, dir, func(_ context.Context, cmd []string) (int, string, error) {
 		return 1, "SENTINEL_REPLAY: server exited prematurely\nconnection refused postgres:5432", nil
 	})
 	if repro2 != nil || reason2 == "" {

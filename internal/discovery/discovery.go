@@ -72,6 +72,8 @@ type FrozenRecipe struct {
 	Env                 map[string]string     `json:"env,omitempty"`
 	Services            []core.SandboxService `json:"services,omitempty"`
 	DependencySummary   string                `json:"dependency_summary,omitempty"`
+	RuntimeSpec         *WorkloadRuntimeSpec  `json:"runtime_spec,omitempty"`
+	ReplayRecipe        *ReplayRecipe         `json:"replay_recipe,omitempty"`
 	BaselineTestCount   int               `json:"baseline_test_count"`
 	DiscoveredTestFiles []string          `json:"discovered_test_files,omitempty"`
 	TestFileGlobs       []string          `json:"test_file_globs,omitempty"`
@@ -386,6 +388,8 @@ func (d *Discoverer) DiscoverForEntity(ctx context.Context, incidentID string, e
 					Env:                 cand.Env,
 					Services:            cand.Services,
 					DependencySummary:   depPlan.Summary(),
+					RuntimeSpec:         runtimeSpecFromClusterOrRepo(baseRepoDir, clusterCtx),
+					ReplayRecipe:        DeriveReplayRecipe(baseRepoDir, runtimeSpecFromClusterOrRepo(baseRepoDir, clusterCtx)),
 					BaselineTestCount:   count,
 					DiscoveredTestFiles: discoveredFiles,
 					TestFileGlobs:       cand.TestFileGlobs,
@@ -1545,4 +1549,11 @@ func reportsNoTests(out string) bool {
 		}
 	}
 	return false
+}
+
+func runtimeSpecFromClusterOrRepo(repoDir string, clusterCtx *ClusterDependencyContext) *WorkloadRuntimeSpec {
+	if clusterCtx != nil && clusterCtx.Runtime != nil {
+		return clusterCtx.Runtime
+	}
+	return ExtractWorkloadRuntimeFromRepoManifests(repoDir)
 }

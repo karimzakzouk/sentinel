@@ -1,17 +1,26 @@
 package fixpath
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/karimzakzouk/sentinel/internal/discovery"
 	"github.com/karimzakzouk/sentinel/internal/failureid"
+	"github.com/karimzakzouk/sentinel/internal/llm"
 	"github.com/karimzakzouk/sentinel/pkg/core"
 )
 
+type staticReplayLLM struct{ reply string }
+
+func (s *staticReplayLLM) Name() string { return "static-replay-llm" }
+func (s *staticReplayLLM) Chat(_ context.Context, _ llm.ChatRequest) (llm.ChatResponse, error) {
+	return llm.ChatResponse{Message: llm.Message{Content: s.reply}}, nil
+}
+
 func TestExtractFailingRequest_ProbeURLAndOutboundFilter(t *testing.T) {
-	// Probe URL label (user-api pattern)
 	inc := core.Incident{
 		Signals: []core.Signal{{
 			Kind:   core.SignalProbeFailure,
@@ -24,14 +33,11 @@ func TestExtractFailingRequest_ProbeURLAndOutboundFilter(t *testing.T) {
 		t.Fatalf("expected GET /ready from probe url, got %+v", req)
 	}
 
-	// Outbound client error URL (shipping-api pattern) must NOT be treated as inbound route
-	incShip := core.Incident{}
 	outboundLog := `WARN CarrierClient : carrier quote call failed: I/O error on POST request for "https://api.example-carrier.com/v1/quote"`
-	if req2 := ExtractFailingRequest(incShip, outboundLog, failureid.FailureIdentity{}); req2 != nil {
+	if req2 := ExtractFailingRequest(core.Incident{}, outboundLog, failureid.FailureIdentity{}); req2 != nil {
 		t.Fatalf("expected outbound client URL to be ignored, got %+v", req2)
 	}
 
-	// eBPF POST without body sets BodyMissing=true
 	incPay := core.Incident{
 		Signals: []core.Signal{{
 			Kind:   core.SignalMetricSample,
@@ -45,20 +51,58 @@ func TestExtractFailingRequest_ProbeURLAndOutboundFilter(t *testing.T) {
 	}
 }
 
-func TestDiscoverReplayStartCommand_GoAndNode(t *testing.T) {
-	goDir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(goDir, "go.mod"), []byte("module demo\n"), 0o644)
-	_ = os.MkdirAll(filepath.Join(goDir, "cmd", "server"), 0o755)
-	_ = os.WriteFile(filepath.Join(goDir, "cmd", "server", "main.go"), []byte("package main\nfunc main(){}\n"), 0o644)
-	goCmd := DiscoverReplayStartCommand(goDir)
-	if len(goCmd) == 0 || !strings.Contains(strings.Join(goCmd, " "), "./cmd/server") {
-		t.Fatalf("expected go build/run for ./cmd/server, got %q", goCmd)
+func TestBuildHTTPReplayScript_CheckoutUvicornPortRewriteAndShippingEntrypoint(t *testing.T) {
+	chkReplay := &discovery.ReplayRecipe{
+		StartCommand: []string{"uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "2"},
+		HealthPath:   "/ready",
+	}
+	chkScript := BuildHTTPReplayScript(chkReplay, &CapturedRequest{Method: "GET", Path: "/health"})
+	if len(chkScript) != 3 || !strings.Contains(chkScript[2], `--port "$PORT"`) {
+		t.Fatalf("expected unquoted --port \"$PORT\" rewrite for uvicorn, got: %s", chkScript[2])
+	}
+	if strings.Contains(chkScript[2], `'$PORT'`) {
+		t.Fatalf("single-quoted $PORT would break uvicorn --port parsing")
 	}
 
-	nodeDir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(nodeDir, "package.json"), []byte(`{"scripts":{"build":"tsc","start":"node dist/server.js"}}`), 0o644)
-	nodeCmd := DiscoverReplayStartCommand(nodeDir)
-	if len(nodeCmd) == 0 || !strings.Contains(strings.Join(nodeCmd, " "), "npm run build") {
-		t.Fatalf("expected npm run build && exec npm start, got %q", nodeCmd)
+	shipReplay := &discovery.ReplayRecipe{
+		StartCommand: []string{"sh", "-c", "exec java $JAVA_OPTS -jar ./shipping-api.jar"},
+		Env:          map[string]string{"JAVA_OPTS": "-Xmx256m"},
+		HealthPath:   "/ready",
+	}
+	shipScript := BuildHTTPReplayScript(shipReplay, &CapturedRequest{Method: "GET", Path: "/ready"})
+	if !strings.Contains(shipScript[2], "exec java $JAVA_OPTS -jar ./shipping-api.jar") || !strings.Contains(shipScript[2], "export JAVA_OPTS=") {
+		t.Fatalf("expected shipping-api entrypoint and JAVA_OPTS export, got: %s", shipScript[2])
+	}
+}
+
+func TestTryDeterministicReplay_LLMFallbackEmpiricalVerifyAndCache(t *testing.T) {
+	dir := t.TempDir()
+	// No Dockerfile or k8s manifest — only a README with start instructions.
+	_ = os.WriteFile(filepath.Join(dir, "README.md"), []byte("Start locally with: python3 server.py\n"), 0o644)
+	frozen := &discovery.FrozenRecipe{RepoKey: "demo", Verified: true}
+	prov := &staticReplayLLM{reply: `{"build_commands":[],"start_command":["python3","server.py"],"env":{},"port":8080,"health_path":"/health"}`}
+	inc := core.Incident{
+		Signals: []core.Signal{{
+			Kind:   core.SignalProbeFailure,
+			Name:   "http_probe_failure",
+			Labels: map[string]string{"url": "http://demo:8080/health"},
+		}},
+	}
+	calls := 0
+	Det, reason := TryDeterministicReplay(context.Background(), prov, frozen, inc, "", failureid.FailureIdentity{}, dir, func(_ context.Context, cmd []string) (int, string, error) {
+		calls++
+		if strings.Contains(cmd[2], "REPLAY_VERIFY_OK") {
+			return 0, "REPLAY_VERIFY_OK", nil
+		}
+		return 1, "SENTINEL_REPLAY_HTTP GET /health -> HTTP 500\nTraceback", nil
+	})
+	if Det == nil || reason != "" {
+		t.Fatalf("expected LLM-verified replay to succeed and reproduce HTTP 500, got det=%v reason=%q", Det, reason)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 sandbox calls (1 empirical verify + 1 replay), got %d", calls)
+	}
+	if frozen.ReplayRecipe == nil || !frozen.ReplayRecipe.Verified || frozen.ReplayRecipe.Source != "llm_verified" {
+		t.Fatalf("expected verified ReplayRecipe cached on FrozenRecipe, got %+v", frozen.ReplayRecipe)
 	}
 }

@@ -88,7 +88,7 @@ func RunFiveStage(ctx context.Context, prov llm.Provider, jdg *judge.Judge, req 
 	var detRepro *DeterministicRepro
 	if req.RunSandboxCmd != nil {
 		var reason string
-		detRepro, reason = TryDeterministicReplay(ctx, req.Incident, req.ErrorLogs, req.FailureIdentity, req.BaseRepoDir, func(rCtx context.Context, cmd []string) (int, string, error) {
+		detRepro, reason = TryDeterministicReplay(ctx, prov, req.FrozenRecipe, req.Incident, req.ErrorLogs, req.FailureIdentity, req.BaseRepoDir, func(rCtx context.Context, cmd []string) (int, string, error) {
 			return req.RunSandboxCmd(rCtx, req.BaseRepoDir, cmd)
 		})
 		out.Funnel.Stage0DeterministicRepro = detRepro != nil

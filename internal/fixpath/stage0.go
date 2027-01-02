@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/karimzakzouk/sentinel/internal/discovery"
 	"github.com/karimzakzouk/sentinel/internal/failureid"
+	"github.com/karimzakzouk/sentinel/internal/llm"
 	"github.com/karimzakzouk/sentinel/pkg/core"
 )
 
@@ -115,11 +116,12 @@ func CorrelateDeploy(
 }
 
 var (
-	reLogHTTPReq      = regexp.MustCompile(`\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/[A-Za-z0-9_./?&=%{}:-]+)`)
-	reLogHTTPCode     = regexp.MustCompile(`(?i)(?:status[=: ]+|HTTP/\d\.\d\s+|->\s*)([45]\d{2})\b`)
-	reJSONPayload     = regexp.MustCompile(`(?i)(?:body|payload|request)[=: ]+(\{[^\r\n]{2,500}\})`)
-	reOutboundClient  = regexp.MustCompile(`(?i)(?:request for|calling|upstream|client|outbound)\s+["']?https?://`)
-	rePortFlag        = regexp.MustCompile(`(--port|-p)(?:=|\s+)\d+`)
+	reLogHTTPReq     = regexp.MustCompile(`\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/[A-Za-z0-9_./?&=%{}:-]+)`)
+	reLogHTTPCode    = regexp.MustCompile(`(?i)(?:status[=: ]+|HTTP/\d\.\d\s+|->\s*)([45]\d{2})\b`)
+	reJSONPayload    = regexp.MustCompile(`(?i)(?:body|payload|request)[=: ]+(\{[^\r\n]{2,500}\})`)
+	reOutboundClient = regexp.MustCompile(`(?i)(?:request for|calling|upstream|client|outbound)\s+["']?https?://`)
+	rePortFlagInline = regexp.MustCompile(`(--port|-p)(?:=|\s+)\d+`)
+	reDigitsOnly     = regexp.MustCompile(`^\d+$`)
 )
 
 func extractBodyFromLogs(rawLogs string) string {
@@ -234,138 +236,137 @@ func ExtractFailingRequest(inc core.Incident, rawLogs string, failID failureid.F
 	return nil
 }
 
-// DiscoverReplayStartCommand inspects the repository's own build/start files (Dockerfile,
-// package.json, go.mod, Cargo.toml, pom.xml) to produce a shell command that builds (when needed)
-// and launches the HTTP service in the sandbox on $PORT / $SERVER_PORT / $BIND.
-func DiscoverReplayStartCommand(repoDir string) []string {
-	// 1. Go service: build and run the discovered main package directly from source.
-	if fileExists(filepath.Join(repoDir, "go.mod")) {
-		if mainPkg := findGoMainPackage(repoDir); mainPkg != "" {
-			return []string{"sh", "-c", fmt.Sprintf("go build -o /tmp/sentinel_replay_srv %s && exec /tmp/sentinel_replay_srv", shellQuote(mainPkg))}
-		}
-	}
-
-	// 2. Rust binary service: cargo run from source (uses warm pod's cargo cache).
-	if fileExists(filepath.Join(repoDir, "Cargo.toml")) && fileExists(filepath.Join(repoDir, "src", "main.rs")) {
-		return []string{"sh", "-c", "cargo build --quiet && exec cargo run --quiet"}
-	}
-
-	// 3. Java Maven service: build jar (skip tests) and launch with -Dserver.port=$PORT.
-	if fileExists(filepath.Join(repoDir, "pom.xml")) {
-		return []string{"sh", "-c", "mvn -B -q -DskipTests package && JAR=$(ls target/*.jar 2>/dev/null | grep -v original | head -1) && exec java -Dserver.port=$PORT -jar \"$JAR\""}
-	}
-
-	// 4. Node / TypeScript service: build if package.json has a build script, then start.
-	if pkgBytes, err := os.ReadFile(filepath.Join(repoDir, "package.json")); err == nil {
-		var pkg struct {
-			Scripts map[string]string `json:"scripts"`
-		}
-		if json.Unmarshal(pkgBytes, &pkg) == nil {
-			if _, hasStart := pkg.Scripts["start"]; hasStart {
-				if _, hasBuild := pkg.Scripts["build"]; hasBuild {
-					return []string{"sh", "-c", "npm run build >/tmp/sentinel_build.log 2>&1 && exec npm start"}
-				}
-				return []string{"sh", "-c", "exec npm start"}
-			}
-			if _, hasDev := pkg.Scripts["dev"]; hasDev {
-				return []string{"sh", "-c", "exec npm run dev"}
-			}
-		}
-	}
-
-	// 5. Dockerfile CMD / ENTRYPOINT (e.g. Python uvicorn/gunicorn/flask, Ruby, etc.).
-	if b, err := os.ReadFile(filepath.Join(repoDir, "Dockerfile")); err == nil {
-		var cmdLine string
-		for _, raw := range strings.Split(string(b), "\n") {
-			line := strings.TrimSpace(raw)
-			upper := strings.ToUpper(line)
-			if strings.HasPrefix(upper, "CMD ") {
-				cmdLine = strings.TrimSpace(line[4:])
-			} else if cmdLine == "" && strings.HasPrefix(upper, "ENTRYPOINT ") {
-				cmdLine = strings.TrimSpace(line[11:])
-			}
-		}
-		if cmdLine != "" {
-			var parts []string
-			if strings.HasPrefix(cmdLine, "[") && strings.HasSuffix(cmdLine, "]") {
-				var arr []string
-				if json.Unmarshal([]byte(cmdLine), &arr) == nil && len(arr) > 0 {
-					parts = arr
-				}
-			}
-			if len(parts) > 0 {
-				joined := strings.Join(parts, " ")
-				joined = rePortFlag.ReplaceAllString(joined, "$1 $PORT")
-				return []string{"sh", "-c", "exec " + joined}
-			}
-			cmdLine = rePortFlag.ReplaceAllString(cmdLine, "$1 $PORT")
-			return []string{"sh", "-c", cmdLine}
-		}
-	}
-
-	return nil
-}
-
-func findGoMainPackage(repoDir string) string {
-	if fileExists(filepath.Join(repoDir, "main.go")) {
-		return "."
-	}
-	entries, err := os.ReadDir(filepath.Join(repoDir, "cmd"))
-	if err != nil {
+// formatStartShellCommand renders a ReplayRecipe's StartCommand into a POSIX shell fragment.
+// Rewrites explicit --port <N> / -p <N> flags to use the runtime "$PORT" variable (unquoted
+// inside double quotes so the shell expands it cleanly) and handles sh -c scripts verbatim.
+func formatStartShellCommand(startCmd []string) string {
+	if len(startCmd) == 0 {
 		return ""
 	}
-	for _, e := range entries {
-		if e.IsDir() && fileExists(filepath.Join(repoDir, "cmd", e.Name(), "main.go")) {
-			return "./cmd/" + e.Name()
-		}
+	if len(startCmd) == 3 && (startCmd[0] == "sh" || startCmd[0] == "/bin/sh" || startCmd[0] == "bash" || startCmd[0] == "/bin/bash") && startCmd[1] == "-c" {
+		body := rePortFlagInline.ReplaceAllString(startCmd[2], "$1 $PORT")
+		return body
 	}
-	return ""
+	var parts []string
+	for i := 0; i < len(startCmd); i++ {
+		tok := startCmd[i]
+		if (tok == "--port" || tok == "-p") && i+1 < len(startCmd) && reDigitsOnly.MatchString(startCmd[i+1]) {
+			parts = append(parts, tok, `"$PORT"`)
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "--port=") && reDigitsOnly.MatchString(strings.TrimPrefix(tok, "--port=")) {
+			parts = append(parts, `--port="$PORT"`)
+			continue
+		}
+		if strings.HasPrefix(tok, "-p=") && reDigitsOnly.MatchString(strings.TrimPrefix(tok, "-p=")) {
+			parts = append(parts, `-p="$PORT"`)
+			continue
+		}
+		parts = append(parts, shellQuote(tok))
+	}
+	return "exec " + strings.Join(parts, " ")
 }
 
-// BuildHTTPReplayScript constructs a portable shell replay script that starts the service
-// on an ephemeral localhost port, waits for readiness without requiring curl, replays the
-// captured/logged HTTP request, prints status + body essence + server logs, and exits
+func renderEnvExports(env map[string]string) string {
+	if len(env) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		// Never override dynamic replay port vars with static Dockerfile/Deployment defaults.
+		switch k {
+		case "PORT", "SERVER_PORT", "HEALTH_PORT", "BIND":
+			continue
+		}
+		if k == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "export %s=%s\n", k, shellQuote(env[k]))
+	}
+	return b.String()
+}
+
+func renderBuildSteps(buildCmds [][]string) string {
+	if len(buildCmds) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, cmd := range buildCmds {
+		if len(cmd) == 0 {
+			continue
+		}
+		var line string
+		if len(cmd) == 3 && (cmd[0] == "sh" || cmd[0] == "/bin/sh") && cmd[1] == "-c" {
+			line = cmd[2]
+		} else {
+			var q []string
+			for _, tok := range cmd {
+				q = append(q, shellQuote(tok))
+			}
+			line = strings.Join(q, " ")
+		}
+		fmt.Fprintf(&b, "(%s) >/tmp/sentinel_build.log 2>&1 || { echo 'build step failed: %s'; tail -n 50 /tmp/sentinel_build.log; exit 2; }\n", line, strings.ReplaceAll(line, "'", ""))
+	}
+	return b.String()
+}
+
+// BuildHTTPReplayScript constructs a portable shell replay script from a discovered ReplayRecipe.
+// It runs any derived build steps, starts the service on an ephemeral localhost port, waits for
+// TCP/HTTP readiness without requiring curl, replays the captured/logged HTTP request, and exits
 // non-zero when the server returns >= 500, times out, or crashes.
-func BuildHTTPReplayScript(startCmd []string, req *CapturedRequest) []string {
-	if len(startCmd) == 0 || req == nil {
+func BuildHTTPReplayScript(replay *discovery.ReplayRecipe, req *CapturedRequest) []string {
+	if replay == nil || len(replay.StartCommand) == 0 || req == nil {
 		return nil
 	}
-	var quotedStart []string
-	for _, a := range startCmd {
-		quotedStart = append(quotedStart, shellQuote(a))
+	startLine := formatStartShellCommand(replay.StartCommand)
+	envBlock := renderEnvExports(replay.Env)
+	buildBlock := renderBuildSteps(replay.BuildCommands)
+	healthPath := replay.HealthPath
+	if healthPath == "" {
+		healthPath = "/"
 	}
+
 	bodyToSend := req.Body
 	bodyNote := ""
 	if bodyToSend == "" && methodTakesBody(req.Method) {
 		bodyToSend = "{}"
 		bodyNote = "echo 'NOTE: HTTP request body was not captured by telemetry/logs; replaying with empty JSON {}'"
 	}
+
 	script := fmt.Sprintf(`set -u
+export PATH="$PWD/.sentinel-bin:$PATH"
 PORT=18943
-export PORT=$PORT
+%sexport PORT=$PORT
 export SERVER_PORT=$PORT
+export HEALTH_PORT=$PORT
 export BIND="0.0.0.0:$PORT"
-%s
+%s%s
 (%s) >/tmp/sentinel_srv.log 2>&1 &
 SRV_PID=$!
 trap 'kill $SRV_PID 2>/dev/null || true' EXIT
 
-# Wait up to 25s for the server to listen on localhost:$PORT (portable across images without curl).
+# Wait up to 35s for the server to listen on localhost:$PORT (portable across images without curl).
 READY=0
-for i in $(seq 1 25); do
+for i in $(seq 1 35); do
   if ! kill -0 $SRV_PID 2>/dev/null; then
     echo "server exited prematurely"
     tail -n 60 /tmp/sentinel_srv.log
     exit 2
   fi
   if command -v curl >/dev/null 2>&1; then
-    curl -sS --max-time 1 "http://127.0.0.1:$PORT/" >/dev/null 2>&1 && READY=1 && break
+    curl -sS --max-time 1 "http://127.0.0.1:$PORT%s" >/dev/null 2>&1 && READY=1 && break
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c "import socket; s=socket.create_connection(('127.0.0.1', $PORT), 1); s.close()" 2>/dev/null && READY=1 && break
   elif command -v node >/dev/null 2>&1; then
     node -e "const n=require('net'); const s=n.connect($PORT,'127.0.0.1',()=>{s.end();process.exit(0)}); s.on('error',()=>process.exit(1)); setTimeout(()=>process.exit(1),1000)" 2>/dev/null && READY=1 && break
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -T 1 -O /dev/null "http://127.0.0.1:$PORT/" >/dev/null 2>&1 && READY=1 && break
+    wget -q -T 1 -O /dev/null "http://127.0.0.1:$PORT%s" >/dev/null 2>&1 && READY=1 && break
   else
     (echo >/dev/tcp/127.0.0.1/$PORT) >/dev/null 2>&1 && READY=1 && break
   fi
@@ -373,7 +374,7 @@ for i in $(seq 1 25); do
 done
 
 if [ "$READY" -ne 1 ]; then
-  echo "server did not become ready on port $PORT within 25s"
+  echo "server did not become ready on port $PORT within 35s"
   tail -n 60 /tmp/sentinel_srv.log
   exit 2
 fi
@@ -418,7 +419,7 @@ if (body) { opts.headers={"Content-Type":"application/json"}; opts.body=body; }
 fetch(url, opts).then(async r=>{ fs.writeFileSync("/tmp/sentinel_replay_body", (await r.text()).slice(0,4096)); console.log(r.status); }).catch(e=>{ fs.writeFileSync("/tmp/sentinel_replay_body", String(e)); console.log("000"); });
 ' "$METHOD" "$URL" "$REQ_BODY")
 elif command -v wget >/dev/null 2>&1; then
-  CODE=$(wget -S -T 15 -O /tmp/sentinel_replay_body "$URL" 2>&1 | awk '/HTTP\//{c=$2} END{print c+0}')
+  CODE=$(wget -S -T 15 -O /tmp/sentinel_replay_body "$URL" 2>&1 | awk '/HTTP//{c=$2} END{print c+0}')
 fi
 
 echo "SENTINEL_REPLAY_HTTP $METHOD $REQ_PATH -> HTTP $CODE"
@@ -430,15 +431,139 @@ tail -n 40 /tmp/sentinel_srv.log 2>/dev/null || true
 if [ "$CODE" -eq 0 ] || [ "$CODE" -ge 500 ]; then
   exit 1
 fi
-exit 0`, bodyNote, strings.Join(quotedStart, " "), shellQuote(req.Method), shellQuote(req.Path), shellQuote(bodyToSend))
+exit 0`, envBlock, buildBlock, bodyNote, startLine, healthPath, healthPath, shellQuote(req.Method), shellQuote(req.Path), shellQuote(bodyToSend))
 	return []string{"sh", "-c", script}
 }
 
+// BuildReplayVerifyScript verifies empirically that a proposed ReplayRecipe builds, stays alive,
+// and accepts connections on the discovered port (or responds on HealthPath).
+func BuildReplayVerifyScript(replay *discovery.ReplayRecipe) []string {
+	if replay == nil || len(replay.StartCommand) == 0 {
+		return nil
+	}
+	startLine := formatStartShellCommand(replay.StartCommand)
+	envBlock := renderEnvExports(replay.Env)
+	buildBlock := renderBuildSteps(replay.BuildCommands)
+	healthPath := replay.HealthPath
+	if healthPath == "" {
+		healthPath = "/"
+	}
+	script := fmt.Sprintf(`set -u
+export PATH="$PWD/.sentinel-bin:$PATH"
+PORT=18943
+%sexport PORT=$PORT
+export SERVER_PORT=$PORT
+export HEALTH_PORT=$PORT
+export BIND="0.0.0.0:$PORT"
+%s(%s) >/tmp/sentinel_srv.log 2>&1 &
+SRV_PID=$!
+trap 'kill $SRV_PID 2>/dev/null || true' EXIT
+for i in $(seq 1 30); do
+  if ! kill -0 $SRV_PID 2>/dev/null; then
+    echo "server exited prematurely"
+    tail -n 40 /tmp/sentinel_srv.log
+    exit 2
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    curl -sS --max-time 1 "http://127.0.0.1:$PORT%s" >/dev/null 2>&1 && echo "REPLAY_VERIFY_OK" && exit 0
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c "import socket; s=socket.create_connection(('127.0.0.1', $PORT), 1); s.close()" 2>/dev/null && echo "REPLAY_VERIFY_OK" && exit 0
+  elif command -v node >/dev/null 2>&1; then
+    node -e "const n=require('net'); const s=n.connect($PORT,'127.0.0.1',()=>{s.end();process.exit(0)}); s.on('error',()=>process.exit(1)); setTimeout(()=>process.exit(1),1000)" 2>/dev/null && echo "REPLAY_VERIFY_OK" && exit 0
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 1 -O /dev/null "http://127.0.0.1:$PORT%s" >/dev/null 2>&1 && echo "REPLAY_VERIFY_OK" && exit 0
+  else
+    (echo >/dev/tcp/127.0.0.1/$PORT) >/dev/null 2>&1 && echo "REPLAY_VERIFY_OK" && exit 0
+  fi
+  sleep 1
+done
+echo "server did not become ready on port $PORT within 30s"
+tail -n 40 /tmp/sentinel_srv.log
+exit 2`, envBlock, buildBlock, startLine, healthPath, healthPath)
+	return []string{"sh", "-c", script}
+}
+
+// proposeAndVerifyReplayWithLLM asks the LLM to propose a build+start recipe from repository
+// evidence (CI configs, Makefile, README, scripts, manifests) and empirically verifies it in
+// the sandbox (process stays up and discovered port accepts connections).
+func proposeAndVerifyReplayWithLLM(
+	ctx context.Context,
+	prov llm.Provider,
+	repoDir string,
+	runSandbox func(ctx context.Context, cmd []string) (int, string, error),
+) *discovery.ReplayRecipe {
+	if prov == nil || runSandbox == nil || repoDir == "" {
+		return nil
+	}
+	bundle, err := discovery.GatherEvidence(repoDir)
+	if err != nil || len(bundle.Files) == 0 {
+		return nil
+	}
+	var ev strings.Builder
+	total := 0
+	for _, f := range bundle.Files {
+		chunk := f.Content
+		if len(chunk) > 2000 {
+			chunk = chunk[:2000] + "\n... (truncated)"
+		}
+		if total+len(chunk) > 10000 {
+			break
+		}
+		fmt.Fprintf(&ev, "--- %s ---\n%s\n", f.Path, chunk)
+		total += len(chunk)
+	}
+	prompt := fmt.Sprintf(`From the repository evidence below, determine how to build (if needed) and start this HTTP service locally in a sandbox where PORT, SERVER_PORT, and BIND env vars are set.
+Return ONLY a JSON object with this exact schema:
+{"build_commands":[["sh","-c","..."]],"start_command":["..."],"env":{},"port":8080,"health_path":"/health"}
+
+Repository evidence:
+%s`, ev.String())
+
+	resp, err := prov.Chat(ctx, llm.ChatRequest{
+		Messages: []llm.Message{
+			{Role: "system", Content: "You extract exact build and run commands from repository evidence. Return valid JSON only."},
+			{Role: "user", Content: prompt},
+		},
+		Temperature: 0,
+	})
+	if err != nil {
+		return nil
+	}
+	raw := strings.TrimSpace(resp.Message.Content)
+	if s := strings.IndexByte(raw, '{'); s >= 0 {
+		if e := strings.LastIndexByte(raw, '}'); e > s {
+			raw = raw[s : e+1]
+		}
+	}
+	var proposed discovery.ReplayRecipe
+	if json.Unmarshal([]byte(raw), &proposed) != nil || len(proposed.StartCommand) == 0 {
+		return nil
+	}
+	proposed.Source = "llm_verified"
+	if proposed.Port <= 0 {
+		proposed.Port = 8080
+	}
+	if proposed.HealthPath == "" {
+		proposed.HealthPath = "/health"
+	}
+	verifyCmd := BuildReplayVerifyScript(&proposed)
+	exitCode, out, vErr := runSandbox(ctx, verifyCmd)
+	if vErr != nil || exitCode != 0 || !strings.Contains(out, "REPLAY_VERIFY_OK") {
+		return nil
+	}
+	proposed.Verified = true
+	return &proposed
+}
+
 // TryDeterministicReplay runs the HTTP replay script in the sandbox against BASE.
+// Primary source: the service's live workload pod spec + parsed Dockerfile (cached on FrozenRecipe).
+// Secondary fallback: LLM-proposed start command from repo evidence, empirically verified and cached.
 // Returns (repro, "") when the replay genuinely reproduces a 5xx/crash/timeout on BASE,
 // or (nil, reason) when Stage 0 cannot deterministically reproduce (so Stage 2 takes over).
 func TryDeterministicReplay(
 	ctx context.Context,
+	prov llm.Provider,
+	frozenRecipe *discovery.FrozenRecipe,
 	inc core.Incident,
 	rawLogs string,
 	failID failureid.FailureIdentity,
@@ -452,12 +577,61 @@ func TryDeterministicReplay(
 	if runSandbox == nil {
 		return nil, "no sandbox runner available for Stage 0 replay"
 	}
-	startCmd := DiscoverReplayStartCommand(repoDir)
-	if len(startCmd) == 0 {
-		return nil, "no runnable local start command discovered in repository"
+
+	var replay *discovery.ReplayRecipe
+	if frozenRecipe != nil && frozenRecipe.ReplayRecipe != nil && len(frozenRecipe.ReplayRecipe.StartCommand) > 0 {
+		replay = frozenRecipe.ReplayRecipe
+	} else {
+		var rtSpec *discovery.WorkloadRuntimeSpec
+		if frozenRecipe != nil {
+			rtSpec = frozenRecipe.RuntimeSpec
+		}
+		replay = discovery.DeriveReplayRecipe(repoDir, rtSpec)
 	}
-	replayCmd := BuildHTTPReplayScript(startCmd, req)
-	exitCode, out, err := runSandbox(ctx, replayCmd)
+
+	runReplay := func(r *discovery.ReplayRecipe) (int, string, []string, error) {
+		cmd := BuildHTTPReplayScript(r, req)
+		code, out, err := runSandbox(ctx, cmd)
+		return code, out, cmd, err
+	}
+
+	var (
+		exitCode  int
+		out       string
+		replayCmd []string
+		err       error
+	)
+
+	if replay != nil {
+		exitCode, out, replayCmd, err = runReplay(replay)
+		if err == nil && exitCode != 2 && !strings.Contains(out, "server exited prematurely") && !strings.Contains(out, "did not become ready on port") && !strings.Contains(out, "build step failed:") {
+			replay.Verified = true
+			if frozenRecipe != nil {
+				frozenRecipe.ReplayRecipe = replay
+			}
+		} else {
+			// Primary Dockerfile/podSpec could not start standalone; fall back to LLM-proposed verified replay.
+			if llmReplay := proposeAndVerifyReplayWithLLM(ctx, prov, repoDir, runSandbox); llmReplay != nil {
+				if frozenRecipe != nil {
+					frozenRecipe.ReplayRecipe = llmReplay
+				}
+				replay = llmReplay
+				exitCode, out, replayCmd, err = runReplay(replay)
+			}
+		}
+	} else {
+		// No Dockerfile or podSpec start command; use LLM-proposed empirically verified replay.
+		if llmReplay := proposeAndVerifyReplayWithLLM(ctx, prov, repoDir, runSandbox); llmReplay != nil {
+			if frozenRecipe != nil {
+				frozenRecipe.ReplayRecipe = llmReplay
+			}
+			replay = llmReplay
+			exitCode, out, replayCmd, err = runReplay(replay)
+		} else {
+			return nil, "no runnable start command discovered from pod spec, Dockerfile, or repo evidence"
+		}
+	}
+
 	if err != nil {
 		return nil, fmt.Sprintf("replay execution error: %v", err)
 	}
@@ -468,7 +642,7 @@ func TryDeterministicReplay(
 		}
 		return nil, fmt.Sprintf("replay of %s %s succeeded (HTTP <500) on base%s; requires richer state/unit repro", req.Method, req.Path, note)
 	}
-	if exitCode == 2 || strings.Contains(out, "server exited prematurely") || strings.Contains(out, "did not become ready on port") {
+	if exitCode == 2 || strings.Contains(out, "server exited prematurely") || strings.Contains(out, "did not become ready on port") || strings.Contains(out, "build step failed:") {
 		return nil, fmt.Sprintf("service could not start standalone in sandbox for %s %s: %s", req.Method, req.Path, ExtractSalientFailure(out, 400))
 	}
 	return &DeterministicRepro{
