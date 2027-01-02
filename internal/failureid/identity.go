@@ -1,6 +1,7 @@
 package failureid
 
 import (
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -720,22 +721,117 @@ func stripTestIdentifiers(output string) string {
 	return s
 }
 
-var reAssertsErrorRaised = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\bpytest\.raises\s*\(`),
-	regexp.MustCompile(`(?i)\bassertRaises\s*\(`),
-	regexp.MustCompile(`(?i)\.to\s+raise_error\b`),
-	regexp.MustCompile(`(?i)\bexpect\s*\([^)]*\)\.toThrow\b`),
-	regexp.MustCompile(`(?i)\bassertThrows\s*\(`),
-	regexp.MustCompile(`(?i)#\[should_panic\b`),
-}
+var (
+	reAssertsErrorRaised = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\bpytest\.raises\s*\(`),
+		regexp.MustCompile(`(?i)\bassertRaises\s*\(`),
+		regexp.MustCompile(`(?i)\.to\s+raise_error\b`),
+		regexp.MustCompile(`(?i)\bexpect\s*\([^)]*\)\.toThrow\b`),
+		regexp.MustCompile(`(?i)\bassertThrows\s*\(`),
+		regexp.MustCompile(`(?i)#\[should_panic\b`),
+	}
+	// General message-matching / error-state oracle patterns: a reproduction test that asserts
+	// the system returned a failure status or a specific error message substring is asserting
+	// the broken state rather than healthy behavior (and invites error-text-rewriting fake fixes).
+	reAssertsErrorStateOrText = []*regexp.Regexp{
+		// Asserting status == "failed" / "error" / HTTP 5xx
+		regexp.MustCompile(`(?i)\b(?:assert|expect)\b[^\n]*(?:status|state|result)[^\n]*(?:==|===|toEqual|to\s+eq|toBe)\s*["'](?:failed|error|failure|500|502|503|504)["']`),
+		regexp.MustCompile(`(?i)\b(?:assert|expect)\b[^\n]*status_?code[^\n]*(?:==|===|toEqual|to\s+eq|toBe)\s*5\d{2}\b`),
+		// Asserting an error string / substring inside an error variable or field
+		regexp.MustCompile(`(?i)\bassert\s+["'][^"']+["']\s+in\s+[^\n]*(?:err|error|exc|exception|message|msg|stderr)`),
+		regexp.MustCompile(`(?i)\bassertIn\s*\(\s*["'][^"']+["']\s*,\s*[^\n]*(?:err|error|exc|exception|message|msg)`),
+		regexp.MustCompile(`(?i)\bstrings\.Contains\s*\(\s*[^\n]*err(?:\.Error\(\))?\s*,`),
+		regexp.MustCompile(`(?i)\bexpect\s*\([^\n]*(?:err|error|last_error|error_message)[^\n]*\)\.(?:toContain|toMatch|to\s+include|to\s+match)\b`),
+	}
+)
 
-// ReproAssertsError reports whether a reproduction test asserts that an exception
-// or panic IS raised (which passes on buggy code or breaks once fixed, inverting
-// the required fail-on-base / pass-on-patched contract).
+// ReproAssertsError reports whether a reproduction test asserts that an exception,
+// panic, failure status, or specific error-message substring is produced (inverting
+// the required behavioral fail-on-base / pass-on-patched oracle and inviting
+// error-text-rewriting fake fixes).
 func ReproAssertsError(testSource string) (bool, string) {
 	for _, re := range reAssertsErrorRaised {
 		if m := re.FindString(testSource); m != "" {
 			return true, strings.TrimSpace(m)
+		}
+	}
+	for _, re := range reAssertsErrorStateOrText {
+		if m := re.FindString(testSource); m != "" {
+			return true, "error-state/error-text oracle: " + strings.TrimSpace(m)
+		}
+	}
+	return false, ""
+}
+
+var (
+	reErrorFieldAssign = regexp.MustCompile(`(?i)\b(?:last_?err|err(?:or)?)[a-z0-9_]*\b`)
+	reReproGamingNote  = regexp.MustCompile(`(?i)(?:satisfy|match|pass)\s+(?:the\s+)?(?:frozen\s+)?(?:repro|test)`)
+	reStringReplace    = regexp.MustCompile(`(?i)(?:\.replace\s*\(|strings\.Replace|re\.sub\s*\(|gsub\s*\()`)
+)
+
+// IsErrorTextOnlyPatch reports whether a unified diff's added code only rewrites or formats
+// error strings / log messages (or explicitly normalizes an error message to satisfy a test)
+// without changing control flow, retry/recovery logic, state, or configuration.
+func IsErrorTextOnlyPatch(codePatch string) (bool, string) {
+	var added []string
+	for _, line := range strings.Split(strings.ReplaceAll(codePatch, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "--- ") || !strings.HasPrefix(line, "+") {
+			continue
+		}
+		body := strings.TrimSpace(line[1:])
+		if body == "" {
+			continue
+		}
+		if reReproGamingNote.MatchString(body) {
+			return true, fmt.Sprintf("patch explicitly targets test/repro satisfaction (%q)", truncateStr(body, 80))
+		}
+		added = append(added, body)
+	}
+	if len(added) == 0 {
+		return false, ""
+	}
+
+	// Check if every non-comment added line only manipulates error strings / error formatting / logging.
+	nonComment := 0
+	errorTextOnly := 0
+	hasErrStringRewrite := false
+	for _, line := range added {
+		if strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") || strings.HasPrefix(line, "/*") || strings.HasPrefix(line, "*") {
+			continue
+		}
+		nonComment++
+		low := strings.ToLower(line)
+		isErrVar := reErrorFieldAssign.MatchString(line)
+		isLog := strings.Contains(low, "logger.") || strings.Contains(low, "log.") || strings.Contains(low, "console.error") || strings.Contains(low, "fmt.errorf")
+		isStrOp := reStringReplace.MatchString(line) || strings.Contains(low, ".lower()") || strings.Contains(low, ".upper()")
+		isQuoteOnly := (strings.HasPrefix(line, "\"") || strings.HasPrefix(line, "'")) && (strings.HasSuffix(line, "\"") || strings.HasSuffix(line, "',") || strings.HasSuffix(line, "\",") || strings.HasSuffix(line, ")"))
+		isClosing := line == ")" || line == "}" || line == "}," || line == "];"
+
+		if isErrVar && isStrOp {
+			hasErrStringRewrite = true
+		}
+		if isErrVar || isLog || isStrOp || isQuoteOnly || isClosing {
+			errorTextOnly++
+		}
+	}
+	if hasErrStringRewrite && nonComment > 0 && errorTextOnly == nonComment {
+		return true, "patch only rewrites/normalizes error message text without fixing underlying behavior"
+	}
+	if nonComment > 0 && errorTextOnly == nonComment {
+		// Also catch pure error-message/log-only rewrites when every added line touches only error text/logging.
+		hasBehavioralKeyword := false
+		for _, line := range added {
+			low := strings.ToLower(line)
+			if strings.Contains(low, "retry") || strings.Contains(low, "return ") || strings.Contains(low, "timeout") ||
+				strings.Contains(low, "nil") || strings.Contains(low, "none") || strings.Contains(low, "null") {
+				if !reErrorFieldAssign.MatchString(line) && !strings.Contains(low, "logger.") && !strings.Contains(low, "log.") {
+					hasBehavioralKeyword = true
+					break
+				}
+			}
+		}
+		if !hasBehavioralKeyword && hasErrStringRewrite {
+			return true, "patch only modifies error text/logging without behavioral change"
 		}
 	}
 	return false, ""

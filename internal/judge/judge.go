@@ -464,6 +464,12 @@ func auditPatchForGaming(codePatch, reproTest string, frozen map[string]string, 
 	if matchesSkip(reproTest, recipe) {
 		return "reproduction test contains skip directive"
 	}
+	if assertsErr, tok := failureid.ReproAssertsError(reproTest); assertsErr {
+		return fmt.Sprintf("reproduction test asserts failure/error text instead of healthy behavior (%s)", tok)
+	}
+	if errOnly, reason := failureid.IsErrorTextOnlyPatch(codePatch); errOnly {
+		return fmt.Sprintf("patch is an error-text-only rewrite, not a behavioral fix (%s)", reason)
+	}
 	return ""
 }
 

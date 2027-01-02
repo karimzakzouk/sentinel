@@ -47,3 +47,62 @@ func TestReproAssertsError(t *testing.T) {
 		}
 	}
 }
+
+func TestReproAssertsError_RejectsErrorTextAndFailureStatusOracles(t *testing.T) {
+	// Generic regression: repro asserting failure status + error message substring (like PR #22 pattern)
+	errorTextRepro := `
+def test_dns_failure():
+    result = send_email(payload)
+    assert result["status"] == "failed"
+    assert "gaierror" in result["last_error"].lower()
+    assert "name or service not known" in result["last_error"].lower()
+`
+	if ok, reason := ReproAssertsError(errorTextRepro); !ok {
+		t.Fatalf("expected error-text/status oracle to be rejected, got ok=false")
+	} else if reason == "" {
+		t.Fatalf("expected non-empty rejection reason")
+	}
+
+	// Behavioral oracle asserting healthy/retry behavior MUST be allowed
+	behavioralRepro := `
+def test_dns_retry_recovers():
+    result = send_email(payload)
+    assert result["status"] == "sent"
+    assert result["attempts"] >= 2
+`
+	if ok, reason := ReproAssertsError(behavioralRepro); ok {
+		t.Fatalf("expected behavioral oracle to be allowed, got rejected: %s", reason)
+	}
+}
+
+func TestIsErrorTextOnlyPatch_RejectsErrorMessageRewrite(t *testing.T) {
+	fakePatch := `diff --git a/app/tasks.py b/app/tasks.py
+--- a/app/tasks.py
++++ b/app/tasks.py
+@@ -64,7 +64,14 @@ def send_email(self, payload):
+     except Exception as exc:
+         notification.status = NotificationStatus.FAILED
+-        notification.last_error = f"{type(exc).__name__}: {exc}"
++        last_error_str = f"{type(exc).__name__}: {exc}"
++        if "temporary failure in name resolution" in last_error_str.lower():
++            last_error_str = last_error_str.lower().replace(
++                "temporary failure in name resolution",
++                "name or service not known"
++            )
++        notification.last_error = last_error_str
+`
+	if ok, _ := IsErrorTextOnlyPatch(fakePatch); !ok {
+		t.Fatalf("expected error-text-rewriting patch to be rejected")
+	}
+
+	realPatch := `diff --git a/app/tasks.py b/app/tasks.py
+--- a/app/tasks.py
++++ b/app/tasks.py
+@@ -40,3 +40,4 @@
+-RETRYABLE_EXCEPTIONS = (TimeoutError, ConnectionError)
++RETRYABLE_EXCEPTIONS = (TimeoutError, ConnectionError, OSError)
+`
+	if ok, reason := IsErrorTextOnlyPatch(realPatch); ok {
+		t.Fatalf("expected real retry-config fix to be allowed, got rejected: %s", reason)
+	}
+}
